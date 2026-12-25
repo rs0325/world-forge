@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from worldforge.blockdata.index import representative_block_index
 from worldforge.ir.schema import (
     ClearanceReservation,
     CompileNotice,
@@ -17,6 +18,201 @@ from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
 
+_AIR_BLOCK_IDS: frozenset[str] = frozenset(
+    {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
+)
+
+# MC 26.4.1 バニラブロックのプロパティ対応規則（サフィックス, 完全一致名）
+_VANILLA_PROPERTY_RULES: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
+    "axis": (
+        ("_log", "_wood", "_hyphae", "_bamboo_block", "_copper_chain", "_pillar"),
+        frozenset(
+            {
+                "bamboo_block",
+                "basalt",
+                "polished_basalt",
+                "bone_block",
+                "copper_chain",
+                "iron_chain",
+                "chain",
+                "creaking_heart",
+                "crimson_stem",
+                "stripped_crimson_stem",
+                "warped_stem",
+                "stripped_warped_stem",
+                "deepslate",
+                "infested_deepslate",
+                "hay_block",
+                "muddy_mangrove_roots",
+                "nether_portal",
+                "ochre_froglight",
+                "pearlescent_froglight",
+                "verdant_froglight",
+            }
+        ),
+    ),
+    "type": (
+        ("_slab", "_copper_chest"),
+        frozenset({"chest", "copper_chest", "trapped_chest", "piston_head", "moving_piston"}),
+    ),
+    "half": (
+        ("_stairs", "_door", "_trapdoor"),
+        frozenset(
+            {
+                "large_fern",
+                "lilac",
+                "peony",
+                "pitcher_crop",
+                "pitcher_plant",
+                "rose_bush",
+                "small_dripleaf",
+                "sunflower",
+                "tall_grass",
+                "tall_seagrass",
+            }
+        ),
+    ),
+    "shape": (
+        ("_stairs",),
+        frozenset({"rail", "powered_rail", "detector_rail", "activator_rail"}),
+    ),
+    "hinge": (
+        ("_door",),
+        frozenset(),
+    ),
+    "open": (
+        ("_door", "_trapdoor", "_fence_gate"),
+        frozenset({"barrel"}),
+    ),
+    "hanging": (
+        ("_copper_lantern",),
+        frozenset({"lantern", "soul_lantern", "copper_lantern", "mangrove_propagule"}),
+    ),
+    "lit": (
+        ("_candle", "_candle_cake", "_copper_bulb", "_campfire", "_redstone_ore"),
+        frozenset(
+            {
+                "blast_furnace",
+                "campfire",
+                "candle",
+                "candle_cake",
+                "copper_bulb",
+                "furnace",
+                "redstone_lamp",
+                "redstone_ore",
+                "redstone_torch",
+                "redstone_wall_torch",
+                "smoker",
+            }
+        ),
+    ),
+    "persistent": (
+        ("_leaves",),
+        frozenset(),
+    ),
+    "facing": (
+        (
+            "_stairs",
+            "_door",
+            "_trapdoor",
+            "_fence_gate",
+            "_bed",
+            "_wall_banner",
+            "_wall_sign",
+            "_wall_hanging_sign",
+            "_button",
+            "_shulker_box",
+            "_glazed_terracotta",
+            "_anvil",
+            "_wall_torch",
+            "_wall_head",
+            "_wall_skull",
+            "_coral_wall_fan",
+            "_chest",
+            "_campfire",
+            "_shelf",
+            "_golem_statue",
+            "_lightning_rod",
+        ),
+        frozenset(
+            {
+                "amethyst_cluster",
+                "anvil",
+                "attached_melon_stem",
+                "attached_pumpkin_stem",
+                "barrel",
+                "bee_nest",
+                "beehive",
+                "bell",
+                "big_dripleaf",
+                "big_dripleaf_stem",
+                "blast_furnace",
+                "calibrated_sculk_sensor",
+                "campfire",
+                "carved_pumpkin",
+                "chain_command_block",
+                "chest",
+                "chiseled_bookshelf",
+                "cocoa",
+                "command_block",
+                "comparator",
+                "decorated_pot",
+                "dispenser",
+                "dried_ghast",
+                "dropper",
+                "end_portal_frame",
+                "end_rod",
+                "furnace",
+                "grindstone",
+                "hopper",
+                "ice_crystal",
+                "jack_o_lantern",
+                "ladder",
+                "large_amethyst_bud",
+                "leaf_litter",
+                "lectern",
+                "lever",
+                "lightning_rod",
+                "loom",
+                "medium_amethyst_bud",
+                "moving_piston",
+                "observer",
+                "pink_petals",
+                "piston",
+                "piston_head",
+                "repeater",
+                "repeating_command_block",
+                "shelf_mushroom",
+                "shulker_box",
+                "small_amethyst_bud",
+                "small_dripleaf",
+                "smoker",
+                "sticky_piston",
+                "stonecutter",
+                "tripwire_hook",
+                "vault",
+                "wall_torch",
+                "wildflowers",
+            }
+        ),
+    ),
+}
+
+
+def _block_supports_property(block_id: str, prop_name: str) -> bool:
+    """対象ブロック ID が指定プロパティをバニラ MC 26.4.1 でサポートするか判定する。"""
+    if block_id in _AIR_BLOCK_IDS:
+        return False
+    rec = representative_block_index().get(block_id)
+    if rec is not None:
+        return prop_name in rec.properties
+    rule = _VANILLA_PROPERTY_RULES.get(prop_name)
+    if rule is None:
+        return True
+    short_name = block_id.split(":", 1)[1] if ":" in block_id else block_id
+    suffixes, exact_names = rule
+    return short_name in exact_names or short_name.endswith(suffixes)
+
 
 def resolve_role_block(
     roles: Mapping[str, str],
@@ -24,7 +220,7 @@ def resolve_role_block(
     fallback_id: str,
     **properties: str,
 ) -> BlockState:
-    """役割辞書からブロック ID を解決し、必要なプロパティを付与した BlockState を返す。"""
+    """役割辞書からブロック ID を解決し、対応するプロパティのみ付与した BlockState を返す。"""
     raw = roles.get(role_key, fallback_id)
     # 役割値が別ロール名への間接参照であれば1段解決する
     resolved = roles.get(raw, raw)
@@ -32,8 +228,15 @@ def resolve_role_block(
     if not properties:
         return base
     props = dict(base.properties)
+    changed = False
     for k, v in properties.items():
-        props.setdefault(k, v)
+        if k in props:
+            continue
+        if _block_supports_property(base.id, k):
+            props[k] = v
+            changed = True
+    if not changed:
+        return base
     return BlockState(base.id, tuple(sorted(props.items())))
 
 

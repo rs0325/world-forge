@@ -557,3 +557,146 @@ def test_roof_gable_host_expands_and_roof_parts_respect_stage_filter() -> None:
         pos for pos, _ in res_s4.volume if res_s4.volume.source_id_at(pos) == "cottage.roof.roof_lantern"
     ]
     assert len(lantern_s4) == 1
+
+
+def test_resolve_role_block_filters_unsupported_properties() -> None:
+    """Issue #10: resolve_role_block が非対応プロパティを付与せず、対応ブロックのみ付与する。"""
+    from worldforge.ir.parts import resolve_role_block
+
+    roles = {
+        "pillar": "minecraft:stone_bricks",
+        "roof_ridge_beam": "minecraft:deepslate_bricks",
+        "door_hood": "minecraft:air",
+        "cave_gap": "minecraft:cave_air",
+        "void_gap": "minecraft:void_air",
+        "log_pillar": "minecraft:oak_log",
+        "quartz_col": "minecraft:quartz_pillar",
+        "deepslate_col": "minecraft:deepslate",
+        "chain_col": "minecraft:iron_chain",
+        "froglight_col": "minecraft:ochre_froglight",
+        "slab_trim": "minecraft:stone_brick_slab",
+        "chest_prop": "minecraft:chest",
+        "sea_light": "minecraft:sea_lantern",
+        "hanging_light": "minecraft:soul_lantern",
+    }
+
+    # 非対応ブロックには axis / type / facing / half 等を付与しない
+    assert resolve_role_block(roles, "pillar", "minecraft:oak_log", axis="y") == BlockState.parse(
+        "minecraft:stone_bricks"
+    )
+    assert resolve_role_block(
+        roles, "roof_ridge_beam", "minecraft:oak_log", axis="x"
+    ) == BlockState.parse("minecraft:deepslate_bricks")
+    assert resolve_role_block(
+        roles, "door_hood", "minecraft:spruce_slab", type="top", facing="north", half="bottom"
+    ) == BlockState.parse("minecraft:air")
+    assert resolve_role_block(roles, "cave_gap", "minecraft:oak_log", axis="y") == BlockState.parse(
+        "minecraft:cave_air"
+    )
+    assert resolve_role_block(roles, "void_gap", "minecraft:oak_log", axis="y") == BlockState.parse(
+        "minecraft:void_air"
+    )
+    assert resolve_role_block(
+        roles, "sea_light", "minecraft:lantern", hanging="true"
+    ) == BlockState.parse("minecraft:sea_lantern")
+
+    # 対応ブロックには axis / type / hanging 等を付与する
+    assert resolve_role_block(roles, "log_pillar", "minecraft:oak_log", axis="y") == BlockState.parse(
+        "minecraft:oak_log[axis=y]"
+    )
+    assert resolve_role_block(roles, "quartz_col", "minecraft:oak_log", axis="x") == BlockState.parse(
+        "minecraft:quartz_pillar[axis=x]"
+    )
+    assert resolve_role_block(roles, "deepslate_col", "minecraft:oak_log", axis="z") == BlockState.parse(
+        "minecraft:deepslate[axis=z]"
+    )
+    assert resolve_role_block(roles, "chain_col", "minecraft:oak_log", axis="y") == BlockState.parse(
+        "minecraft:iron_chain[axis=y]"
+    )
+    assert resolve_role_block(
+        roles, "froglight_col", "minecraft:oak_log", axis="x"
+    ) == BlockState.parse("minecraft:ochre_froglight[axis=x]")
+    assert resolve_role_block(
+        roles, "slab_trim", "minecraft:oak_slab", type="top"
+    ) == BlockState.parse("minecraft:stone_brick_slab[type=top]")
+    assert resolve_role_block(
+        roles, "chest_prop", "minecraft:chest", type="single", facing="north"
+    ) == BlockState.parse("minecraft:chest[facing=north,type=single]")
+    assert resolve_role_block(
+        roles, "hanging_light", "minecraft:lantern", hanging="true"
+    ) == BlockState.parse("minecraft:soul_lantern[hanging=true]")
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "medieval_cottage",
+        "compound_cottage",
+        "stone_keep",
+        "grand_hall",
+        "japanese_hall",
+        "irimoya_manor",
+    ],
+)
+def test_all_official_styles_emit_valid_vanilla_block_states(style: str) -> None:
+    """Issue #10: 全 6 公式スタイルのコンパイル結果がバニラ MC 26.4.1 有効状態のみを生成する。"""
+    from worldforge.bridge.mc_protocol_26_4_1 import BlockStateRegistry, default_blocks_report_path
+
+    if style == "irimoya_manor":
+        roof: dict = {"type": "irimoya", "axis": "x", "overhang": 1, "backing": True}
+    elif style == "compound_cottage":
+        roof = {
+            "type": "gable_multi",
+            "axis": "x",
+            "overhang": 1,
+            "backing": True,
+            "wings": [
+                {"origin": [0, 0], "size": [11, 7], "axis": "x"},
+                {"origin": [0, -4], "size": [5, 5], "axis": "z"},
+            ],
+        }
+    else:
+        roof = {"type": "gable", "axis": "x", "overhang": 1, "backing": True}
+
+    stories: list[dict] = [
+        {
+            "id": "s1",
+            "height": 5,
+            "parts": [
+                {"id": "front_door", "host": "south", "type": "opening.framed_door", "u": 5, "v": 0},
+                {"id": "win_n", "host": "north", "type": "opening.shuttered_window", "u": 2, "v": 1, "size": [3, 3]},
+                {"id": "win_e", "host": "east", "type": "opening.recessed_window", "u": 2, "v": 1, "size": [2, 2]},
+                {"id": "hearth", "host": "floor", "type": "prop.hearth_assembly", "u": 5, "v": 4},
+                {"id": "lantern", "host": "ceiling", "type": "prop.hanging_lantern", "u": 5, "v": 3},
+            ],
+        }
+    ]
+    if style in ("stone_keep", "grand_hall"):
+        stories.append(
+            {
+                "id": "s2",
+                "height": 4,
+                "parts": [
+                    {"id": "win_s2", "host": "south", "type": "opening.recessed_window", "u": 4, "v": 0, "size": [2, 2]},
+                ],
+            }
+        )
+
+    ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "style": style,
+        "buildings": [{"id": "b1", "size": [11, 7], "stories": stories, "roof": roof}],
+    }
+    res = compile_authoring_ir(ir)
+    assert len(res.volume) > 0
+
+    # オフライン環境でも基本不変条件を検証
+    for _, state in res.volume:
+        if state.id in ("minecraft:stone_bricks", "minecraft:deepslate_bricks", "minecraft:air"):
+            assert state.properties == (), f"不正プロパティ付与: {state}"
+
+    # キャッシュ済み MC 26.4.1 blocks.json が存在する場合は全状態を厳密検証
+    if default_blocks_report_path().is_file():
+        registry = BlockStateRegistry.load_default()
+        invalid = sorted({str(state) for _, state in res.volume if registry.get_id(state) is None})
+        assert invalid == [], f"{style} に MC 26.4.1 不正状態が含まれています: {invalid}"
