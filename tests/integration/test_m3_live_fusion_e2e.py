@@ -6,32 +6,36 @@
    3相ライブ適用＆読戻し→単一 sourceId 部分改修→プレイヤー競合注入＆支持体退避連鎖保留付き安全 Undo、
    および未検証 BlockEntity 上書き拒否 UNSAFE_BLOCK_ENTITY_OVERWRITE）
 3. (b) Playwright ヘッドレス視覚確認（WF_RENDER_SMOKE=1 時に造成融合村を撮影、pendingChunkCount==0）
-4. (c) 実 Java 25 tools/fabric-bridge（``BridgeTestServerMain`` / ``InMemoryWorldBridgeBackend``）との
-   クロス言語 HTTP / NBT / 安全 Undo 契約 E2E（WORLDFORGE_RUN_JAVA_BRIDGE_E2E=1 時）。
-   ※ 実 Minecraft ``26.4.1`` サーバープロセス上での流体更新・実 NBT 復元・15ms/tick 負荷は
-      ``InMemoryWorldBridgeBackend`` では検証されないため、別途実機サーバー確認が必要。
+4. (c) 実公式バニラ ``server-26.4.1.jar``（127.0.0.1・online-mode=false・Mod ゼロ）に対する
+   ``LocalVanillaServer`` + ``VanillaProtocolBridge`` + ``LiveFusionWorkflow`` ライブ E2E 検証
+   （重力砂・壁付松明・二段扉・アイテム入りチェスト＆看板＆型付き配列 NBT 往復・負座標・
+   3 棟造成融合・単一 ``sourceId`` 部分改修・競合スキップ安全 Undo・終了後残留 Java プロセスゼロ）。
 """
 
 from __future__ import annotations
 
 import os
-import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from nbtlib import Byte, ByteArray, Compound, Double, Float, Int, IntArray, List, Long, LongArray, Short, String
 from PIL import Image
 
 from worldforge.bridge import (
     ApplyPhaseResult,
     BlockOp,
-    FabricBridgeAdapter,
     LiveFusionWorkflow,
+    LiveSessionManager,
+    LocalVanillaServer,
     SimulatedMinecraftBridge,
     UndoJournal,
     UnsafeBlockEntityOverwriteError,
+    VanillaProtocolBridge,
+    default_blocks_report_path,
+    default_server_jar_path,
+    normalize_be_nbt,
 )
 from worldforge.ir import (
     AUTHORING_IR_VERSION,
@@ -674,157 +678,395 @@ def test_m3_playwright_headless_visual_smoke(tmp_path: Path) -> None:
             assert img.size == (640, 480)
 
 
-def test_m3_cross_language_java_fabric_bridge_live_fusion_e2e(tmp_path: Path) -> None:
-    """(c) 実 Java 25 ``BridgeTestServerMain``（``InMemoryWorldBridgeBackend``）とのクロス言語 HTTP/NBT/安全Undo 契約 E2E。
+def test_m3_live_vanilla_server_26_4_1_e2e(tmp_path: Path) -> None:
+    """(c) 実公式バニラ ``server-26.4.1.jar``（Mod ゼロ）対向ライブ E2E 検証。
 
-    本テストはインメモリバックエンド上のクロス言語契約（HTTP/認証/NBT往復/3相適用/安全Undo）を検証するものであり、
-    実 Minecraft ``26.4.1`` サーバープロセス上での流体更新・実チャンク NBT 復元・15ms/tick 負荷制御は
-    別途実機サーバーでの確認が必要。
+    以下を実際の公式バニラ Minecraft 26.4.1 サーバー上で一貫検証する:
+    1. 負座標での重力砂・壁付松明・二段扉・アイテム入りチェスト＆看板＆型付き配列 NBT 往復・
+       空タグ ``{}`` による中身残留防止・3 相差分適用＆完全 Undo
+    2. 3 棟造成融合（切盛土・石垣擁壁・高床＋橋・階段）の既存地形読取→検証→ライブ 3 相適用→
+       単一 ``sourceId`` 部分改修→競合スキップ安全 Undo
+    3. サーバー終了後の残留 Java プロセスゼロ確認
     """
-    if os.environ.get("WORLDFORGE_RUN_JAVA_BRIDGE_E2E") != "1":
-        pytest.skip("WORLDFORGE_RUN_JAVA_BRIDGE_E2E=1 が未設定のためオフラインスキップ")
-
-    classpath = os.environ.get("WORLDFORGE_BRIDGE_TEST_CLASSPATH", "").strip()
-    if not classpath:
-        pytest.fail("WORLDFORGE_BRIDGE_TEST_CLASSPATH が設定されていません")
-
-    java_home = os.environ.get("JAVA_HOME", "").strip()
-    java_exe = (
-        str(Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java"))
-        if java_home
-        else "java"
-    )
-    token = "wf-m3-java-fusion-e2e-token"
-    env = os.environ.copy()
-    env["WORLDFORGE_BRIDGE_PORT"] = "0"
-    env["WORLDFORGE_BRIDGE_TOKEN"] = token
-    env["WORLDFORGE_BRIDGE_MAX_TICK_BUDGET_MS"] = "15"
-
-    proc = subprocess.Popen(
-        [java_exe, "-cp", classpath, "worldforge.fabricbridge.BridgeTestServerMain"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        env=env,
-    )
-    try:
-        assert proc.stdout is not None
-        ready_line = proc.stdout.readline().strip()
-        match = re.fullmatch(r"READY port=(\d+)", ready_line)
-        if not match:
-            stderr_out = proc.stderr.read() if proc.stderr else ""
-            pytest.fail(
-                f"Java BridgeTestServerMain 起動失敗: stdout={ready_line!r} stderr={stderr_out!r}"
-            )
-        port = int(match.group(1))
-        adapter = FabricBridgeAdapter(
-            f"http://127.0.0.1:{port}",
-            auth_token=token,
-            tick_budget_ms=15,
+    server_jar = default_server_jar_path()
+    blocks_json = default_blocks_report_path()
+    if not server_jar.is_file() or not blocks_json.is_file():
+        pytest.skip(
+            f"キャッシュ済み server-26.4.1.jar または blocks.json が未配置のためスキップ: "
+            f"{server_jar} / {blocks_json}"
         )
 
-        # 初期斜面＋河川地形と範囲外プレイヤーチェストを HTTP 経由で投入
-        terrain_vol = _make_river_and_slope_terrain()
-        surface = extract_surface_heightmap(terrain_vol)
-        chest_x, chest_z = 1, 41
-        chest_pos = Vec3(chest_x, surface.height_at(chest_x, chest_z) + 1, chest_z)
-        chest_nbt = {"Items": [{"id": "minecraft:emerald", "Count": 5, "Slot": 0}]}
+    server = LocalVanillaServer(
+        server_jar=server_jar,
+        work_dir=tmp_path / "vanilla_server",
+        view_distance=10,
+        simulation_distance=10,
+    )
+    server_pid: int | None = None
+    try:
+        server.start()
+        server_pid = server.pid
+        assert server.is_running is True
+        assert server_pid is not None
 
-        seed_ops = [BlockOp(pos, st) for pos, st in terrain_vol]
-        seed_ops.append(BlockOp(chest_pos, _CHEST, nbt=chest_nbt))
-        # 大量初期地形はチャンク分割して HTTP 投入
-        batch_size = 4000
-        for i in range(0, len(seed_ops), batch_size):
-            res = adapter.apply_phase_ops(seed_ops[i : i + batch_size])
-            assert res.ok, res.failed_ops
+        with VanillaProtocolBridge(
+            "127.0.0.1",
+            server.port,
+            tick_budget_ms=15,
+            blocks_json=blocks_json,
+        ) as bridge:
+            caps = bridge.get_capabilities()
+            assert caps.adapter_name == "vanilla-protocol-26.4.1"
+            assert caps.mc_version == "26.4.1"
+            assert caps.can_safely_roundtrip_block_entities is True
 
-        world_bounds = AABB(Vec3(0, 0, 0), Vec3(55, 28, 43))
-        journal = UndoJournal(tmp_path / "m3_java_undo.sqlite")
-        try:
-            with LiveFusionWorkflow(
-                adapter,
-                journal,
-                build_id="m3_java_e2e",
-                state_root=tmp_path / "java_state",
-            ) as wf:
-                # 1. HTTP 経由で既存地形読取
-                existing = wf.read_existing_terrain(world_bounds)
-                assert existing.surface.water_mask.any()
-                assert existing.snapshot.nbt_at(chest_pos) == chest_nbt
+            # ---------------------------------------------------------------
+            # Part 1: 負座標での物理（重力砂・壁付松明・二段扉）＆完全 BE NBT 往復
+            # ---------------------------------------------------------------
+            bx, by, bz = -24, 20, -22
+            stone = BlockState.of("minecraft:stone")
+            cobble = BlockState.of("minecraft:cobblestone")
+            planks = BlockState.of("minecraft:oak_planks")
+            sand = BlockState.of("minecraft:sand")
+            wall_torch = BlockState.of("minecraft:wall_torch", facing="east")
+            door_lo = BlockState.of("minecraft:oak_door", facing="north", half="lower")
+            door_hi = BlockState.of("minecraft:oak_door", facing="north", half="upper")
+            chest = BlockState.of("minecraft:chest", facing="south")
+            sign = BlockState.of("minecraft:oak_sign", rotation="0")
 
-                # 2. 造成融合生成＆累積検証（0 エラー）
-                plan = wf.plan_and_verify_fusion(
-                    existing,
-                    _three_building_placements(),
-                    fusion_id="java_river_town",
-                    road_origin_xz=(4, 20),
-                    road_width=3,
-                    road_clearance_height=4,
-                    lantern_spacing=8,
-                    seed=2026,
+            chest_pos = Vec3(bx + 3, by + 1, bz)
+            sign_pos = Vec3(bx + 4, by + 1, bz)
+            typed_chest_nbt = normalize_be_nbt(
+                Compound(
+                    {
+                        "Items": List[Compound](
+                            [
+                                Compound(
+                                    {
+                                        "Slot": Byte(0),
+                                        "id": String("minecraft:diamond"),
+                                        "count": Int(7),
+                                        "components": Compound(
+                                            {
+                                                "minecraft:custom_data": Compound(
+                                                    {
+                                                        "b": Byte(5),
+                                                        "s": Short(-12),
+                                                        "i": Int(12345),
+                                                        "l": Long(9876543210),
+                                                        "f": Float(1.5),
+                                                        "d": Double(2.25),
+                                                        "ba": ByteArray([1, -2, 3]),
+                                                        "ia": IntArray([10, -20, 30]),
+                                                        "la": LongArray([100, -200]),
+                                                    }
+                                                )
+                                            }
+                                        ),
+                                    }
+                                )
+                            ]
+                        )
+                    }
                 )
-                assert plan.passed is True
-                assert plan.error_count == 0
-
-                # 3. 3 相ライブ適用＆HTTP 読戻し確認
-                applied = wf.apply_fusion_live(plan)
-                assert applied.apply_result.status == "applied"
-                assert applied.apply_result.partial_failures == ()
-                assert applied.readback_snapshot.state_at(chest_pos) == _CHEST
-                assert applied.readback_snapshot.nbt_at(chest_pos) == chest_nbt
-
-                # 4. 単一 sourceId 部分改修＆最小 HTTP 差分適用
-                target_sid = "cottage_west.s1.south_window"
-                patched = wf.patch_building_part_live(
-                    plan,
-                    "west_cottage",
-                    target_sid,
-                    {"roles": {"glazing": "minecraft:light_blue_stained_glass_pane"}},
+            )
+            sign_nbt = normalize_be_nbt(
+                Compound(
+                    {
+                        "front_text": Compound(
+                            {
+                                "messages": List[String](
+                                    [
+                                        String("WorldForge"),
+                                        String("MC 26.4.1"),
+                                        String("Vanilla"),
+                                        String("Protocol779"),
+                                    ]
+                                ),
+                                "color": String("black"),
+                                "has_glowing_text": Byte(0),
+                            }
+                        )
+                    }
                 )
-                assert patched.stage_report.passed is True
-                assert patched.fusion_report.passed is True
-                assert patched.apply_result.status == "applied"
-                assert patched.apply_result.partial_failures == ()
-                assert len(patched.apply_result.diff.all_ops) < len(applied.apply_result.diff.all_ops) // 10
+            )
+            assert typed_chest_nbt is not None
+            assert sign_nbt is not None
 
-                # 5. 部分改修のクリーン Undo
-                undo_patch = wf.safe_undo(patched.tx_id)
-                assert undo_patch.status == "undone"
-                assert undo_patch.conflict_cells == ()
+            # 初期シーンを実バニラサーバーへ構築（Phase順で床/壁 -> 砂 -> 松明/扉/チェスト/看板）
+            setup_ops = [
+                *[BlockOp(Vec3(bx + dx, by, bz), stone) for dx in range(5)],
+                BlockOp(Vec3(bx, by + 1, bz), stone),
+                BlockOp(Vec3(bx, by + 2, bz), stone),
+                BlockOp(Vec3(bx, by + 3, bz), sand),
+                BlockOp(Vec3(bx, by + 4, bz), sand),
+                BlockOp(Vec3(bx + 1, by + 1, bz), wall_torch),
+                BlockOp(Vec3(bx + 2, by + 1, bz), door_lo),
+                BlockOp(Vec3(bx + 2, by + 2, bz), door_hi),
+                BlockOp(chest_pos, chest, nbt=typed_chest_nbt),
+                BlockOp(sign_pos, sign, nbt=sign_nbt),
+            ]
+            setup_res = bridge.apply_phase_ops(setup_ops, suppress_updates=True)
+            assert setup_res.ok, setup_res.failed_ops
 
-                # 6. プレイヤー手修正競合を HTTP 注入 -> 競合安全 Undo
-                tx_record = journal.get_transaction(applied.tx_id)
-                assert tx_record is not None
-                support_pos, conflict_pos = _find_conflict_and_support_pair(
-                    tx_record.before_cells,
-                    tx_record.applied_cells,
-                )
-                edit_res = adapter.apply_phase_ops([BlockOp(conflict_pos, _TORCH)])
-                assert edit_res.ok
+            # 読取で型付き配列 NBT・看板 NBT が損失なく取得できること
+            part1_bounds = AABB(Vec3(bx, by, bz), Vec3(bx + 4, by + 4, bz))
+            snap1 = bridge.read_region(part1_bounds)
+            assert snap1.state_at(Vec3(bx, by + 3, bz)) == bridge.canonicalize_state(sand)
+            assert snap1.state_at(Vec3(bx + 1, by + 1, bz)) == bridge.canonicalize_state(wall_torch)
+            assert snap1.state_at(Vec3(bx + 2, by + 1, bz)) == bridge.canonicalize_state(door_lo)
+            assert snap1.state_at(Vec3(bx + 2, by + 2, bz)) == bridge.canonicalize_state(door_hi)
+            read_chest_nbt = snap1.nbt_at(chest_pos)
+            assert read_chest_nbt is not None
+            assert "ia:[I;10,-20,30]" in read_chest_nbt["snbt"]
+            assert "ba:[B;1b,-2b,3b]" in read_chest_nbt["snbt"]
+            assert "la:[L;100L,-200L]" in read_chest_nbt["snbt"]
+            assert "s:-12s" in read_chest_nbt["snbt"]
+            assert "l:9876543210L" in read_chest_nbt["snbt"]
+            read_sign_nbt = snap1.nbt_at(sign_pos)
+            assert read_sign_nbt is not None
+            assert "WorldForge" in read_sign_nbt["snbt"]
 
-                undo_fusion = wf.safe_undo(applied.tx_id)
-                assert undo_fusion.status == "partial_undo"
-                assert conflict_pos in undo_fusion.conflict_cells
-                assert support_pos in undo_fusion.deferred_cells
-                assert undo_fusion.partial_failures == ()
+            # 3 相差分適用: 支持壁 (stone->planks)・扉下床 (stone->cobble) 交換、
+            # チェストを空 (nbt=None -> {} 明示付与で中身残留ゼロ) へ変更 -> Undo で完全復元!
+            journal1 = UndoJournal(tmp_path / "vanilla_part1.sqlite")
+            mgr1 = LiveSessionManager(bridge, journal1, build_id="vanilla-part1")
+            target1 = BlockVolume()
+            for dx in range(5):
+                target1.set(Vec3(bx + dx, by, bz), cobble if dx == 2 else stone)
+            target1.set(Vec3(bx, by + 1, bz), planks)
+            target1.set(Vec3(bx, by + 2, bz), planks)
+            target1.set(Vec3(bx, by + 3, bz), sand)
+            target1.set(Vec3(bx, by + 4, bz), sand)
+            target1.set(Vec3(bx + 1, by + 1, bz), wall_torch)
+            target1.set(Vec3(bx + 2, by + 1, bz), door_lo)
+            target1.set(Vec3(bx + 2, by + 2, bz), door_hi)
+            target1.set(chest_pos, chest)
+            target1.set(sign_pos, sign)
 
-                final_snap = adapter.read_region(world_bounds)
-                assert final_snap.state_at(conflict_pos) == _TORCH
-                assert final_snap.state_at(support_pos) == tx_record.applied_cells[support_pos].state
-                assert final_snap.state_at(chest_pos) == _CHEST
-                assert final_snap.nbt_at(chest_pos) == chest_nbt
-        finally:
-            journal.close()
+            apply1 = mgr1.apply_volume(
+                target1,
+                bounds=part1_bounds,
+                target_nbt={sign_pos: read_sign_nbt},
+            )
+            assert apply1.status == "applied", apply1.partial_failures
+            after1 = bridge.read_region(part1_bounds)
+            assert after1.state_at(Vec3(bx, by + 1, bz)) == bridge.canonicalize_state(planks)
+            assert after1.state_at(Vec3(bx, by + 3, bz)) == bridge.canonicalize_state(sand)
+            assert after1.state_at(Vec3(bx, by + 4, bz)) == bridge.canonicalize_state(sand)
+            assert after1.state_at(Vec3(bx + 1, by + 1, bz)) == bridge.canonicalize_state(wall_torch)
+            assert after1.state_at(Vec3(bx + 2, by + 1, bz)) == bridge.canonicalize_state(door_lo)
+            assert after1.state_at(Vec3(bx + 2, by + 2, bz)) == bridge.canonicalize_state(door_hi)
+            # 空タグ {} 明示付与により元のダイヤモンドが残留していないこと（Items:[] のみ）
+            cleared_chest_nbt = after1.nbt_at(chest_pos)
+            assert cleared_chest_nbt is None or (
+                "diamond" not in cleared_chest_nbt["snbt"]
+                and "Items:[]" in cleared_chest_nbt["snbt"]
+            )
+
+            # Undo で元の壁・床・型付き配列入りチェスト NBT・看板 NBT が完全復元されること
+            undo1 = mgr1.undo(apply1.tx_id)
+            assert undo1.status == "undone", undo1.partial_failures
+            assert undo1.conflict_cells == ()
+            restored1 = bridge.read_region(part1_bounds)
+            assert restored1.state_at(Vec3(bx, by + 1, bz)) == bridge.canonicalize_state(stone)
+            assert restored1.state_at(Vec3(bx, by + 3, bz)) == bridge.canonicalize_state(sand)
+            assert restored1.state_at(Vec3(bx + 1, by + 1, bz)) == bridge.canonicalize_state(wall_torch)
+            assert restored1.nbt_at(chest_pos) == read_chest_nbt
+            assert restored1.nbt_at(sign_pos) == read_sign_nbt
+
+            # ---------------------------------------------------------------
+            # Part 1b (Critical 2): 32,767 文字超過の大容量 Items チェスト分割往復 E2E
+            # ---------------------------------------------------------------
+            from worldforge.bridge import (
+                MAX_CHAT_COMMAND_UTF16_LEN,
+                build_setblock_commands,
+                serialize_canonical_snbt,
+                utf16_len,
+            )
+
+            large_chest_pos = Vec3(bx + 3, by + 1, bz + 2)
+            large_items = List[Compound](
+                [
+                    Compound(
+                        {
+                            "Slot": Byte(slot),
+                            "id": String("minecraft:paper"),
+                            "count": Int((slot % 16) + 1),
+                            "components": Compound(
+                                {
+                                    "minecraft:custom_data": Compound(
+                                        {
+                                            "slot_tag": String(f"slot_{slot:02d}"),
+                                            "payload": String(f"S{slot:02d}_" + ("Z" * 1450)),
+                                        }
+                                    )
+                                }
+                            ),
+                        }
+                    )
+                    for slot in range(27)
+                ]
+            )
+            large_chest_compound = Compound({"Items": large_items})
+            assert utf16_len(serialize_canonical_snbt(large_chest_compound)) > MAX_CHAT_COMMAND_UTF16_LEN
+            split_cmds = build_setblock_commands(
+                large_chest_pos, chest, large_chest_compound, suppress_updates=True
+            )
+            assert len(split_cmds) == 29  # setblock {} + set value [] + 27x append value {...}
+            assert all(utf16_len(c) <= MAX_CHAT_COMMAND_UTF16_LEN for c in split_cmds)
+
+            large_chest_nbt = normalize_be_nbt(large_chest_compound)
+            assert large_chest_nbt is not None
+            large_bounds = AABB(
+                Vec3(large_chest_pos.x, by, large_chest_pos.z),
+                Vec3(large_chest_pos.x, by + 1, large_chest_pos.z),
+            )
+            large_vol = BlockVolume()
+            large_vol.set(Vec3(large_chest_pos.x, by, large_chest_pos.z), stone)
+            large_vol.set(large_chest_pos, chest)
+
+            large_apply = mgr1.apply_volume(
+                large_vol,
+                bounds=large_bounds,
+                target_nbt={large_chest_pos: large_chest_nbt},
+            )
+            assert large_apply.status == "applied", large_apply.partial_failures
+            assert large_apply.partial_failures == ()
+
+            large_readback = bridge.read_region(large_bounds)
+            read_large_nbt = large_readback.nbt_at(large_chest_pos)
+            assert read_large_nbt is not None
+            assert bridge.nbt_matches(read_large_nbt, large_chest_nbt) is True
+            for slot in (0, 13, 26):
+                assert f'slot_tag:"slot_{slot:02d}"' in read_large_nbt["snbt"]
+
+            # Undo で大容量チェスト撤去 -> クリーン復元確認
+            large_undo = mgr1.undo(large_apply.tx_id)
+            assert large_undo.status == "undone", large_undo.partial_failures
+            journal1.close()
+
+            # ---------------------------------------------------------------
+            # Part 2: 3 棟造成融合・単一 sourceId 改修・競合スキップ安全 Undo E2E
+            # ---------------------------------------------------------------
+            # スーパーフラット地表 (y=0..6) の上（y_offset=10）へ斜面＋河川地形を配置
+            y_off = 10
+            raw_terrain = _make_river_and_slope_terrain()
+            shifted_terrain = BlockVolume()
+            for pos, st in raw_terrain:
+                shifted_terrain.set(Vec3(pos.x, pos.y + y_off, pos.z), st)
+
+            # テスト領域をクリアして斜面＋河川地形と範囲外プレイヤーチェストを実サーバーへ投入
+            world_bounds = AABB(Vec3(0, y_off, 0), Vec3(55, y_off + 28, 43))
+            surface = extract_surface_heightmap(shifted_terrain)
+            p_chest_x, p_chest_z = 1, 41
+            p_chest_pos = Vec3(p_chest_x, surface.height_at(p_chest_x, p_chest_z) + 1, p_chest_z)
+            p_chest_nbt = normalize_be_nbt({"Items": [{"id": "minecraft:emerald", "Count": 5, "Slot": 0}]})
+            assert p_chest_nbt is not None
+
+            seed_ops = [
+                BlockOp(pos, st, phase=2, reason="seed_terrain")
+                for pos, st in sorted(shifted_terrain, key=lambda kv: (kv[0].y, kv[0].z, kv[0].x))
+            ]
+            seed_ops.append(BlockOp(p_chest_pos, _CHEST, nbt=p_chest_nbt, phase=2, reason="seed_chest"))
+            seed_res = bridge.apply_phase_ops(seed_ops, suppress_updates=True)
+            assert seed_res.ok, seed_res.failed_ops
+
+            journal2 = UndoJournal(tmp_path / "vanilla_fusion_undo.sqlite")
+            try:
+                with LiveFusionWorkflow(
+                    bridge,
+                    journal2,
+                    build_id="m3_vanilla_e2e",
+                    state_root=tmp_path / "vanilla_state",
+                ) as wf:
+                    # 1. 実サーバーから既存地形＋チェスト NBT を読取
+                    existing = wf.read_existing_terrain(world_bounds)
+                    assert existing.surface.water_mask.any()
+                    assert p_chest_pos in existing.existing_block_entities
+                    server_chest_nbt = existing.snapshot.nbt_at(p_chest_pos)
+                    assert server_chest_nbt is not None
+                    assert "minecraft:emerald" in server_chest_nbt["snbt"]
+                    assert "Slot:0b" in server_chest_nbt["snbt"]
+                    assert "count:5" in server_chest_nbt["snbt"]
+
+                    # 2. 3 棟造成融合計画＆累積検証（0 エラー）
+                    plan = wf.plan_and_verify_fusion(
+                        existing,
+                        _three_building_placements(),
+                        fusion_id="vanilla_river_town",
+                        road_origin_xz=(4, 20),
+                        road_width=3,
+                        road_clearance_height=4,
+                        lantern_spacing=8,
+                        seed=2026,
+                    )
+                    assert plan.passed is True
+                    assert plan.error_count == 0
+
+                    # 3. 3 相ライブ適用＆実サーバー読戻し確認
+                    applied = wf.apply_fusion_live(plan)
+                    assert applied.apply_result.status == "applied", applied.apply_result.partial_failures
+                    assert applied.apply_result.partial_failures == ()
+                    assert applied.readback_snapshot.state_at(p_chest_pos) == bridge.canonicalize_state(_CHEST)
+                    assert applied.readback_snapshot.nbt_at(p_chest_pos) == server_chest_nbt
+
+                    # 4. 単一 sourceId 部分改修＆最小 3 相ライブ差分適用
+                    target_sid = "cottage_west.s1.south_window"
+                    patched = wf.patch_building_part_live(
+                        plan,
+                        "west_cottage",
+                        target_sid,
+                        {"roles": {"glazing": "minecraft:light_blue_stained_glass_pane"}},
+                    )
+                    assert patched.stage_report.passed is True
+                    assert patched.fusion_report.passed is True
+                    assert patched.apply_result.status == "applied", patched.apply_result.partial_failures
+                    assert patched.apply_result.partial_failures == ()
+                    assert len(patched.apply_result.diff.all_ops) < len(applied.apply_result.diff.all_ops) // 10
+
+                    # 5. 部分改修のクリーン Undo
+                    undo_patch = wf.safe_undo(patched.tx_id)
+                    assert undo_patch.status == "undone", undo_patch.partial_failures
+                    assert undo_patch.conflict_cells == ()
+
+                    # 6. 実サーバーへプレイヤー手修正競合を注入 -> 競合スキップ安全 Undo
+                    tx_record = journal2.get_transaction(applied.tx_id)
+                    assert tx_record is not None
+                    support_pos, conflict_pos = _find_conflict_and_support_pair(
+                        tx_record.before_cells,
+                        tx_record.applied_cells,
+                    )
+                    edit_res = bridge.apply_phase_ops([BlockOp(conflict_pos, _TORCH)])
+                    assert edit_res.ok, edit_res.failed_ops
+
+                    undo_fusion = wf.safe_undo(applied.tx_id)
+                    assert undo_fusion.status == "partial_undo"
+                    assert conflict_pos in undo_fusion.conflict_cells
+                    assert support_pos in undo_fusion.deferred_cells
+                    assert undo_fusion.partial_failures == ()
+
+                    final_snap = bridge.read_region(world_bounds)
+                    assert final_snap.state_at(conflict_pos) == bridge.canonicalize_state(_TORCH)
+                    assert final_snap.state_at(support_pos) == tx_record.applied_cells[support_pos].state
+                    assert final_snap.state_at(p_chest_pos) == bridge.canonicalize_state(_CHEST)
+                    assert final_snap.nbt_at(p_chest_pos) == server_chest_nbt
+            finally:
+                journal2.close()
     finally:
-        if proc.stdin:
-            proc.stdin.close()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            proc.wait(timeout=5)
+        server.stop()
+
+    # 終了後に起動した Java サーバープロセスが完全に終了（残留プロセスゼロ）していること
+    assert server.is_running is False
+    if server_pid is not None and os.name == "nt":
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, server_pid)
+        if handle:
+            wait_res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+            ctypes.windll.kernel32.CloseHandle(handle)
+            assert wait_res == 0, f"Java サーバープロセス PID={server_pid} が終了せず残留しています"
 
 
 def _make_compact_flat_terrain(*, size_x: int = 24, size_z: int = 24, height: int = 6) -> BlockVolume:

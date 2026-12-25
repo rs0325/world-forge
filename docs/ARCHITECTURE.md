@@ -5,7 +5,7 @@
 >
 > **確定事項（2026-12-25）**:
 > - **初期基準 Minecraft バージョン**: **`26.4.1`**（DataVersion `5141`）
-> - **ライブ連携主対象**: ローカル Fabric（シングルプレイ統合サーバー／専用サーバー）。WF-16a 着手時に `GDMC-HTTP` の `26.4.1` 対応可否を確認し、未対応または WF-16b 実測で不足が判明した場合は軽量 Fabric Mod ブリッジ（`tools/fabric-bridge`）を採用する。
+> - **ライブ連携主対象**: ローカル公式バニラ専用サーバー（`server-26.4.1.jar`、`127.0.0.1`・`online-mode=false`・Mod ゼロ）に対する純 Python 通信プロトコル＋コマンドブリッジ（`VanillaProtocolBridge` / MC 26.4.1 protocol 779）。`GdmcHttpBridge` は MC `1.21.11` 互換経路として維持する。
 > - **Undo 安全ポリシー**: 完全復元未確認の BlockEntity 上書きは既定拒否、Undo 時の他者変更セルは競合スキップ＋座標報告。
 > - **M1前半優先経路**: MCP サーバー（`ImageContent`）先行実装、CLI ラッパーは M1後半で追加。
 > - **リポジトリ構成**: 単一ローカルモノレポとして新規初期化（`mc-blueprint` 系 `develop` から MIT 出典明記で移植）。
@@ -20,7 +20,7 @@
 2. **細部装飾の省略・破綻・ペラペラ破風** → 8層の内部正規化階層と **簡潔 AI 入力 IR**、壁面/水平面を統一した局所座標 `(u, v, w)` の **意味論的建築部品ノード（窓枠・柱頭・持ち送り・軒下・梁接合部・円筒/アーチ/螺旋階段・小物）**、偶数幅棟＆逆さ階段裏打ち対応 **`RoofAssembly`** で解消。
 3. **接触面積不足・擬似浮遊・外皮ピンホールの素通り** → 描画形状（`VisualShape`、`16×16` マスク一本化）と衝突/支持形状（`PhysicalShape`）を分離した **二重形状モデル** と、面接触面積 $A_{\text{vis}}$・二段外皮ピンホール検査・`csgraph` 接地連結性・Dijkstra 片持ち長・スウィープ通行検査で解消。
 4. **盲目生成（`totalImageTokens: 0`）** → Stage 0〜4 累積再検証ゲート、ROI 優先撮影＋XYZ断面＋番号バッジ/不変 `sourceId` ラベル重畳 Viewer、および **送出(`L1`)・変換(`L2`)・モデル入力(`L3`)の3層分離契約** で構造的に解消。
-5. **静的出力と実ワールドの分断** → 静的出力（`.schem`/`.litematic`/`scene`）は純関数エクスポータとして分離しつつ、差分計画を共有する **`LiveWorldBridge`**（統一3相混在差分適用順＋競合検知付き安全 Undo＋既存地形読取）を導入（初期 `GDMC-HTTP` 実測 → 不足判明時のみ軽量 `Fabric Mod` へ段階移行）。
+5. **静的出力と実ワールドの分断** → 静的出力（`.schem`/`.litematic`/`scene`）は純関数エクスポータとして分離しつつ、差分計画を共有する **`LiveWorldBridge`**（統一3相混在差分適用順＋競合検知付き安全 Undo＋既存地形読取）を導入（MC `26.4.1` 正経路は Mod ゼロの純 Python **`VanillaProtocolBridge`**、`GdmcHttpBridge` は `1.21.11` 互換経路）。
 
 ---
 
@@ -51,13 +51,13 @@ world-forge/
 │   │                               #         cantilever.py, clearance.py, traversal.py, semantic.py, engine.py
 │   ├── render/                     # [拡張移植] scene.py, headless.py, camera_planner.py
 │   ├── bridge/                     # [新規] diff.py (共有3相差分計画), undo_journal.py,
-│   │                               #       gdmc_adapter.py, (条件付き) fabric_adapter.py
+│   │                               #       mc_protocol_26_4_1.py, nbt_codec.py, vanilla_bridge.py,
+│   │                               #       local_server.py, gdmc_adapter.py, live_workflow.py
 │   └── mcp/                        # [再設計] server.py (FastMCP), cli.py, image_contract.py
 ├── viewer/                         # [直接+拡張] TypeScript (three.js 0.187 + deepslate 0.27 + Playwright)
 │   └── src/                        # mesh/, light/ [直接移植], render/ (section_clip/overlays), ui/
 ├── tools/
-│   ├── shape-extractor/            # [新規・M1後半] 対象 MC 版実行時 Collision/Support VoxelShape 抽出 Mod
-│   └── fabric-bridge/              # [条件付き・M2] GDMC 実測で不足判明時のみ実装する軽量 Fabric Mod
+│   └── shape-extractor/            # [新規・M1後半] 対象 MC 版実行時 Collision/Support VoxelShape 抽出ツール
 └── tests/
     ├── fixtures/small_house/       # [M0 確定] 3トラック共通の正常/欠陥「小住宅リファレンス fixture」
     ├── unit/
@@ -76,7 +76,7 @@ flowchart LR
     BD --> Ver
     Store --> Static["Pure Exporters (.schem / .litematic / scene)"]
     Store --> Diff["bridge.plan_diff (3-Phase Diff)"]
-    Diff --> Live["LiveWorldBridge (GDMC-HTTP / 条件付き Fabric)"]
+    Diff --> Live["LiveWorldBridge (VanillaProtocolBridge 26.4.1 / GDMC-HTTP 1.21.11)"]
 ```
 
 ### 1.2 `mc-blueprint` 系資産の移植・廃棄境界マトリクス
@@ -239,12 +239,12 @@ M1〜M2 の Stage 0 は平坦仮想地盤＋`entryAnchor` のみとし（造成�
    - **事前保護**: 現在のアダプタで完全な NBT 取得・復元が確認できない既存 BlockEntity（チェスト等）が変更範囲に含まれる場合は既定で適用拒否（`UNSAFE_BLOCK_ENTITY_OVERWRITE`）。
    - **競合照合 Undo**: `undo(tx_id)` 時は現在ワールド状態を読戻して `applied_state` と照合し、一致セルのみ逆差分を同一の3相パイプラインで適用＋再読戻し確認。設置後にプレイヤーが手修正した不一致セルは既定で上書きせず `conflictCells` として報告する。
 
-### 5.2 既存接続方式の選定と条件付き Fabric ブリッジ（一次情報ベース）
+### 5.2 既存接続方式の選定と純 Python バニラプロトコル直接接続（一次情報ベース）
 
 | 方式 | 一次情報・特徴 | 採用方針 |
 | :--- | :--- | :--- |
-| **GDMC-HTTP (`1.8.4` / MC `1.21.11` 確認済)** | Fabric/NeoForge 対応、シングルプレイ統合サーバー＆専用サーバー両対応。HTTP ブロック読取/設置・チャンク NBT 取得・物理更新抑止あり。ネイティブ Undo なし。**`26.4.1` 配布有無は未確認**。 | **【初期確認候補】** WF-16a で `26.4.1` 対応配布があるか一次確認し、対応していれば Python 側 `UndoJournal` と組んで最速実証＋WF-16b 実測。**`26.4.1` 非対応の場合は速やかに軽量 Fabric Mod ブリッジへ切替**。 |
-| **軽量 Fabric Mod ブリッジ (`tools/fabric-bridge`)** | Loopback HTTP/WebSocket 受信と `MinecraftServer` メインスレッド分割適用（$\le 15\text{ ms/tick}$）・NBT 完全復元・トークン認証を直接制御可能。 | **【条件付き採用（`26.4.1` 非対応または WF-16b 不足判明時）】** 基準版 `26.4.1` で GDMC-HTTP が使えない場合、または実測で負荷凍結・NBT 復元不足が判明した場合に実装する。 |
+| **純 Python バニラプロトコルブリッジ (`VanillaProtocolBridge` / protocol 779)** | ローカル公式 `server-26.4.1.jar`（`127.0.0.1`・`online-mode=false`・**Mod ゼロ**）へ直接 TCP 接続。`LevelChunkWithLight` + 個別 `BlockEntityTagQuery` で完全 NBT 往復、X 方向連続 `/fill` 合体、32,767 文字分割、`tellraw @s` 完了同期バリア、8×8 タイル分割＋既存 `/forceload` 保全、`tick_budget_ms` ペース制御を提供。 | **【26.4.1 正式採用（Mod 完全廃止）】** 実公式バニラ `26.4.1` サーバーで Mod・Gradle・Fabric API 依存ゼロのまま完全ライブ E2E 動作。 |
+| **GDMC-HTTP (`1.8.4` / MC `1.21.11` 確認済)** | Fabric/NeoForge 対応、シングルプレイ統合サーバー＆専用サーバー両対応。HTTP ブロック読取/設置・チャンク NBT 取得・物理更新抑止あり。ネイティブ Undo なし。**`26.4.1` 配布は未提供**。 | **【MC `1.21.11` 互換経路として維持】** `GdmcHttpBridge` を残し、`26.4.1` は `VanillaProtocolBridge` を使用。 |
 | **WorldEdit 7.4 / FAWE API** | Java 内部 API で標準外部 HTTP/WS なし。FAWE は Paper 専用中心。 | **【初期スコープ外】** 将来 Paper 大規模運用が必要になった場合のみ再評価。 |
 | **Vanilla RCON / Axiom・Litematica ライブ** | RCON は高速領域読取不可・統合サーバー標準運用なし。Axiom/Litematica は公式外部自動編集 RPC 未確認。 | **【ライブ非採用】** Litematica は静的 `.litematic` 出力で対応。 |
 
@@ -271,7 +271,7 @@ flowchart LR
     subgraph M2["M2: スケール拡張 (並列)"]
         T2["T2: 大型地形+RegionSpool広域生成"]
         B2["B2: L/T字・入母屋複合屋根+District街区"]
-        L2["L2(条件付き): 軽量Fabricブリッジ"]
+        L2["L2: 純Pythonバニラプロトコルブリッジ (MC 26.4.1 / Modゼロ)"]
     end
 
     M3["M3: 地形×建築・街区の自然な造成融合 & 実ワールドE2E"]
@@ -304,7 +304,7 @@ flowchart LR
 | **M2** | **WF-21**: 大型地形（水系・侵食谷）と `RegionSpool` 広域ストリーミング・境界連結検証 | **Track T2** | WF-11b | `512³+` 領域の `<=2GiB` ストリーミング生成・実測に基づくタイル間連結方式選定・シームゼロ確認。 |
 | **M2** | **WF-22**: L/T字・入母屋・ドーマー 2D 距離場複合屋根ソルバ | **Track B2** | WF-13b, WF-14b | 多翼建築の谷樋・隅棟統合、ピンホール誤検出0件/欠陥検出100%。 |
 | **M2** | **WF-23**: `District` 街区・道路網・棟間非干渉・垂直移動（はしご/足場）拡張 | **Track B2** | WF-22 | 複数棟配置・道路クリアランス・街区パレット統制・垂直移動含む拡張通行検査。 |
-| **M2** | **WF-24 *(条件付き)***: 軽量 Fabric Mod ブリッジ（ティック分割適用・NBT 完全復元） | **Track L2** | WF-16b 判定 | WF-16b で GDMC-HTTP に具体的不足が判明した場合のみ実施。 |
+| **M2** | **WF-24**: 純 Python バニラプロトコルブリッジ（MC `26.4.1` protocol 779・Mod ゼロ・完全 NBT 往復・`tellraw` 同期バリア） | **Track L2** | WF-16b 判定 | 公式 `server-26.4.1.jar` 対向ライブ E2E 通過、Fabric Mod 完全廃止。 |
 | **M3** | **WF-31**: 敷地造成ソルバ（切盛土・石垣擁壁・高床基礎・法面植生）＆ Stage 0 造成ゲート有効化 | Fusion | WF-21, WF-22 | 斜面上の建築で浮遊床・垂直断崖ゼロ、基礎接地 100%、擁壁検証通過。 |
 | **M3** | **WF-32**: 地形追従街路・アプローチ階段ルーティングと街区×大型地形統合検証 | Fusion | WF-23, WF-31 | 等高線に沿う坂・階段・橋接続と街区〜全棟玄関の通行到達 100%。 |
 | **M3** | **WF-33**: 既存ワールド読取 → 造成融合生成 → ライブ段階設置・部分改修・安全 Undo E2E | Fusion+Live | WF-32, `LiveWorldBridge` | 実ゲーム既存地形上の Stage 0〜4 生成、3相ライブ設置、`sourceId` 部分修正、競合安全 Undo の統合完走。 |

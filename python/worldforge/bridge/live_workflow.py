@@ -1,6 +1,6 @@
 """WF-33: 既存ワールド読取→造成融合生成→ライブ段階設置・部分改修・安全 Undo 統合ワークフロー。
 
-任意の ``LiveWorldBridge``（``SimulatedMinecraftBridge`` / ``FabricBridgeAdapter`` /
+任意の ``LiveWorldBridge``（``SimulatedMinecraftBridge`` / ``VanillaProtocolBridge`` /
 ``GdmcHttpBridge``）上で以下の一貫パイプラインを提供する:
 
 1. ``read_existing_terrain``: 既存ワールド領域を読み取り、WF-31 ``extract_surface_heightmap`` で
@@ -192,6 +192,7 @@ def _preserved_nbt_for_apply(
     bounds: AABB,
     explicit_nbt: Mapping[Vec3, dict[str, Any]] | None = None,
     only_positions: Collection[Vec3] | None = None,
+    canonicalize_state: Any = None,
 ) -> dict[Vec3, dict[str, Any]]:
     """変更されない既存 BlockEntity の NBT を保持し、意図しない上書き差分を防ぐ。"""
     pos_filter = frozenset(only_positions) if only_positions is not None else None
@@ -203,6 +204,9 @@ def _preserved_nbt_for_apply(
             continue
         before_state = terrain.snapshot.state_at(pos)
         after_state = target_volume.get(pos) or AIR
+        if callable(canonicalize_state):
+            before_state = canonicalize_state(before_state)
+            after_state = canonicalize_state(after_state)
         if before_state == after_state:
             nbt_out[pos] = copy.deepcopy(nbt_data)
     if explicit_nbt:
@@ -642,6 +646,7 @@ class LiveFusionWorkflow:
             plan.fusion_result.volume,
             apply_bounds,
             explicit_nbt=target_nbt,
+            canonicalize_state=getattr(self.bridge, "canonicalize_state", None),
         )
         apply_result = self.session.apply_volume(
             plan.fusion_result.volume,
@@ -892,6 +897,7 @@ class LiveFusionWorkflow:
             updated_vol,
             changed_bounds,
             only_positions=changed_positions,
+            canonicalize_state=getattr(self.bridge, "canonicalize_state", None),
         )
         try:
             apply_result = self.session.apply_volume(

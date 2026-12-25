@@ -3,7 +3,7 @@
 WF-21（大型ストリーミング地形＋境界連続性検証）、
 WF-22（2D SDF 複合屋根＋Authoring IR 統合配線＋部品カタログ統合）、
 WF-23（District 街区＋はしご/足場垂直移動＋街区検証＋Playwright 撮影）、
-WF-24（MC 26.4.1 軽量 Fabric Mod ブリッジ契約整合）を一貫検証する。
+WF-24（MC 26.4.1 純 Python バニラプロトコルブリッジ契約整合）を一貫検証する。
 """
 
 from __future__ import annotations
@@ -19,10 +19,14 @@ from mcp.types import ImageContent, TextContent
 from PIL import Image
 
 from worldforge.bridge import (
-    DEFAULT_FABRIC_BRIDGE_URL,
     DEFAULT_TICK_BUDGET_MS,
+    DEFAULT_VANILLA_HOST,
+    DEFAULT_VANILLA_PORT,
+    MC_DATA_VERSION,
+    MC_PROTOCOL_VERSION,
     TARGET_BASELINE_MC_VERSION,
-    FabricBridgeAdapter,
+    LiveWorldBridge,
+    VanillaProtocolBridge,
 )
 from worldforge.ir import (
     AUTHORING_IR_VERSION,
@@ -57,7 +61,6 @@ from worldforge.verify import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FABRIC_BRIDGE_DIR = REPO_ROOT / "tools" / "fabric-bridge"
 
 
 def _irimoya_dormer_manor_ir() -> dict[str, Any]:
@@ -500,34 +503,26 @@ def test_m2_large_terrain_river_valley_spool_and_boundary_continuity(tmp_path: P
     assert report.severed_trees == 0
 
 
-def test_m2_fabric_bridge_metadata_and_adapter_contract() -> None:
-    """(d) tools/fabric-bridge メタデータと FabricBridgeAdapter 契約整合を確認。"""
-    props = _parse_gradle_properties(FABRIC_BRIDGE_DIR / "gradle.properties")
-    assert props["minecraft_version"] == TARGET_BASELINE_MC_VERSION == "26.4.1"
-    assert props["data_version"] == "5141"
-
-    mod_meta = json.loads(
-        (FABRIC_BRIDGE_DIR / "src" / "main" / "resources" / "fabric.mod.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert mod_meta["id"] == "worldforge-fabric-bridge"
-    assert mod_meta["depends"]["minecraft"] == "~26.4.1"
-    assert mod_meta["depends"]["java"] == ">=25"
-
-    adapter = FabricBridgeAdapter(
-        base_url=DEFAULT_FABRIC_BRIDGE_URL,
-        auth_token="test-token",
-        tick_budget_ms=DEFAULT_TICK_BUDGET_MS,
-    )
-    assert adapter.base_url == "http://127.0.0.1:9100"
+def test_m2_vanilla_protocol_bridge_metadata_and_contract() -> None:
+    """(d) MC 26.4.1 純 Python バニラプロトコルブリッジ契約整合と Mod 非同梱を確認。"""
+    assert not (REPO_ROOT / "tools" / "fabric-bridge").exists()
+    assert TARGET_BASELINE_MC_VERSION == "26.4.1"
+    assert MC_PROTOCOL_VERSION == 779
+    assert MC_DATA_VERSION == 5141
+    assert DEFAULT_VANILLA_HOST == "127.0.0.1"
+    assert DEFAULT_VANILLA_PORT == 25565
     assert DEFAULT_TICK_BUDGET_MS == 15
 
-    # Java 側のエンドポイント・認証契約が Adapter 側と一致していること
-    java_dir = FABRIC_BRIDGE_DIR / "src" / "main" / "java" / "worldforge" / "fabricbridge"
-    server_src = (java_dir / "BridgeHttpServer.java").read_text(encoding="utf-8")
-    for endpoint in ("/v1/capabilities", "/v1/region", "/v1/apply"):
-        assert f'"{endpoint}"' in server_src
-    assert '"dataVersion"' in server_src
-    assert '"supportsBlockEntityRead"' in server_src
-    assert '"supportsBlockEntityWrite"' in server_src
+    bridge = VanillaProtocolBridge(
+        host=DEFAULT_VANILLA_HOST,
+        port=DEFAULT_VANILLA_PORT,
+        tick_budget_ms=DEFAULT_TICK_BUDGET_MS,
+    )
+    assert isinstance(bridge, LiveWorldBridge)
+    caps = bridge.get_capabilities()
+    assert caps.adapter_name == "vanilla-protocol-26.4.1"
+    assert caps.mc_version == "26.4.1"
+    assert caps.supports_block_entity_read is True
+    assert caps.supports_block_entity_write is True
+    assert caps.supports_suppress_updates is True
+    assert caps.can_safely_roundtrip_block_entities is True
