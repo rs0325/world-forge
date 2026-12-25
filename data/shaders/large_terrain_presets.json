@@ -1,0 +1,251 @@
+{
+  "version": 1,
+  "description": "WF-21 大型地形プリセット定義（水系・侵食谷・河床地層・河畔植生、MC 26.4.1 バニラ ID のみ）",
+  "presets": {
+    "river_valley": {
+      "description": "蛇行河川と非対称侵食谷・河畔広葉樹および高地針葉樹を備える温帯流域地形",
+      "base_height_ratio": 0.44,
+      "relief_ratio": 0.42,
+      "water_level_ratio": 0.30,
+      "cold_biome": false,
+      "macro": {
+        "continental_wavelength": 240.0,
+        "ridge_wavelength": 135.0,
+        "detail_wavelength": 42.0,
+        "warp_wavelength": 180.0,
+        "warp_amplitude": 36.0,
+        "continental_weight": 0.48,
+        "ridge_weight": 0.36,
+        "detail_weight": 0.16,
+        "basin_strength": 0.0,
+        "basin_wavelength": 260.0,
+        "coastal_enabled": false,
+        "coastal_wavelength": 240.0,
+        "coastal_slope": 0.0
+      },
+      "river": {
+        "spacing": 210.0,
+        "meander_wavelength": 150.0,
+        "meander_amplitude": 46.0,
+        "half_width": 8.5,
+        "channel_depth": 5.5,
+        "valley_width_multiplier": 4.8,
+        "bank_width_multiplier": 1.65,
+        "attack_slope_scale": 0.72,
+        "slip_slope_scale": 1.32,
+        "tributary_enabled": true,
+        "tributary_spacing": 250.0,
+        "tributary_half_width": 5.0,
+        "tributary_depth": 3.5,
+        "delta_flare": 0.0
+      },
+      "river_materials": {
+        "bed_center": [
+          ["minecraft:gravel", 0.42],
+          ["minecraft:cobblestone", 0.24],
+          ["minecraft:sand", 0.20],
+          ["minecraft:clay", 0.14]
+        ],
+        "bed_edge": [
+          ["minecraft:sand", 0.40],
+          ["minecraft:gravel", 0.30],
+          ["minecraft:clay", 0.20],
+          ["minecraft:mud", 0.10]
+        ],
+        "bank": [
+          ["minecraft:gravel", 0.34],
+          ["minecraft:sand", 0.30],
+          ["minecraft:coarse_dirt", 0.20],
+          ["minecraft:cobblestone", 0.16]
+        ],
+        "bank_margin": 2
+      },
+      "vegetation": {
+        "min_distance": 8.5,
+        "max_slope": 0.85,
+        "riparian_width": 26.0,
+        "riparian_species": [
+          ["oak", 0.48],
+          ["birch", 0.34],
+          ["cedar", 0.18]
+        ],
+        "upland_species": [
+          ["oak", 0.30],
+          ["pine", 0.26],
+          ["spruce", 0.24],
+          ["birch", 0.20]
+        ],
+        "alpine_species": [
+          ["spruce", 0.50],
+          ["pine", 0.34],
+          ["cedar", 0.16]
+        ],
+        "alpine_tree_min_ratio": 0.52,
+        "tree_line_ratio": 0.78
+      }
+    },
+    "alpine_basin": {
+      "description": "高峻な山嶺に囲まれた山岳盆地と渓流・寒冷針葉樹帯を備える高山地形",
+      "base_height_ratio": 0.48,
+      "relief_ratio": 0.46,
+      "water_level_ratio": 0.26,
+      "cold_biome": true,
+      "macro": {
+        "continental_wavelength": 210.0,
+        "ridge_wavelength": 105.0,
+        "detail_wavelength": 34.0,
+        "warp_wavelength": 150.0,
+        "warp_amplitude": 28.0,
+        "continental_weight": 0.32,
+        "ridge_weight": 0.52,
+        "detail_weight": 0.16,
+        "basin_strength": 0.42,
+        "basin_wavelength": 240.0,
+        "coastal_enabled": false,
+        "coastal_wavelength": 220.0,
+        "coastal_slope": 0.0
+      },
+      "river": {
+        "spacing": 190.0,
+        "meander_wavelength": 120.0,
+        "meander_amplitude": 34.0,
+        "half_width": 6.0,
+        "channel_depth": 4.5,
+        "valley_width_multiplier": 3.8,
+        "bank_width_multiplier": 1.45,
+        "attack_slope_scale": 0.65,
+        "slip_slope_scale": 1.18,
+        "tributary_enabled": true,
+        "tributary_spacing": 200.0,
+        "tributary_half_width": 4.0,
+        "tributary_depth": 3.0,
+        "delta_flare": 0.0
+      },
+      "river_materials": {
+        "bed_center": [
+          ["minecraft:cobblestone", 0.38],
+          ["minecraft:gravel", 0.36],
+          ["minecraft:mossy_cobblestone", 0.16],
+          ["minecraft:clay", 0.10]
+        ],
+        "bed_edge": [
+          ["minecraft:gravel", 0.48],
+          ["minecraft:cobblestone", 0.24],
+          ["minecraft:sand", 0.16],
+          ["minecraft:clay", 0.12]
+        ],
+        "bank": [
+          ["minecraft:gravel", 0.40],
+          ["minecraft:cobblestone", 0.28],
+          ["minecraft:andesite", 0.18],
+          ["minecraft:coarse_dirt", 0.14]
+        ],
+        "bank_margin": 2
+      },
+      "vegetation": {
+        "min_distance": 9.0,
+        "max_slope": 0.80,
+        "riparian_width": 20.0,
+        "riparian_species": [
+          ["spruce", 0.44],
+          ["birch", 0.30],
+          ["cedar", 0.26]
+        ],
+        "upland_species": [
+          ["spruce", 0.48],
+          ["pine", 0.34],
+          ["cedar", 0.18]
+        ],
+        "alpine_species": [
+          ["spruce", 0.56],
+          ["pine", 0.32],
+          ["cedar", 0.12]
+        ],
+        "alpine_tree_min_ratio": 0.44,
+        "tree_line_ratio": 0.72
+      }
+    },
+    "coastal_delta": {
+      "description": "海域へ注ぐ分流河川・広い河口三角州・海岸段丘を備える沿岸大型地形",
+      "base_height_ratio": 0.34,
+      "relief_ratio": 0.34,
+      "water_level_ratio": 0.32,
+      "cold_biome": false,
+      "macro": {
+        "continental_wavelength": 260.0,
+        "ridge_wavelength": 150.0,
+        "detail_wavelength": 46.0,
+        "warp_wavelength": 190.0,
+        "warp_amplitude": 40.0,
+        "continental_weight": 0.58,
+        "ridge_weight": 0.24,
+        "detail_weight": 0.18,
+        "basin_strength": 0.0,
+        "basin_wavelength": 260.0,
+        "coastal_enabled": true,
+        "coastal_wavelength": 280.0,
+        "coastal_slope": 0.52
+      },
+      "river": {
+        "spacing": 200.0,
+        "meander_wavelength": 140.0,
+        "meander_amplitude": 42.0,
+        "half_width": 10.0,
+        "channel_depth": 4.8,
+        "valley_width_multiplier": 4.2,
+        "bank_width_multiplier": 1.85,
+        "attack_slope_scale": 0.82,
+        "slip_slope_scale": 1.38,
+        "tributary_enabled": true,
+        "tributary_spacing": 210.0,
+        "tributary_half_width": 6.5,
+        "tributary_depth": 3.5,
+        "delta_flare": 0.65
+      },
+      "river_materials": {
+        "bed_center": [
+          ["minecraft:sand", 0.42],
+          ["minecraft:gravel", 0.28],
+          ["minecraft:clay", 0.20],
+          ["minecraft:mud", 0.10]
+        ],
+        "bed_edge": [
+          ["minecraft:sand", 0.48],
+          ["minecraft:clay", 0.24],
+          ["minecraft:mud", 0.16],
+          ["minecraft:gravel", 0.12]
+        ],
+        "bank": [
+          ["minecraft:sand", 0.46],
+          ["minecraft:gravel", 0.24],
+          ["minecraft:mud", 0.18],
+          ["minecraft:clay", 0.12]
+        ],
+        "bank_margin": 3
+      },
+      "vegetation": {
+        "min_distance": 9.5,
+        "max_slope": 0.80,
+        "riparian_width": 30.0,
+        "riparian_species": [
+          ["oak", 0.46],
+          ["birch", 0.36],
+          ["cedar", 0.18]
+        ],
+        "upland_species": [
+          ["oak", 0.38],
+          ["birch", 0.26],
+          ["pine", 0.20],
+          ["cedar", 0.16]
+        ],
+        "alpine_species": [
+          ["pine", 0.46],
+          ["spruce", 0.34],
+          ["cedar", 0.20]
+        ],
+        "alpine_tree_min_ratio": 0.56,
+        "tree_line_ratio": 0.80
+      }
+    }
+  }
+}
