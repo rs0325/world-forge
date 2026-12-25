@@ -1,10 +1,11 @@
 """WF-02b PhysicalShape を用いたスウィープ通行性検査 (TRAVERSAL_UNREACHABLE)。
 
-M1 対象（床・上下ハーフ・直進/コーナー階段・開状態の扉/フェンスゲート）について、
-隣接ステップ ``(p -> q)``（踏面高差 ``[-1.0, +0.5]`` マス = 16単位系で ``[-16, +8]``）を
-移動中のスウィープ外接箱（プレイヤー高さ ``1.8`` マス、幅 ``0.6`` マス）と各セルの開状態
-``PhysicalShape`` 衝突箱の交差で判定し、``entryAnchor`` から各階主要床および任意ターゲット点への
-到達性を検査する（はしご・足場は M2 対象外）。
+M1 対象（床・上下ハーフ・直進/コーナー階段・開状態の扉/フェンスゲート）に加え、
+M2 拡張（``allow_vertical_movement=True`` 時）では ``minecraft:ladder``・
+``minecraft:scaffolding`` による垂直昇降（``dy = ±1``、身体クリアランス幅 ``0.6`` × 高さ
+``1.8`` マスの交差検査、上端/下端および各階床への乗降り）を検証する。
+
+既定値 ``allow_vertical_movement=False`` では M1 挙動（はしご・足場除外）を 100% 維持する。
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ MAX_STEP_UP_16 = 8     # +0.5 マス
 MAX_STEP_DOWN_16 = -16  # -1.0 マス
 
 _M2_VERTICAL_EXCLUDED = frozenset({"ladder", "scaffolding"})
+_CLIMBABLE_BLOCKS = _M2_VERTICAL_EXCLUDED
 _HORIZONTAL_STEPS: tuple[tuple[int, int], ...] = (
     (1, 0),
     (-1, 0),
@@ -81,6 +83,10 @@ class _PhysicalShapeCache:
 
 def _block_name(state: BlockState) -> str:
     return state.id.partition(":")[2]
+
+
+def _is_climbable(state: BlockState | None) -> bool:
+    return state is not None and _block_name(state) in _CLIMBABLE_BLOCKS
 
 
 def _is_bottom_stairs(state: BlockState) -> bool:
@@ -156,8 +162,10 @@ def _walk_nodes_for_support_cell(
     volume: Volume,
     pos: Vec3,
     cache: _PhysicalShapeCache,
+    *,
+    allow_vertical_movement: bool = False,
 ) -> tuple[WalkNode, ...]:
-    """指定セルを支持体とする有効な歩行立ち位置ノード群を返す。"""
+    """指定セルを支持体（または垂直移動ブロック）とする有効な立ち位置ノード群を返す。"""
     if pos in cache.openings:
         return ()
     state = volume.get(pos)
@@ -165,7 +173,21 @@ def _walk_nodes_for_support_cell(
         return ()
     name = _block_name(state)
     if name in _M2_VERTICAL_EXCLUDED:
-        return ()
+        if not allow_vertical_movement:
+            return ()
+        candidates: list[WalkNode] = []
+        for foot_h16 in (pos.y * 16, (pos.y + 1) * 16):
+            stand_box = (
+                pos.x * _BLOCK_SUB + _HALF_WIDTH_LO,
+                foot_h16 * _SUB_SCALE,
+                pos.z * _BLOCK_SUB + _HALF_WIDTH_LO,
+                pos.x * _BLOCK_SUB + _HALF_WIDTH_HI,
+                foot_h16 * _SUB_SCALE + _PLAYER_HEIGHT_SUB,
+                pos.z * _BLOCK_SUB + _HALF_WIDTH_HI,
+            )
+            if not _sweep_collides(volume, stand_box, cache):
+                candidates.append((pos, foot_h16, (0, 0)))
+        return tuple(candidates)
 
     shape = cache.get(state)
     # 扉・フェンスゲートなどの開通セルは支持床ではなく通過空間として扱う
@@ -176,7 +198,7 @@ def _walk_nodes_for_support_cell(
     if surf_h is None:
         return ()
 
-    candidates: list[WalkNode] = []
+    candidates = []
     levels = [(pos.y * 16 + surf_h, (0, 0))]
     if _is_bottom_stairs(state):
         # 下段では体の先端を段鼻に合わせる。横幅は上段の角を含めて衝突検査する。
@@ -196,6 +218,30 @@ def _walk_nodes_for_support_cell(
             candidates.append((pos, foot_h16, (ox, oz)))
 
     return tuple(candidates)
+
+
+def _can_climb_vertical(
+    volume: Volume,
+    src: WalkNode,
+    dst: WalkNode,
+    cache: _PhysicalShapeCache,
+) -> bool:
+    """同一 (x, z) 列のはしご・足場間（および直下床との乗降り）の垂直スウィープ可否を判定する。"""
+    p, hp, _ = src
+    q, hq, _ = dst
+    if p.x != q.x or p.z != q.z or abs(p.y - q.y) > 1:
+        return False
+    if abs(hq - hp) > 16:
+        return False
+    sweep_box = (
+        p.x * _BLOCK_SUB + _HALF_WIDTH_LO,
+        min(hp, hq) * _SUB_SCALE,
+        p.z * _BLOCK_SUB + _HALF_WIDTH_LO,
+        p.x * _BLOCK_SUB + _HALF_WIDTH_HI,
+        max(hp, hq) * _SUB_SCALE + _PLAYER_HEIGHT_SUB,
+        p.z * _BLOCK_SUB + _HALF_WIDTH_HI,
+    )
+    return not _sweep_collides(volume, sweep_box, cache)
 
 
 def _can_step(
@@ -223,10 +269,17 @@ def _resolve_anchor_nodes(
     volume: Volume,
     anchor: Vec3,
     cache: _PhysicalShapeCache,
+    *,
+    allow_vertical_movement: bool = False,
 ) -> tuple[WalkNode, ...]:
     """アンカー座標（床上空気または床セル自身）に対応する立ち位置ノードを解決する。"""
     for candidate in (anchor + Vec3(0, -1, 0), anchor):
-        nodes = _walk_nodes_for_support_cell(volume, candidate, cache)
+        nodes = _walk_nodes_for_support_cell(
+            volume,
+            candidate,
+            cache,
+            allow_vertical_movement=allow_vertical_movement,
+        )
         if nodes:
             return nodes
     return ()
@@ -273,6 +326,7 @@ def analyze_traversal(
     planned_entry: bool = False,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     normalized_ir: NormalizedIR | None = None,
+    allow_vertical_movement: bool = False,
 ) -> TraversalAnalysis:
     """玄関から各目標への到達性を返す。planned_entry は扉設置前の玄関上下 2 セルだけを仮開口する。"""
     resolved_anchor = entry_anchor
@@ -297,7 +351,12 @@ def analyze_traversal(
     if planned_entry:
         openings = frozenset((resolved_anchor, resolved_anchor + Vec3(0, 1, 0)))
     cache = _PhysicalShapeCache(physical_shapes, openings)
-    start_nodes = _resolve_anchor_nodes(volume, resolved_anchor, cache)
+    start_nodes = _resolve_anchor_nodes(
+        volume,
+        resolved_anchor,
+        cache,
+        allow_vertical_movement=allow_vertical_movement,
+    )
     if not start_nodes:
         return TraversalAnalysis(
             start_nodes=(),
@@ -318,7 +377,12 @@ def analyze_traversal(
     def get_nodes(sup: Vec3) -> tuple[WalkNode, ...]:
         cached = nodes_cache.get(sup)
         if cached is None:
-            cached = _walk_nodes_for_support_cell(volume, sup, cache)
+            cached = _walk_nodes_for_support_cell(
+                volume,
+                sup,
+                cache,
+                allow_vertical_movement=allow_vertical_movement,
+            )
             nodes_cache[sup] = cached
         return cached
 
@@ -328,12 +392,33 @@ def analyze_traversal(
     while queue:
         cur = queue.popleft()
         p, hp, _ = cur
+        cur_climbable = allow_vertical_movement and _is_climbable(volume.get(p))
 
-        # 同セル内の階段段差遷移
+        # 同セル内の階段段差遷移または垂直移動セル内昇降
         for nxt in get_nodes(p):
-            if nxt not in visited and _can_step(volume, cur, nxt, cache):
+            if nxt in visited:
+                continue
+            if cur_climbable:
+                if _can_climb_vertical(volume, cur, nxt, cache):
+                    visited.add(nxt)
+                    queue.append(nxt)
+            elif _can_step(volume, cur, nxt, cache):
                 visited.add(nxt)
                 queue.append(nxt)
+
+        # M2 垂直移動: 同一 (x, z) 列の dy = ±1 昇降（はしご・足場沿いおよび直下床との乗降り）
+        if allow_vertical_movement:
+            for dy in (-1, 1):
+                q = Vec3(p.x, p.y + dy, p.z)
+                q_climbable = _is_climbable(volume.get(q))
+                if not (cur_climbable or q_climbable):
+                    continue
+                for nxt in get_nodes(q):
+                    if nxt in visited:
+                        continue
+                    if _can_climb_vertical(volume, cur, nxt, cache):
+                        visited.add(nxt)
+                        queue.append(nxt)
 
         # 水平 4 近傍へのステップ遷移 (y は -2..+1 範囲のみ確認)
         for dx, dz in _HORIZONTAL_STEPS:
@@ -352,7 +437,10 @@ def analyze_traversal(
                         queue.append(nxt)
 
     reachable_supports = frozenset(node[0] for node in visited)
-    reachable_stands = frozenset(node[0] + Vec3(0, 1, 0) for node in visited)
+    reachable_stands = frozenset(
+        node[0] if node[1] == node[0].y * 16 else node[0] + Vec3(0, 1, 0)
+        for node in visited
+    )
 
     unreachable: list[Vec3] = []
     for tgt in resolved_targets:
@@ -381,6 +469,7 @@ def detect_traversal_unreachable(
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     normalized_ir: NormalizedIR | None = None,
     traversal_analysis: TraversalAnalysis | None = None,
+    allow_vertical_movement: bool = False,
 ) -> list[ViolationItem]:
     """``entryAnchor`` から到達不能なターゲットを ``TRAVERSAL_UNREACHABLE`` として報告する。"""
     analysis = traversal_analysis or analyze_traversal(
@@ -390,6 +479,7 @@ def detect_traversal_unreachable(
         planned_entry=planned_entry,
         physical_shapes=physical_shapes,
         normalized_ir=normalized_ir,
+        allow_vertical_movement=allow_vertical_movement,
     )
     if not analysis.unreachable_targets:
         return []
@@ -412,3 +502,25 @@ def detect_traversal_unreachable(
             )
         )
     return violations
+
+
+def verify_traversal(
+    volume: Volume,
+    *,
+    entry_anchor: Vec3 | None = None,
+    targets: Sequence[Vec3] | None = None,
+    planned_entry: bool = False,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    normalized_ir: NormalizedIR | None = None,
+    allow_vertical_movement: bool = False,
+) -> list[ViolationItem]:
+    """スウィープ通行性検証のエントリポイント（既定 ``allow_vertical_movement=False`` で M1 互換）。"""
+    return detect_traversal_unreachable(
+        volume,
+        entry_anchor=entry_anchor,
+        targets=targets,
+        planned_entry=planned_entry,
+        physical_shapes=physical_shapes,
+        normalized_ir=normalized_ir,
+        allow_vertical_movement=allow_vertical_movement,
+    )
