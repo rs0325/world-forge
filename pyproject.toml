@@ -35,6 +35,7 @@ path = "python/worldforge/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["python/worldforge"]
+artifacts = ["python/worldforge/blockdata/data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

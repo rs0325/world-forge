@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import zipfile
+import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -273,32 +275,265 @@ def extract_models_from_client_jar(
     return result
 
 
-def extract_faces_from_client_jar(
-    client_jar: Path, blocks: Mapping[str, Mapping[str, Any]]
-) -> dict[str, dict[str, Any]]:
-    """client JAR から半透明対応の 6 面（down/up/north/south/west/east）OKLab 色情報を抽出する。"""
-    from PIL import Image
+def _slice_first_animation_frame(rgba: np.ndarray) -> np.ndarray:
+    """縦長アニメーション PNG（height > width かつ height % width == 0）を先頭 1 フレームへ切り出す。"""
+    h, w, _ = rgba.shape
+    if h > w and w > 0 and h % w == 0:
+        return rgba[:w, :w, :]
+    return rgba
+
+
+def _decode_png_rgba_01_pure(raw_bytes: bytes) -> np.ndarray:
+    """外部依存ゼロ（標準ライブラリ＋NumPy）で PNG バイト列を ``(H, W, 4)`` 0..1 float64 へデコードする。
+
+    低ビット深度グレースケールおよび 16bit RGB/グレースケールの ``tRNS`` 透過判定は、
+    8bit 変換前の元サンプル値で行ってから 8bit へ変換する。
+    """
+    if len(raw_bytes) < 8 or raw_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise WorldForgeError("不正な PNG ヘッダです")
+
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    palette: bytes | None = None
+    trns: bytes | None = None
+    idat_chunks: list[bytes] = []
+
+    while pos + 8 <= len(raw_bytes):
+        length, chunk_type = struct.unpack(">I4s", raw_bytes[pos : pos + 8])
+        pos += 8
+        chunk_data = raw_bytes[pos : pos + length]
+        pos += length + 4  # CRC をスキップ
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk_data)
+        elif chunk_type == b"PLTE":
+            palette = chunk_data
+        elif chunk_type == b"tRNS":
+            trns = chunk_data
+        elif chunk_type == b"IDAT":
+            idat_chunks.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    if width <= 0 or height <= 0 or interlace != 0:
+        raise WorldForgeError(
+            f"未対応の PNG 形式です (w={width}, h={height}, depth={bit_depth}, type={color_type}, interlace={interlace})"
+        )
+
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    channels = channels_map.get(color_type)
+    if channels is None:
+        raise WorldForgeError(f"未対応の PNG color_type です: {color_type}")
+
+    raw = zlib.decompress(b"".join(idat_chunks))
+    bits_per_pixel = channels * bit_depth
+    bpp = max(1, (bits_per_pixel + 7) // 8)
+    stride = (width * bits_per_pixel + 7) // 8
+
+    rows = np.empty((height, stride), dtype=np.uint8)
+    prev = np.zeros(stride, dtype=np.uint8)
+    idx = 0
+    for y in range(height):
+        flt = raw[idx]
+        idx += 1
+        scan = np.frombuffer(raw, dtype=np.uint8, count=stride, offset=idx).copy()
+        idx += stride
+        if flt == 0:
+            cur = scan
+        elif flt == 1:  # Sub
+            cur = scan
+            for i in range(bpp, stride):
+                cur[i] = (int(cur[i]) + int(cur[i - bpp])) & 0xFF
+        elif flt == 2:  # Up
+            cur = ((scan.astype(np.uint16) + prev.astype(np.uint16)) & 0xFF).astype(np.uint8)
+        elif flt == 3:  # Average
+            cur = scan
+            for i in range(stride):
+                left = int(cur[i - bpp]) if i >= bpp else 0
+                up = int(prev[i])
+                cur[i] = (int(cur[i]) + ((left + up) >> 1)) & 0xFF
+        elif flt == 4:  # Paeth
+            cur = scan
+            for i in range(stride):
+                a = int(cur[i - bpp]) if i >= bpp else 0
+                b = int(prev[i])
+                c = int(prev[i - bpp]) if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (int(cur[i]) + pr) & 0xFF
+        else:
+            raise WorldForgeError(f"未対応の PNG フィルタ種別です: {flt}")
+        rows[y] = cur
+        prev = cur
+
+    # 元サンプル値（tRNS 透過判定用）と 8bit 変換済みサンプル値を分離構築
+    if bit_depth == 8:
+        raw_samples = rows.reshape(height, width, channels)
+        samples = raw_samples
+    elif bit_depth == 16:
+        raw_samples = rows.view(">u2").reshape(height, width, channels)
+        samples = (raw_samples >> 8).astype(np.uint8)
+    elif bit_depth in (1, 2, 4):
+        pixels_per_byte = 8 // bit_depth
+        mask_val = (1 << bit_depth) - 1
+        expanded = np.empty((height, width), dtype=np.uint8)
+        for shift_idx in range(pixels_per_byte):
+            shift = 8 - bit_depth * (shift_idx + 1)
+            cols = np.arange(shift_idx, width, pixels_per_byte)
+            byte_cols = np.arange(len(cols))
+            expanded[:, cols] = (rows[:, byte_cols] >> shift) & mask_val
+        raw_samples = expanded.reshape(height, width, 1)
+        if color_type == 0:
+            scaled = (expanded.astype(np.uint16) * 255 // mask_val).astype(np.uint8)
+            samples = scaled.reshape(height, width, 1)
+        else:
+            samples = raw_samples
+    else:
+        raise WorldForgeError(f"未対応の PNG bit_depth です: {bit_depth}")
+
+    rgba = np.empty((height, width, 4), dtype=np.uint8)
+    if color_type == 6:  # RGBA
+        rgba = samples
+    elif color_type == 2:  # RGB
+        rgba[:, :, :3] = samples
+        rgba[:, :, 3] = 255
+        if trns is not None and len(trns) >= 6:
+            tr, tg, tb = struct.unpack(">HHH", trns[:6])
+            key_mask = (
+                (raw_samples[:, :, 0] == tr)
+                & (raw_samples[:, :, 1] == tg)
+                & (raw_samples[:, :, 2] == tb)
+            )
+            rgba[key_mask, 3] = 0
+    elif color_type == 4:  # Grayscale + Alpha
+        g = samples[:, :, 0]
+        rgba[:, :, 0] = g
+        rgba[:, :, 1] = g
+        rgba[:, :, 2] = g
+        rgba[:, :, 3] = samples[:, :, 1]
+    elif color_type == 0:  # Grayscale
+        g = samples[:, :, 0]
+        rgba[:, :, 0] = g
+        rgba[:, :, 1] = g
+        rgba[:, :, 2] = g
+        rgba[:, :, 3] = 255
+        if trns is not None and len(trns) >= 2:
+            tgray = struct.unpack(">H", trns[:2])[0]
+            rgba[raw_samples[:, :, 0] == tgray, 3] = 0
+    elif color_type == 3:  # Indexed (PLTE)
+        if palette is None:
+            raise WorldForgeError("Indexed PNG に PLTE チャンクがありません")
+        pal_rgb = np.frombuffer(palette, dtype=np.uint8).reshape(-1, 3)
+        pal_alpha = np.full((len(pal_rgb),), 255, dtype=np.uint8)
+        if trns is not None:
+            t_arr = np.frombuffer(trns, dtype=np.uint8)
+            pal_alpha[: min(len(t_arr), len(pal_alpha))] = t_arr[: len(pal_alpha)]
+        indices = samples[:, :, 0]
+        rgba[:, :, :3] = pal_rgb[indices]
+        rgba[:, :, 3] = pal_alpha[indices]
+
+    return rgba.astype(np.float64) / 255.0
+
+
+def _decode_png_rgba_01(raw_bytes: bytes) -> np.ndarray:
+    """PNG バイト列を ``(H, W, 4)`` の 0..1 float64 RGBA 配列へデコードする（Pillow 不要フォールバック付き）。"""
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            return np.asarray(img.convert("RGBA"), dtype=np.float64) / 255.0
+    except ModuleNotFoundError:
+        return _decode_png_rgba_01_pure(raw_bytes)
+
+
+def _iter_block_face_textures(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    state: Mapping[str, Any],
+    defaults: Mapping[str, str],
+    model_cache: dict[str, dict[str, Any]],
+) -> list[tuple[str, str, bool]]:
+    """既定状態の継承済みモデルから ``(world_face_name, texture_png_path, tinted)`` の一覧を返す。"""
+    entries: list[tuple[str, str, bool]] = []
+    for part in _state_models(state, defaults):
+        model = _load_model_inherited(archive, part["model"], model_cache)
+        textures = {
+            key: value["sprite"] if isinstance(value, dict) else value
+            for key, value in model.get("textures", {}).items()
+        }
+        for element in model.get("elements", []):
+            for direction, face_data in element.get("faces", {}).items():
+                if direction not in _NORMALS:
+                    continue
+                texture = face_data.get("texture", "")
+                seen: set[str] = set()
+                while isinstance(texture, str) and texture.startswith("#"):
+                    key = texture[1:]
+                    if key in seen or key not in textures:
+                        break
+                    seen.add(key)
+                    texture = textures[key]
+                if not isinstance(texture, str) or texture.startswith("#"):
+                    continue
+                texture_name = _resource(texture, "textures") + ".png"
+                if texture_name not in names:
+                    continue
+                world_normal = _rotate_normal(
+                    _NORMALS[face_data.get("cullface", direction)], part
+                )
+                face_name = _NORMAL_TO_FACE[world_normal]
+                tinted = face_data.get("tintindex", -1) >= 0
+                entries.append((face_name, texture_name, tinted))
+    return entries
+
+
+def _extract_from_client_jar(
+    client_jar: Path,
+    blocks: Mapping[str, Mapping[str, Any]],
+    *,
+    include_faces: bool,
+    include_features: bool,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    """client JAR を 1 パス走査・1 回デコードで 6 面 OKLab 色と 2D 視覚特徴量を共用抽出する。"""
+    if include_features:
+        from worldforge.blockdata.texture_metrics import (
+            aggregate_face_texture_features,
+            extract_2d_texture_features,
+        )
 
     faces_by_block: dict[str, dict[str, Any]] = {}
+    features_by_block: dict[str, dict[str, dict[str, Any]]] = {}
+
     with zipfile.ZipFile(client_jar) as archive:
         names = set(archive.namelist())
         model_cache: dict[str, dict[str, Any]] = {}
-        texture_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # tex_path -> (oklab_px, alpha_px, feature_2d, vis_count)
+        tex_cache: dict[
+            str, tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int]
+        ] = {}
 
-        def _load_texture(tex_path: str) -> tuple[np.ndarray, np.ndarray]:
-            if tex_path not in texture_cache:
-                with archive.open(tex_path) as stream, Image.open(stream) as img:
-                    rgba = np.asarray(img.convert("RGBA"), dtype=np.float64) / 255.0
-                alpha = rgba[:, :, 3]
+        def _load_texture(
+            tex_path: str,
+        ) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int]:
+            if tex_path not in tex_cache:
+                rgba_2d = _slice_first_animation_frame(_decode_png_rgba_01(archive.read(tex_path)))
+                alpha = rgba_2d[:, :, 3]
                 vis = alpha > (1.0 / 255.0)
-                if np.any(vis):
-                    texture_cache[tex_path] = (srgb_to_oklab(rgba[vis, :3]), alpha[vis])
+                vis_count = int(np.count_nonzero(vis))
+                if include_faces and vis_count > 0:
+                    oklab_px = srgb_to_oklab(rgba_2d[vis, :3])
+                    alpha_px = alpha[vis]
                 else:
-                    texture_cache[tex_path] = (
-                        np.empty((0, 3), dtype=np.float64),
-                        np.empty((0,), dtype=np.float64),
-                    )
-            return texture_cache[tex_path]
+                    oklab_px = np.empty((0, 3), dtype=np.float64)
+                    alpha_px = np.empty((0,), dtype=np.float64)
+                feat = (
+                    extract_2d_texture_features(rgba_2d, vis)
+                    if include_features
+                    else None
+                )
+                tex_cache[tex_path] = (oklab_px, alpha_px, feat, vis_count)
+            return tex_cache[tex_path]
 
         state_names = sorted(
             name
@@ -314,43 +549,21 @@ def extract_faces_from_client_jar(
             by_face_pixels: dict[str, list[np.ndarray]] = defaultdict(list)
             by_face_alphas: dict[str, list[np.ndarray]] = defaultdict(list)
             by_face_tinted: dict[str, bool] = defaultdict(bool)
+            by_face_features: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
 
-            for part in _state_models(state, info.get("default", {})):
-                model = _load_model_inherited(archive, part["model"], model_cache)
-                textures = {
-                    key: value["sprite"] if isinstance(value, dict) else value
-                    for key, value in model.get("textures", {}).items()
-                }
-                for element in model.get("elements", []):
-                    for direction, face_data in element.get("faces", {}).items():
-                        if direction not in _NORMALS:
-                            continue
-                        texture = face_data.get("texture", "")
-                        seen: set[str] = set()
-                        while isinstance(texture, str) and texture.startswith("#"):
-                            key = texture[1:]
-                            if key in seen or key not in textures:
-                                break
-                            seen.add(key)
-                            texture = textures[key]
-                        if not isinstance(texture, str) or texture.startswith("#"):
-                            continue
-                        texture_name = _resource(texture, "textures") + ".png"
-                        if texture_name not in names:
-                            continue
-                        oklab_px, alpha_px = _load_texture(texture_name)
-                        if len(oklab_px) == 0:
-                            continue
-                        world_normal = _rotate_normal(
-                            _NORMALS[face_data.get("cullface", direction)], part
-                        )
-                        face_name = _NORMAL_TO_FACE[world_normal]
-                        by_face_pixels[face_name].append(oklab_px)
-                        by_face_alphas[face_name].append(alpha_px)
-                        if face_data.get("tintindex", -1) >= 0:
-                            by_face_tinted[face_name] = True
+            for face_name, texture_name, tinted in _iter_block_face_textures(
+                archive, names, state, info.get("default", {}), model_cache
+            ):
+                oklab_px, alpha_px, feat, vis_count = _load_texture(texture_name)
+                if include_faces and len(oklab_px) > 0:
+                    by_face_pixels[face_name].append(oklab_px)
+                    by_face_alphas[face_name].append(alpha_px)
+                    if tinted:
+                        by_face_tinted[face_name] = True
+                if include_features and feat is not None and vis_count > 0:
+                    by_face_features[face_name].append((vis_count, feat))
 
-            if by_face_pixels:
+            if include_faces and by_face_pixels:
                 faces_out: dict[str, Any] = {}
                 for face_name in FACE_ORDER:
                     if face_name not in by_face_pixels:
@@ -376,4 +589,45 @@ def extract_faces_from_client_jar(
                         "tinted": bool(by_face_tinted[face_name]),
                     }
                 faces_by_block[block_id] = faces_out
-    return faces_by_block
+
+            if include_features and by_face_features:
+                feats_out: dict[str, dict[str, Any]] = {}
+                for face_name in FACE_ORDER:
+                    if face_name not in by_face_features:
+                        continue
+                    agg = aggregate_face_texture_features(by_face_features[face_name])
+                    if agg is not None:
+                        feats_out[face_name] = agg
+                if feats_out:
+                    features_by_block[block_id] = feats_out
+
+    return faces_by_block, features_by_block
+
+
+def extract_faces_and_visual_features_from_client_jar(
+    client_jar: Path, blocks: Mapping[str, Mapping[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
+    """client JAR を 1 パス走査し、6 面 OKLab 色と 2D 視覚特徴量を同時に抽出する。"""
+    return _extract_from_client_jar(
+        client_jar, blocks, include_faces=True, include_features=True
+    )
+
+
+def extract_faces_from_client_jar(
+    client_jar: Path, blocks: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """client JAR から半透明対応の 6 面（down/up/north/south/west/east）OKLab 色情報を抽出する。"""
+    faces, _ = _extract_from_client_jar(
+        client_jar, blocks, include_faces=True, include_features=False
+    )
+    return faces
+
+
+def extract_face_visual_features_from_client_jar(
+    client_jar: Path, blocks: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """client JAR から 2D RGBA 配列と可視マスクを保持したまま各面の 2D 視覚特徴量を抽出する。"""
+    _, features = _extract_from_client_jar(
+        client_jar, blocks, include_faces=False, include_features=True
+    )
+    return features

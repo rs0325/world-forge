@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from worldforge.blockdata.jars import read_server_entries
+from worldforge.blockdata.texture_metrics import (
+    estimate_visual_attributes,
+    load_bundled_visual_attributes,
+)
+from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 
 MATERIALS: tuple[str, ...] = (
     "stone",
@@ -207,6 +212,8 @@ def copper_oxidation_stage(block_id: str) -> tuple[str, bool] | None:
 def classify_blocks(
     blocks: dict[str, dict[str, Any]],
     server_jar: Path | None = None,
+    *,
+    minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
 ) -> dict[str, dict[str, str]]:
     """ブロック辞書へ材質・形状・ファミリー・風化・銅酸化連鎖を付与しファミリー辞書を返す。"""
     tags = _read_block_tags(server_jar) if server_jar is not None else {}
@@ -268,18 +275,51 @@ def classify_blocks(
                 blocks[bid]["material"] = blocks[full_id]["material"]
     resolved_families = {key: value for key, value in sorted(families.items()) if len(value) > 1}
     for block_id, block in blocks.items():
-        block["attributes"] = extract_semantic_attributes(block_id, block, resolved_families)
+        block["attributes"] = extract_semantic_attributes(
+            block_id,
+            block,
+            resolved_families,
+            minecraft_version=minecraft_version,
+        )
     return resolved_families
+
+
+def _extract_block_median_oklab(block: Mapping[str, Any]) -> tuple[float, float, float] | None:
+    faces = block.get("faces")
+    if not isinstance(faces, Mapping):
+        return None
+    side = [
+        faces[f]["median"]
+        for f in ("north", "south", "east", "west")
+        if f in faces and isinstance(faces[f], Mapping) and "median" in faces[f]
+    ]
+    pool = (
+        side
+        if side
+        else [v["median"] for v in faces.values() if isinstance(v, Mapping) and "median" in v]
+    )
+    if not pool:
+        return None
+    n = float(len(pool))
+    return (
+        sum(float(v[0]) for v in pool) / n,
+        sum(float(v[1]) for v in pool) / n,
+        sum(float(v[2]) for v in pool) / n,
+    )
 
 
 def extract_semantic_attributes(
     block_id: str,
     block: Mapping[str, Any],
     families: Mapping[str, Mapping[str, str]] | None = None,
+    *,
+    visual_attributes: Mapping[str, Any] | None = None,
+    minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
 ) -> dict[str, Any]:
-    """ブロック定義とファミリー情報から意味属性（subMaterial/texture/usages/degradation）を規則ベースで抽出する。
+    """ブロック定義とファミリー情報から意味属性および視覚・質感 9 属性を抽出する。
 
     実 JAR 生成と代表生成で 100% 同一関数を使用し、個別ブロック ID の例外分岐を持たない。
+    同梱数値統計 JSON が存在する場合は実測値を優先適用し、未収録ブロックは規則推定へフォールバックする。
     """
     _, sep, path = block_id.partition(":")
     if not sep:
@@ -294,11 +334,48 @@ def extract_semantic_attributes(
     usages = _extract_semantic_usages(material, shape, texture, sub_material, family_members)
     degradation = _extract_semantic_degradation(block_id, path, block)
 
+    if visual_attributes is not None:
+        visual = dict(visual_attributes)
+        visual.setdefault("minecraftVersion", minecraft_version)
+    else:
+        bundled_ver, bundled_map = load_bundled_visual_attributes(minecraft_version)
+        bundled_entry = bundled_map.get(block_id)
+        if bundled_entry is not None:
+            visual = {
+                "processingLevel": float(bundled_entry["processingLevel"]),
+                "patternRegularity": float(bundled_entry["patternRegularity"]),
+                "surfaceRoughness": float(bundled_entry["surfaceRoughness"]),
+                "patternScale": float(bundled_entry["patternScale"]),
+                "directionality": {
+                    "kind": str(bundled_entry["directionality"]["kind"]),
+                    "strength": float(bundled_entry["directionality"]["strength"]),
+                },
+                "visualComplexity": float(bundled_entry["visualComplexity"]),
+                "metallicGloss": float(bundled_entry["metallicGloss"]),
+                "borderProminence": float(bundled_entry["borderProminence"]),
+                "themeAffinity": {
+                    str(k): float(v) for k, v in bundled_entry["themeAffinity"].items()
+                },
+                "visualAttributeSource": str(bundled_entry["visualAttributeSource"]),
+                "minecraftVersion": bundled_ver,
+            }
+        else:
+            visual = estimate_visual_attributes(
+                material=material,
+                sub_material=sub_material,
+                texture=texture,
+                degradation_kind=str(degradation["kind"]),
+                degradation_stage=str(degradation["stage"]),
+                median_oklab=_extract_block_median_oklab(block),
+                minecraft_version=minecraft_version,
+            )
+
     return {
         "subMaterial": sub_material,
         "texture": texture,
         "usages": usages,
         "degradation": degradation,
+        **visual,
     }
 
 
