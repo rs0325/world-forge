@@ -1,0 +1,31 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Viewer
+node_modules/
+viewer/dist/
+
+# WorldForge local caches & undo journals
+.wf-cache/
+.wf-undo/
+
+# Mojang raw assets & Minecraft JARs (never commit)
+*.jar
+.mojang-cache/
+mojang-assets/
+minecraft-assets/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

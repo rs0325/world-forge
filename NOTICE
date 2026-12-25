@@ -1,0 +1,33 @@
+# NOTICE
+
+## Third-Party Source Attributions
+
+### mc-blueprint (MIT License)
+- Source: `mc-blueprint` (`develop` @ `74c5776`)
+- Copyright (c) 2026 rs0325
+- License text: `third_party/LICENSES/mc-blueprint.MIT`
+- Ported / adapted modules in WorldForge:
+  - `python/worldforge/model/errors.py` (from `src/mcblueprint/errors.py`)
+  - `python/worldforge/model/vec.py` (from `src/mcblueprint/model/vec.py`)
+  - `python/worldforge/model/block.py` (from `src/mcblueprint/model/block.py`)
+  - `python/worldforge/model/transform.py` (from `src/mcblueprint/operations/transform.py`)
+  - `python/worldforge/storage/volume.py` (from `src/mcblueprint/volume.py`)
+  - `python/worldforge/storage/spool.py` (from `src/mcblueprint/exporters/_spool.py`)
+  - `python/worldforge/storage/_export_utils.py` (from `src/mcblueprint/exporters/base.py`)
+  - `python/worldforge/storage/schem.py` (from `src/mcblueprint/exporters/schem.py`)
+  - `python/worldforge/storage/litematic.py` (from `src/mcblueprint/exporters/litematic.py`)
+  - `python/worldforge/storage/importers.py` (from `src/mcblueprint/importers.py`)
+  - `python/worldforge/storage/state_store.py` (from `src/mcblueprint/v2/state_store.py` and `src/mcblueprint/viewer_input.py`)
+  - `python/worldforge/storage/output_lock.py` (from `src/mcblueprint/output_lock.py`)
+
+### Runtime Dependencies
+- `numpy`: BSD-3-Clause License
+- `nbtlib`: MIT License
+
+## Mojang Assets Non-Bundling Declaration
+
+This repository does NOT bundle, distribute, or track any Mojang Studios / Minecraft
+client or server `.jar` files, raw textures (`.png`), blockstate/model JSON files,
+or other proprietary Minecraft game assets. Any Minecraft version-specific metadata
+must be derived locally from user-acquired official game files stored outside this
+repository (e.g., OS cache directories excluded by `.gitignore`).
