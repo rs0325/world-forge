@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -22,7 +23,11 @@ from worldforge.ir.normalizer import (
     make_wall_frame,
     wall_host_span,
 )
-from worldforge.ir.palette_resolver import validate_layer_group_mixing
+from worldforge.ir.palette_resolver import (
+    MAX_PROCESSING_LEVEL_DIFF,
+    _resolve_visual_profile,
+    validate_layer_group_mixing,
+)
 from worldforge.ir.parts import resolve_role_block
 from worldforge.ir.schema import (
     ChimneySpec,
@@ -52,11 +57,16 @@ __all__ = [
     "PlinthSpec",
     "RoleLayerMixingSummary",
     "SecondaryMassSpec",
+    "WholeBuildingEvaluation",
+    "WholeBuildingProportionReport",
+    "WholeBuildingSilhouetteReport",
+    "WholeBuildingUniformityReport",
     "apply_and_check_proportions",
     "build_layered_exterior_frame",
     "check_material_contrast",
     "compile_building_masses_and_chimneys",
     "evaluate_building_facades",
+    "evaluate_whole_building",
     "recommended_roof_overhang",
     "resolve_composition_spec",
 ]
@@ -1376,6 +1386,63 @@ def _resolve_wing_roof_rise(wing: Any, roof: Any, default_overhang: int) -> int:
     return max(1, y_off + (1 if rk == "double_step" else 0) + 1)
 
 
+_BUILDING_DIRECT_SUBKEYS: frozenset[str] = frozenset(
+    {"foundation", "plinth", "frame", "decor", "pillars", "beams", "walls", "floor"}
+)
+
+
+def _make_building_membership_checker(
+    building: NormalizedBuilding,
+) -> Callable[[str | None], bool]:
+    """ドット含み棟 ID 共存時でも他棟セルを誤混入させない厳密所属判定関数を返す。"""
+    exact_id = building.source_id
+    b_prefix = f"{exact_id}."
+    b_prefix_len = len(b_prefix)
+
+    allowed_exact: set[str] = {exact_id}
+    allowed_prefixes: list[str] = []
+
+    for story in building.stories:
+        allowed_exact.add(story.source_id)
+        allowed_prefixes.append(f"{story.source_id}.")
+        for part in story.parts:
+            allowed_exact.add(part.source_id)
+            allowed_prefixes.append(f"{part.source_id}.")
+
+    if building.roof is not None:
+        allowed_exact.add(building.roof.source_id)
+        allowed_prefixes.append(f"{building.roof.source_id}.")
+        for rpart in building.roof.parts:
+            allowed_exact.add(rpart.source_id)
+            allowed_prefixes.append(f"{rpart.source_id}.")
+
+    for mass in building.secondary_masses:
+        m_sid = f"{exact_id}.mass.{mass.id}"
+        allowed_exact.add(m_sid)
+        allowed_prefixes.append(f"{m_sid}.")
+
+    for chimney in building.chimneys:
+        c_sid = f"{exact_id}.chimney.{chimney.id}"
+        allowed_exact.add(c_sid)
+        allowed_prefixes.append(f"{c_sid}.")
+
+    prefix_tuple = tuple(dict.fromkeys(allowed_prefixes))
+
+    def _belongs(sid: str | None) -> bool:
+        if sid is None:
+            return False
+        if sid in allowed_exact:
+            return True
+        if not sid.startswith(b_prefix):
+            return False
+        if sid.startswith(prefix_tuple):
+            return True
+        first_seg = sid[b_prefix_len:].partition(".")[0]
+        return first_seg in _BUILDING_DIRECT_SUBKEYS
+
+    return _belongs
+
+
 def evaluate_building_facades(
     volume: BlockVolume,
     building: NormalizedBuilding,
@@ -1396,7 +1463,7 @@ def evaluate_building_facades(
         else CompositionSpec(enabled=True)
     )
     notices: list[CompileNotice] = []
-    b_prefix = f"{building.source_id}."
+    belongs_to_building = _make_building_membership_checker(building)
     sorted_stories = tuple(sorted(building.stories, key=lambda s: len(s.source_id), reverse=True))
 
     roof = building.roof
@@ -1423,8 +1490,9 @@ def evaluate_building_facades(
 
     for pos, state in volume:
         sid = volume.source_id_at(pos)
-        if sid is None or (sid != building.source_id and not sid.startswith(b_prefix)):
+        if not belongs_to_building(sid):
             continue
+        assert sid is not None
         if state.id in _FACADE_AIR_IDS:
             continue
 
@@ -1807,4 +1875,817 @@ def evaluate_building_facades(
         bargeboard_detected=bool(bargeboard_faces),
         asymmetric_props_ok=asymmetric_props_ok,
         notices=tuple(notices),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 段階6: 建築全体診断 API（プロポーション・統一感・シルエット）
+# ---------------------------------------------------------------------------
+
+_PRIMARY_ARCHITECTURAL_ROLES: frozenset[str] = frozenset(
+    {
+        "wall",
+        "gable_wall",
+        "floor",
+        "foundation",
+        "pillar",
+        "beam",
+        *_ROOF_SURFACE_ROLES,
+        *_ROOF_BACKING_ROLES,
+    }
+)
+_PRIMARY_SID_MARKERS: tuple[str, ...] = (
+    ".walls.",
+    ".roof",
+    ".foundation",
+    ".floor",
+    ".pillars",
+    ".beams",
+    ".frame.",
+    ".plinth",
+    ".mass.",
+    ".chimney.",
+)
+_HIGH_CHROMA_THRESHOLD: float = 0.12
+_DISCORDANT_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
+
+
+@dataclass(frozen=True, slots=True)
+class WholeBuildingProportionReport:
+    """建築全体のプロポーション（基壇:胴部:屋根の鉛直構成比・スレンダー比）診断結果。"""
+
+    foundation_height: int
+    body_height: int
+    roof_height: int
+    total_height: int
+    foundation_ratio: float
+    body_ratio: float
+    roof_ratio: float
+    footprint_width: int
+    footprint_depth: int
+    slenderness_ratio: float
+    story_count: int
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "foundationHeight": self.foundation_height,
+            "bodyHeight": self.body_height,
+            "roofHeight": self.roof_height,
+            "totalHeight": self.total_height,
+            "foundationRatio": round(self.foundation_ratio, 4),
+            "bodyRatio": round(self.body_ratio, 4),
+            "roofRatio": round(self.roof_ratio, 4),
+            "footprintWidth": self.footprint_width,
+            "footprintDepth": self.footprint_depth,
+            "slendernessRatio": round(self.slenderness_ratio, 4),
+            "storyCount": self.story_count,
+            "passed": self.passed,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WholeBuildingUniformityReport:
+    """建築全体の統一感スコア（0.0..1.0）と 4 構成軸の定量診断結果。"""
+
+    score: float
+    dominant_theme: str
+    theme_coherence: float
+    processing_coherence: float
+    area_hierarchy_score: float
+    elevation_role_consistency: float
+    primary_and_roof_ratio: float
+    high_chroma_accent_ratio: float
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "score": round(self.score, 4),
+            "dominantTheme": self.dominant_theme,
+            "themeCoherence": round(self.theme_coherence, 4),
+            "processingCoherence": round(self.processing_coherence, 4),
+            "areaHierarchyScore": round(self.area_hierarchy_score, 4),
+            "elevationRoleConsistency": round(self.elevation_role_consistency, 4),
+            "primaryAndRoofRatio": round(self.primary_and_roof_ratio, 4),
+            "highChromaAccentRatio": round(self.high_chroma_accent_ratio, 4),
+            "passed": self.passed,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WholeBuildingSilhouetteReport:
+    """4 方位正射影および水平断面変化率によるシルエット・豆腐箱診断結果。"""
+
+    score: float
+    top_profile_variation: float
+    section_variation_ratio: float
+    facade_relief_ratio: float
+    has_eave_overhang: bool
+    eave_overhang_depth: int
+    has_plinth_step: bool
+    has_facade_relief: bool
+    is_too_boxy: bool
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "score": round(self.score, 4),
+            "topProfileVariation": round(self.top_profile_variation, 4),
+            "sectionVariationRatio": round(self.section_variation_ratio, 4),
+            "facadeReliefRatio": round(self.facade_relief_ratio, 4),
+            "hasEaveOverhang": self.has_eave_overhang,
+            "eaveOverhangDepth": self.eave_overhang_depth,
+            "hasPlinthStep": self.has_plinth_step,
+            "hasFacadeRelief": self.has_facade_relief,
+            "isTooBoxy": self.is_too_boxy,
+            "passed": self.passed,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WholeBuildingEvaluation:
+    """段階6 建築全体診断（プロポーション・統一感・シルエット・ファサード）の統合結果。"""
+
+    building_id: str
+    passed: bool
+    proportion: WholeBuildingProportionReport
+    uniformity: WholeBuildingUniformityReport
+    silhouette: WholeBuildingSilhouetteReport
+    facade: BuildingFacadeEvaluation
+    notices: tuple[CompileNotice, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "buildingId": self.building_id,
+            "passed": self.passed,
+            "proportion": self.proportion.to_dict(),
+            "uniformity": self.uniformity.to_dict(),
+            "silhouette": self.silhouette.to_dict(),
+            "facade": self.facade.to_dict(),
+            "notices": [n.to_dict() for n in self.notices],
+        }
+
+
+def _collect_building_cells(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+) -> list[tuple[Vec3, BlockState, str]]:
+    """対象建物に属する全非空気セル ``(pos, state, source_id)`` を厳密所属判定で収集する。"""
+    belongs_to_building = _make_building_membership_checker(building)
+    cells: list[tuple[Vec3, BlockState, str]] = []
+    for pos, state in volume:
+        if state.id in _FACADE_AIR_IDS:
+            continue
+        sid = volume.source_id_at(pos)
+        if not belongs_to_building(sid):
+            continue
+        assert sid is not None
+        cells.append((pos, state, sid))
+    return cells
+
+
+def _evaluate_whole_building_proportion(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    cells: list[tuple[Vec3, BlockState, str]],
+    notices: list[CompileNotice],
+) -> WholeBuildingProportionReport:
+    """基壇:胴部:屋根の鉛直構成比とスレンダー比を評価する。"""
+    story_count = max(1, len(building.stories))
+    if not cells:
+        fp_w, fp_d = building.size
+        return WholeBuildingProportionReport(
+            foundation_height=0,
+            body_height=0,
+            roof_height=0,
+            total_height=0,
+            foundation_ratio=0.0,
+            body_ratio=0.0,
+            roof_ratio=0.0,
+            footprint_width=fp_w,
+            footprint_depth=fp_d,
+            slenderness_ratio=0.0,
+            story_count=story_count,
+            passed=False,
+        )
+
+    min_y = min(p.y for p, _, _ in cells)
+    max_y = max(p.y for p, _, _ in cells)
+    total_height = max_y - min_y + 1
+
+    # 基壇高さ
+    foundation_height = building.plinth.height if building.plinth is not None else 1
+    found_max_y: int | None = None
+    for pos, _st, sid in cells:
+        attr = volume.attributes(pos)
+        if (
+            attr.role == "foundation"
+            or sid == f"{building.source_id}.foundation"
+            or sid == f"{building.source_id}.plinth"
+        ):
+            if found_max_y is None or pos.y > found_max_y:
+                found_max_y = pos.y
+    if found_max_y is not None:
+        foundation_height = max(foundation_height, found_max_y - building.base_y + 1)
+
+    # 胴部高さ（stories の上端基準）
+    if building.stories:
+        top_story_y = building.stories[-1].base_y + building.stories[-1].height
+    else:
+        top_story_y = building.base_y + 1
+    body_height = max(0, top_story_y - (building.base_y + foundation_height) + 1)
+
+    # 屋根立上り高さ（煙突は除外）
+    roof = building.roof
+    roof_height = 0
+    if roof is not None:
+        roof_exact = roof.source_id
+        roof_prefix = f"{roof.source_id}."
+        roof_ys = [
+            pos.y
+            for pos, _st, sid in cells
+            if sid == roof_exact or sid.startswith(roof_prefix)
+        ]
+        if roof_ys:
+            roof_height = max(0, max(roof_ys) - roof.base_y + 1)
+
+    part_sum = max(1, foundation_height + body_height + roof_height)
+    foundation_ratio = foundation_height / part_sum
+    body_ratio = body_height / part_sum
+    roof_ratio = roof_height / part_sum
+
+    # 接地フットプリント幅・奥行とスレンダー比
+    ground_cells = [pos for pos, _, _ in cells if pos.y == building.base_y]
+    if ground_cells:
+        fp_w = max(p.x for p in ground_cells) - min(p.x for p in ground_cells) + 1
+        fp_d = max(p.z for p in ground_cells) - min(p.z for p in ground_cells) + 1
+    else:
+        fp_w, fp_d = building.size
+    min_span = max(1, min(fp_w, fp_d))
+    slenderness_ratio = total_height / min_span
+
+    # 階数帯ごとのスレンダー比妥当帯
+    if story_count == 1:
+        min_slender, max_slender = 0.25, 2.40
+    elif story_count == 2:
+        min_slender, max_slender = 0.35, 3.20
+    else:
+        min_slender, max_slender = 0.50, 5.50
+
+    passed = True
+    if slenderness_ratio < min_slender or slenderness_ratio > max_slender:
+        passed = False
+        notices.append(
+            CompileNotice(
+                code="PROPORTION_SLENDERNESS_EXTREME",
+                source_id=building.source_id,
+                message=(
+                    f"スレンダー比 {slenderness_ratio:.2f}（全高 {total_height} / 接地最小幅 {min_span}）が "
+                    f"{story_count} 階建て妥当帯 [{min_slender:.2f}, {max_slender:.2f}] を逸脱しています。"
+                ),
+            )
+        )
+
+    if foundation_ratio > 0.45:
+        passed = False
+        notices.append(
+            CompileNotice(
+                code="PROPORTION_FOUNDATION_RATIO",
+                source_id=f"{building.source_id}.foundation",
+                message=(
+                    f"基壇構成比 {foundation_ratio:.2f}（高さ {foundation_height}）が過大です（上限 0.45）。"
+                ),
+            )
+        )
+
+    if body_height < 2 or body_ratio < 0.20:
+        passed = False
+        notices.append(
+            CompileNotice(
+                code="PROPORTION_BODY_RATIO",
+                source_id=building.source_id,
+                message=(
+                    f"胴部構成比 {body_ratio:.2f}（高さ {body_height}）が過小です（下限 0.20 かつ高さ 2 以上）。"
+                ),
+            )
+        )
+
+    if roof is not None and (roof_ratio < 0.08 or roof_ratio > 0.72):
+        passed = False
+        notices.append(
+            CompileNotice(
+                code="PROPORTION_ROOF_BODY_RATIO",
+                source_id=roof.source_id,
+                message=(
+                    f"屋根構成比 {roof_ratio:.2f}（立上り {roof_height}）が妥当帯 [0.08, 0.72] を逸脱しています。"
+                ),
+            )
+        )
+
+    return WholeBuildingProportionReport(
+        foundation_height=foundation_height,
+        body_height=body_height,
+        roof_height=roof_height,
+        total_height=total_height,
+        foundation_ratio=foundation_ratio,
+        body_ratio=body_ratio,
+        roof_ratio=roof_ratio,
+        footprint_width=fp_w,
+        footprint_depth=fp_d,
+        slenderness_ratio=slenderness_ratio,
+        story_count=story_count,
+        passed=passed,
+    )
+
+
+def _cosine_similarity_counts(a: Mapping[str, int], b: Mapping[str, int]) -> float:
+    if not a or not b:
+        return 1.0
+    keys = set(a) | set(b)
+    dot = sum(a.get(k, 0) * b.get(k, 0) for k in keys)
+    norm_a = math.sqrt(sum(v * v for v in a.values()))
+    norm_b = math.sqrt(sum(v * v for v in b.values()))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 1.0
+    return dot / (norm_a * norm_b)
+
+
+def _evaluate_whole_building_uniformity(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    cells: list[tuple[Vec3, BlockState, str]],
+    facade: BuildingFacadeEvaluation,
+    index: BlockIndex,
+    notices: list[CompileNotice],
+) -> WholeBuildingUniformityReport:
+    """全配置ブロックのテーマ一貫性・加工度整合・面積階層比・立面間ロール一貫性を定量算出する。"""
+    if not cells:
+        return WholeBuildingUniformityReport(
+            score=0.0,
+            dominant_theme="unknown",
+            theme_coherence=0.0,
+            processing_coherence=0.0,
+            area_hierarchy_score=0.0,
+            elevation_role_consistency=0.0,
+            primary_and_roof_ratio=0.0,
+            high_chroma_accent_ratio=0.0,
+            passed=False,
+        )
+
+    total_cells = len(cells)
+    block_counts: dict[str, int] = {}
+    primary_count = 0
+    high_chroma_count = 0
+
+    for pos, state, sid in cells:
+        norm_id = _normalize_id(state.id)
+        block_counts[norm_id] = block_counts.get(norm_id, 0) + 1
+
+        attr = volume.attributes(pos)
+        is_primary = (
+            (attr.role in _PRIMARY_ARCHITECTURAL_ROLES)
+            or any(marker in sid for marker in _PRIMARY_SID_MARKERS)
+        )
+        if is_primary:
+            primary_count += 1
+
+        lab_info = _resolve_block_oklab_and_shape(norm_id, index)
+        if lab_info is not None:
+            lab, _ = lab_info
+            chroma = math.hypot(lab[1], lab[2])
+            if chroma >= _HIGH_CHROMA_THRESHOLD:
+                high_chroma_count += 1
+
+    # (1) BlockData 9 属性 theme_affinity 一貫性
+    theme_totals: dict[str, float] = {}
+    profile_entries: list[tuple[int, Any, bool]] = []
+    profiled_total = 0
+
+    for bid, count in block_counts.items():
+        base_id = _resolve_full_layer_block_id(bid, index) or bid
+        prof = _resolve_visual_profile(base_id, index)
+        if prof is None:
+            continue
+        rec = index.get(base_id) or index.get(bid)
+        is_fantasy = bool(rec is not None and any(t in _DISCORDANT_TAGS for t in rec.context_tags))
+        profile_entries.append((count, prof, is_fantasy))
+        profiled_total += count
+        for t_name, t_val in prof.theme_affinity.items():
+            theme_totals[t_name] = theme_totals.get(t_name, 0.0) + count * float(t_val)
+
+    preferred_theme: str | None = None
+    if building.palette is not None and building.palette.theme:
+        preferred_theme = building.palette.theme
+
+    if preferred_theme and preferred_theme in theme_totals:
+        dominant_theme = preferred_theme
+    elif theme_totals:
+        dominant_theme = max(theme_totals.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    else:
+        dominant_theme = preferred_theme or "medieval"
+
+    if profiled_total > 0 and profile_entries:
+        weighted_aff = 0.0
+        discordant_count = 0
+        for count, prof, is_fantasy in profile_entries:
+            aff = float(prof.theme_affinity.get(dominant_theme, 0.0))
+            weighted_aff += count * aff
+            if aff < 0.35 or is_fantasy:
+                discordant_count += count
+        avg_aff = weighted_aff / profiled_total
+        discordant_ratio = discordant_count / profiled_total
+        theme_coherence = max(0.0, min(1.0, avg_aff - 0.55 * discordant_ratio))
+    else:
+        theme_coherence = 0.5
+
+    # (2) 部位別/階別 processing_level 整合（evaluate_building_facades と連動）
+    mix_reports = facade.role_mixing_reports
+    all_mixing_compatible = all(r.compatible for r in mix_reports)
+    if mix_reports:
+        compat_layers = sum(1 for r in mix_reports if r.compatible)
+        if all_mixing_compatible:
+            avg_min = sum(r.min_score for r in mix_reports) / len(mix_reports)
+            processing_coherence = max(0.0, min(1.0, 0.70 + 0.30 * avg_min))
+        else:
+            compat_ratio = compat_layers / len(mix_reports)
+            processing_coherence = max(0.0, min(0.45, compat_ratio * 0.50))
+            incompat_roles = [r.role for r in mix_reports if not r.compatible]
+            notices.append(
+                CompileNotice(
+                    code="UNIFORMITY_PROCESSING_MISMATCH",
+                    source_id=building.source_id,
+                    message=(
+                        f"部位/階別混色層 {', '.join(incompat_roles)} に processing_level 不整合"
+                        f"（許容差 {MAX_PROCESSING_LEVEL_DIFF:.2f} 超過等）が検出されました。"
+                    ),
+                )
+            )
+    else:
+        processing_coherence = 1.0
+
+    # (3) 主材＋屋根（>= 65%目安）対 高彩度アクセント（<= 15%目安）の面積階層比
+    primary_and_roof_ratio = primary_count / total_cells
+    high_chroma_accent_ratio = high_chroma_count / total_cells
+    primary_pen = max(0.0, (0.65 - primary_and_roof_ratio) / 0.65)
+    chroma_pen = max(0.0, (high_chroma_accent_ratio - 0.15) / 0.35)
+    area_hierarchy_score = max(0.0, min(1.0, 1.0 - 0.65 * primary_pen - 0.85 * chroma_pen))
+
+    if primary_and_roof_ratio < 0.65 or high_chroma_accent_ratio > 0.15:
+        notices.append(
+            CompileNotice(
+                code="UNIFORMITY_AREA_HIERARCHY",
+                source_id=building.source_id,
+                message=(
+                    f"面積階層比が不適切です: 主材+屋根={primary_and_roof_ratio:.2f} (目安>=0.65), "
+                    f"高彩度アクセント={high_chroma_accent_ratio:.2f} (目安<=0.15)。"
+                ),
+            )
+        )
+
+    # (4) 立面間のロール一貫性
+    straight_cols = _building_straight_wall_columns(building)
+    face_wall_hist: list[dict[str, int]] = []
+    for face in CARDINAL_HOSTS:
+        hist: dict[str, int] = {}
+        for x, z in straight_cols[face]:
+            for story in building.stories:
+                for y in range(story.base_y + 1, story.base_y + story.height):
+                    pos = Vec3(x, y, z)
+                    st = volume.get(pos)
+                    if st is None or st.id in _FACADE_AIR_IDS or _is_opening_cell(st):
+                        continue
+                    if volume.attributes(pos).role == "wall":
+                        base_id = _resolve_full_layer_block_id(st.id, index) or _normalize_id(st.id)
+                        hist[base_id] = hist.get(base_id, 0) + 1
+        if hist:
+            face_wall_hist.append(hist)
+
+    if len(face_wall_hist) >= 2:
+        sims: list[float] = []
+        for i in range(len(face_wall_hist)):
+            for j in range(i + 1, len(face_wall_hist)):
+                sims.append(_cosine_similarity_counts(face_wall_hist[i], face_wall_hist[j]))
+        elevation_role_consistency = sum(sims) / len(sims)
+    else:
+        elevation_role_consistency = 1.0
+
+    score = max(
+        0.0,
+        min(
+            1.0,
+            0.30 * theme_coherence
+            + 0.30 * processing_coherence
+            + 0.20 * area_hierarchy_score
+            + 0.20 * elevation_role_consistency,
+        ),
+    )
+    passed = (
+        score >= 0.65
+        and all_mixing_compatible
+        and high_chroma_accent_ratio <= 0.15
+    )
+    if not passed and score < 0.65:
+        notices.append(
+            CompileNotice(
+                code="UNIFORMITY_LOW_SCORE",
+                source_id=building.source_id,
+                message=(
+                    f"建築全体の統一感スコア {score:.3f} が合格基準 0.65 を下回っています "
+                    f"(theme={theme_coherence:.2f}, proc={processing_coherence:.2f}, "
+                    f"area={area_hierarchy_score:.2f}, elev={elevation_role_consistency:.2f})。"
+                ),
+            )
+        )
+
+    return WholeBuildingUniformityReport(
+        score=score,
+        dominant_theme=dominant_theme,
+        theme_coherence=theme_coherence,
+        processing_coherence=processing_coherence,
+        area_hierarchy_score=area_hierarchy_score,
+        elevation_role_consistency=elevation_role_consistency,
+        primary_and_roof_ratio=primary_and_roof_ratio,
+        high_chroma_accent_ratio=high_chroma_accent_ratio,
+        passed=passed,
+    )
+
+
+def _profile_variation_1d(top_by_coord: Mapping[int, int]) -> float:
+    if len(top_by_coord) < 2:
+        return 0.0
+    xs = sorted(top_by_coord)
+    diffs = [abs(top_by_coord[xs[i + 1]] - top_by_coord[xs[i]]) for i in range(len(xs) - 1)]
+    return min(1.0, sum(diffs) / max(1, len(xs) - 1))
+
+
+def _edge_relief_fraction(values: list[int]) -> float:
+    if len(values) < 2:
+        return 0.0
+    counts: dict[int, int] = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    dominant_count = max(counts.values())
+    return (len(values) - dominant_count) / len(values)
+
+
+def _fill_slice_enclosed(pts: set[tuple[int, int]]) -> set[tuple[int, int]]:
+    """外周外部空気から 4 近傍 BFS で到達不能な内部セルのみを充填する（90° 回転不変）。"""
+    if not pts:
+        return set()
+    min_x = min(x for x, _ in pts)
+    max_x = max(x for x, _ in pts)
+    min_z = min(z for _, z in pts)
+    max_z = max(z for _, z in pts)
+
+    bx0, bx1 = min_x - 1, max_x + 1
+    bz0, bz1 = min_z - 1, max_z + 1
+    exterior: set[tuple[int, int]] = set()
+    queue: deque[tuple[int, int]] = deque()
+    start = (bx0, bz0)
+    exterior.add(start)
+    queue.append(start)
+
+    while queue:
+        cx, cz = queue.popleft()
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, nz = cx + dx, cz + dz
+            if nx < bx0 or nx > bx1 or nz < bz0 or nz > bz1:
+                continue
+            nxt = (nx, nz)
+            if nxt in exterior or nxt in pts:
+                continue
+            exterior.add(nxt)
+            queue.append(nxt)
+
+    return {
+        (x, z)
+        for x in range(min_x, max_x + 1)
+        for z in range(min_z, max_z + 1)
+        if (x, z) not in exterior
+    }
+
+
+def _evaluate_whole_building_silhouette(
+    building: NormalizedBuilding,
+    cells: list[tuple[Vec3, BlockState, str]],
+    notices: list[CompileNotice],
+) -> WholeBuildingSilhouetteReport:
+    """4 方位正射影および水平断面の輪郭変化率からシルエットと豆腐箱（TOO_BOXY_SILHOUETTE）を診断する。"""
+    if not cells:
+        return WholeBuildingSilhouetteReport(
+            score=0.0,
+            top_profile_variation=0.0,
+            section_variation_ratio=0.0,
+            facade_relief_ratio=0.0,
+            has_eave_overhang=False,
+            eave_overhang_depth=0,
+            has_plinth_step=False,
+            has_facade_relief=False,
+            is_too_boxy=True,
+            passed=False,
+        )
+
+    # 1. 4 方位正射影の頂部輪郭変化（XY / ZY 投影の最高点プロファイル）
+    top_y_by_x: dict[int, int] = {}
+    top_y_by_z: dict[int, int] = {}
+    slices_by_y: dict[int, set[tuple[int, int]]] = {}
+
+    for pos, _st, _sid in cells:
+        prev_x = top_y_by_x.get(pos.x)
+        if prev_x is None or pos.y > prev_x:
+            top_y_by_x[pos.x] = pos.y
+        prev_z = top_y_by_z.get(pos.z)
+        if prev_z is None or pos.y > prev_z:
+            top_y_by_z[pos.z] = pos.y
+        slices_by_y.setdefault(pos.y, set()).add((pos.x, pos.z))
+
+    var_x = _profile_variation_1d(top_y_by_x)
+    var_z = _profile_variation_1d(top_y_by_z)
+    top_profile_variation = min(1.0, max(var_x, var_z) * 0.7 + min(var_x, var_z) * 0.3)
+
+    # 2. 水平断面の回転不変 BFS 充填輪郭による隣接段変化率
+    sorted_ys = sorted(slices_by_y)
+    filled_slices: dict[int, set[tuple[int, int]]] = {
+        y: _fill_slice_enclosed(slices_by_y[y]) for y in sorted_ys
+    }
+
+    if len(sorted_ys) >= 2:
+        step_ratios: list[float] = []
+        for idx in range(len(sorted_ys) - 1):
+            a = filled_slices[sorted_ys[idx]]
+            b = filled_slices[sorted_ys[idx + 1]]
+            union_size = len(a | b)
+            sym_diff = len(a ^ b)
+            step_ratios.append(sym_diff / max(1, union_size))
+        section_variation_ratio = sum(step_ratios) / len(step_ratios)
+    else:
+        section_variation_ratio = 0.0
+
+    # 3. 軒出（屋根所属セル限定 × 翼フットプリント基準）・基壇段差・胴部4面の柱形/凹凸解析
+    top_story_y = (
+        building.stories[-1].base_y + building.stories[-1].height
+        if building.stories
+        else max(sorted_ys)
+    )
+    body_cells = [pos for pos, _, _ in cells if building.base_y + 1 <= pos.y < top_story_y]
+    ground_cells = [pos for pos, _, _ in cells if pos.y == building.base_y]
+
+    roof = building.roof
+    if roof is not None:
+        roof_exact = roof.source_id
+        roof_prefix = f"{roof.source_id}."
+        roof_cells = [
+            pos
+            for pos, _st, sid in cells
+            if sid == roof_exact or sid.startswith(roof_prefix)
+        ]
+    else:
+        roof_cells = []
+
+    eave_overhang_depth = 0
+    if roof_cells:
+        from worldforge.ir.compound_roof import wing_footprint
+
+        fp_mask = wing_footprint(building_wings(building))
+        if fp_mask:
+            wall_min_x = min(x for x, _ in fp_mask)
+            wall_max_x = max(x for x, _ in fp_mask)
+            wall_min_z = min(z for _, z in fp_mask)
+            wall_max_z = max(z for _, z in fp_mask)
+        else:
+            ox, oz = building.origin
+            bw, bd = building.size
+            wall_min_x, wall_max_x = ox, ox + bw - 1
+            wall_min_z, wall_max_z = oz, oz + bd - 1
+        r_min_x = min(p.x for p in roof_cells)
+        r_max_x = max(p.x for p in roof_cells)
+        r_min_z = min(p.z for p in roof_cells)
+        r_max_z = max(p.z for p in roof_cells)
+        eave_overhang_depth = max(
+            0,
+            wall_min_x - r_min_x,
+            r_max_x - wall_max_x,
+            wall_min_z - r_min_z,
+            r_max_z - wall_max_z,
+        )
+    has_eave_overhang = eave_overhang_depth >= 1
+
+    has_plinth_step = building.plinth is not None
+    if not has_plinth_step and ground_cells and body_cells:
+        g_min_x = min(p.x for p in ground_cells)
+        g_max_x = max(p.x for p in ground_cells)
+        g_min_z = min(p.z for p in ground_cells)
+        g_max_z = max(p.z for p in ground_cells)
+        b_min_x = min(p.x for p in body_cells)
+        b_max_x = max(p.x for p in body_cells)
+        b_min_z = min(p.z for p in body_cells)
+        b_max_z = max(p.z for p in body_cells)
+        if g_min_x < b_min_x or g_max_x > b_max_x or g_min_z < b_min_z or g_max_z > b_max_z:
+            has_plinth_step = True
+
+    # 4 方位の立面凹凸（各 (y, z) の最西/最東 X 座標・各 (y, x) の最北/最南 Z 座標の分散）
+    west_edges: dict[tuple[int, int], int] = {}
+    east_edges: dict[tuple[int, int], int] = {}
+    north_edges: dict[tuple[int, int], int] = {}
+    south_edges: dict[tuple[int, int], int] = {}
+    for pos in body_cells:
+        kyz = (pos.y, pos.z)
+        if kyz not in west_edges or pos.x < west_edges[kyz]:
+            west_edges[kyz] = pos.x
+        if kyz not in east_edges or pos.x > east_edges[kyz]:
+            east_edges[kyz] = pos.x
+        kyx = (pos.y, pos.x)
+        if kyx not in north_edges or pos.z < north_edges[kyx]:
+            north_edges[kyx] = pos.z
+        if kyx not in south_edges or pos.z > south_edges[kyx]:
+            south_edges[kyx] = pos.z
+
+    relief_vals = [
+        _edge_relief_fraction(list(west_edges.values())),
+        _edge_relief_fraction(list(east_edges.values())),
+        _edge_relief_fraction(list(north_edges.values())),
+        _edge_relief_fraction(list(south_edges.values())),
+    ]
+    facade_relief_ratio = sum(relief_vals) / 4.0
+    has_facade_relief = facade_relief_ratio >= 0.05
+
+    silhouette_score = max(
+        0.0,
+        min(
+            1.0,
+            0.30 * min(1.0, top_profile_variation / 0.35)
+            + 0.25 * min(1.0, section_variation_ratio / 0.15)
+            + 0.25 * min(1.0, facade_relief_ratio / 0.15)
+            + (0.12 if has_eave_overhang else 0.0)
+            + (0.08 if has_plinth_step else 0.0),
+        ),
+    )
+
+    is_too_boxy = (
+        (
+            not has_eave_overhang
+            and not has_plinth_step
+            and top_profile_variation < 0.05
+            and facade_relief_ratio < 0.05
+            and section_variation_ratio < 0.05
+        )
+        or silhouette_score < 0.25
+    )
+
+    if is_too_boxy:
+        notices.append(
+            CompileNotice(
+                code="TOO_BOXY_SILHOUETTE",
+                source_id=building.source_id,
+                message=(
+                    f"建築シルエットが単調な直方体（豆腐箱）です "
+                    f"(score={silhouette_score:.2f}, topVar={top_profile_variation:.2f}, "
+                    f"secVar={section_variation_ratio:.2f}, relief={facade_relief_ratio:.2f}, "
+                    f"overhang={eave_overhang_depth}, plinth={has_plinth_step})。"
+                ),
+            )
+        )
+
+    return WholeBuildingSilhouetteReport(
+        score=silhouette_score,
+        top_profile_variation=top_profile_variation,
+        section_variation_ratio=section_variation_ratio,
+        facade_relief_ratio=facade_relief_ratio,
+        has_eave_overhang=has_eave_overhang,
+        eave_overhang_depth=eave_overhang_depth,
+        has_plinth_step=has_plinth_step,
+        has_facade_relief=has_facade_relief,
+        is_too_boxy=is_too_boxy,
+        passed=not is_too_boxy,
+    )
+
+
+def evaluate_whole_building(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    *,
+    block_index: BlockIndex | None = None,
+) -> WholeBuildingEvaluation:
+    """段階6 建築全体のプロポーション・統一感・シルエット・ファサードを統合診断する。"""
+    index = block_index if block_index is not None else representative_block_index()
+    facade = evaluate_building_facades(volume, building, block_index=index)
+    cells = _collect_building_cells(volume, building)
+
+    whole_notices: list[CompileNotice] = []
+    proportion = _evaluate_whole_building_proportion(volume, building, cells, whole_notices)
+    uniformity = _evaluate_whole_building_uniformity(
+        volume, building, cells, facade, index, whole_notices
+    )
+    silhouette = _evaluate_whole_building_silhouette(building, cells, whole_notices)
+
+    all_notices = (*facade.notices, *whole_notices)
+    passed = proportion.passed and uniformity.passed and silhouette.passed and facade.passed
+    return WholeBuildingEvaluation(
+        building_id=building.id,
+        passed=passed,
+        proportion=proportion,
+        uniformity=uniformity,
+        silhouette=silhouette,
+        facade=facade,
+        notices=all_notices,
     )
