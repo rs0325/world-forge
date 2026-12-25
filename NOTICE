@@ -21,6 +21,9 @@
   - `python/worldforge/storage/output_lock.py` (from `src/mcblueprint/output_lock.py`)
   - `python/worldforge/render/scene.py` (from `src/mcblueprint/scene.py`)
   - `python/worldforge/render/headless.py` (from `src/mcblueprint/render.py`)
+  - `python/worldforge/blockdata/index.py` (from `src/mcblueprint/v2/block_index.py`)
+  - `python/worldforge/ir/weather.py` (from `src/mcblueprint/weather.py`)
+  - `python/worldforge/ir/auto_state.py` (from `src/mcblueprint/v2/auto_state.py`)
 
 ### mc-blueprint-blockdata (MIT License)
 - Source: `mc-blueprint-blockdata` (`develop` @ `a1ca21c`)
@@ -29,6 +32,10 @@
 - Ported / adapted modules in WorldForge:
   - `python/worldforge/blockdata/jars.py` (from `src/mcblockdata/jars.py`)
   - `python/worldforge/blockdata/reports.py` (from `src/mcblockdata/reports.py`)
+  - `python/worldforge/blockdata/colors.py` (from `src/mcblockdata/colors.py`)
+  - `python/worldforge/blockdata/classification.py` (from `src/mcblockdata/classification.py`)
+  - `python/worldforge/blockdata/sidecar.py` (from `src/mcblockdata/sidecar.py`)
+  - `python/worldforge/blockdata/generator.py` (from `src/mcblockdata/generator.py`)
 
 ### mc-blueprint-viewer (MIT License)
 - Source: `mc-blueprint-viewer` (`develop` @ `f91f46a`)

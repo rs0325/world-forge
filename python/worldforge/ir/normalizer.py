@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping, MutableMapping
 from typing import Any
@@ -387,10 +388,18 @@ def _infer_entry_anchor(
     if stories:
         first_story = stories[0]
         for part in first_story.parts:
-            if part.part_type == "opening.framed_door" and part.host in CARDINAL_HOSTS:
+            if (
+                part.part_type in ("opening.framed_door", "opening.portico_entry")
+                and part.host in CARDINAL_HOSTS
+            ):
                 frame = make_wall_frame(part.host, origin_xz, size_wd, first_story.base_y + 1)
                 span_u, _ = wall_host_span(part.host, size_wd, max(1, first_story.height - 1))
-                u = part.u if part.u is not None else span_u // 2
+                if part.part_type == "opening.portico_entry":
+                    eff_w = min(part.size[0] if part.size is not None else 3, max(1, span_u))
+                    u0 = part.u if part.u is not None else max(0, (span_u - eff_w) // 2)
+                    u = u0 + eff_w // 2
+                else:
+                    u = part.u if part.u is not None else span_u // 2
                 v = part.v if part.v is not None else 0
                 return frame.to_world(u, v, part.w)
     frame = make_wall_frame(facing, origin_xz, size_wd, base_y + 1)
@@ -596,14 +605,31 @@ def normalize_authoring_ir(
         )
 
     site_base_y = min(b.base_y for b in buildings)
+    site: dict[str, Any] = {"mode": "flat_virtual", "groundY": site_base_y}
+    raw_site = ir_data.get("site")
+    if isinstance(raw_site, Mapping) and isinstance(raw_site.get("contextPolicy"), Mapping):
+        site["contextPolicy"] = copy.deepcopy(dict(raw_site["contextPolicy"]))
+    raw_shader = ir_data.get("materialShader")
+    material_shader: dict[str, Any] | str | None
+    if isinstance(raw_shader, Mapping):
+        material_shader = dict(raw_shader)
+    elif isinstance(raw_shader, str):
+        material_shader = raw_shader
+    else:
+        material_shader = None
+    raw_weather = ir_data.get("weathering")
+    weathering = dict(raw_weather) if isinstance(raw_weather, Mapping) else None
+
     result = NormalizedIR(
         ir_version=NORMALIZED_IR_VERSION,
         style=style,
-        site={"mode": "flat_virtual", "groundY": site_base_y},
+        site=site,
         district={"id": "default", "style": style},
         roles=global_roles,
         buildings=tuple(buildings),
         next_part_seq=allocator.snapshot(),
+        material_shader=material_shader,
+        weathering=weathering,
     )
     _validate_unique_source_ids(result)
     return result

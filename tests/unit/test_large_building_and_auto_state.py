@@ -100,7 +100,7 @@ def test_cylinder_tower_with_disc_floors_and_spiral_stairs_passes_verification(
         source_id="tower.roof_cap",
     )
 
-    # 中心柱付き螺旋階段 (y=1..5)
+    # 中心柱付き螺旋階段 (y=1..5) + 屋上円盤蓋の鉛直支持のため中心柱を y=9 まで延長
     stairs = generate_spiral_stairs(
         vol,
         center=Vec3(0, 1, 0),
@@ -113,6 +113,7 @@ def test_cylinder_tower_with_disc_floors_and_spiral_stairs_passes_verification(
         source_id="tower.spiral_stairs",
         headroom=3,
     )
+    vol.set(Vec3(0, 9, 0), BlockState.of("minecraft:stone_bricks"), source_id="tower.spiral_stairs")
     assert len(stairs.placed_cells) > 0
     assert len(stairs.carved_cells) > 0
 

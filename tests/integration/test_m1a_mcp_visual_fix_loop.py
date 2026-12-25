@@ -272,15 +272,15 @@ def test_m1a_mcp_visual_fix_loop_end_to_end(tmp_path: Path) -> None:
     assert advanced["stageLocked"] is True
     assert advanced["report"]["summary"]["errorCount"] == 0
 
-    # 6. export_build で .schem (MC 26.4.1 / DataVersion 5139) を出力し往復一致を確認
+    # 6. export_build で .schem (MC 26.4.1 / DataVersion 5141) を出力し往復一致を確認
     schem_path = tmp_path / "out" / "cottage_fixed.schem"
     exported = service.export_build("cottage_loop", schem_path, format="schem")
     assert exported["minecraftVersion"] == "26.4.1"
-    assert exported["dataVersion"] == 5139
+    assert exported["dataVersion"] == 5141
     assert schem_path.is_file() and schem_path.stat().st_size > 0
 
     reimported = read_schematic(schem_path, strict=True)
-    assert reimported.data_version == 5139
+    assert reimported.data_version == 5141
     assert len(reimported.volume) == exported["blockCount"]
 
     expected_vol = compile_authoring_ir(_normal_cottage_ir()).volume

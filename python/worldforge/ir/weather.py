@@ -24,6 +24,8 @@ from worldforge.blockdata.classification import (
     copper_oxidation_stage,
 )
 from worldforge.blockdata.index import BlockIndex, representative_block_index
+from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
+from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.shaders import (
     _compute_exposure_mask,
     _compute_water_distances,
@@ -207,6 +209,8 @@ def _is_valid_vine_support(
     volume: RegionVolume,
     support_pos: Vec3,
     removed: set[Vec3],
+    face: str,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
 ) -> bool:
     if support_pos in removed:
         return False
@@ -219,7 +223,8 @@ def _is_valid_vine_support(
     # 葉・ツタ・草など非固体植物へは壁アンカーを作らない
     if state.id in {"minecraft:vine", "minecraft:short_grass", "minecraft:fern"}:
         return False
-    return True
+    shape = physical_shape_for_state(state, runtime_shapes=physical_shapes)
+    return shape.sturdy_faces[FACE_INDEX[OPPOSITE_FACE[face]]]
 
 
 def _is_walkway_below(volume: RegionVolume, pos: Vec3) -> bool:
@@ -242,6 +247,7 @@ def apply_weather(
     randomness: float = 0.0,
     max_memory_mb: float = 2048.0,
     block_data: Mapping[str, Any] | None = None,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """snapshot から空間相関風化候補を決定し、core へ一括反映する。
 
@@ -353,6 +359,8 @@ def apply_weather(
     diagnostics: list[dict[str, Any]] = []
 
     # Pass 1: 固体ブロックの苔・ひび・銅酸化・欠け評価（snapshot 読み取りのみ）
+    if physical_shapes is None:
+        physical_shapes = get_default_physical_shape_registry()
     for wy in range(check_min.y, check_max.y + 1):
         ly = wy - check_min.y
         for wz in range(check_min.z, check_max.z + 1):
@@ -534,7 +542,7 @@ def apply_weather(
                     # 1. 壁面支持の検索（連続垂下ツタのアンカー）
                     wall_face: str | None = None
                     for offset, face in _HORIZONTAL_NEIGHBORS:
-                        if _is_valid_vine_support(volume, pos + offset, removed):
+                        if _is_valid_vine_support(volume, pos + offset, removed, face, physical_shapes):
                             wall_face = face
                             break
 
@@ -555,9 +563,11 @@ def apply_weather(
                             if cur_attr.reserved is not None or _is_walkway_below(volume, cur_pos):
                                 break
                             # 各セルは壁面支持または直上ツタの連続支持が保証されている
-                            if core.contains(cur_pos) and cur_pos not in plant_updates:
+                            if core.contains(cur_pos):
+                                # 重なった垂下列では各列の付着方向を途切れさせない。
+                                previous = plant_updates.get(cur_pos)
                                 plant_updates[cur_pos] = (
-                                    vine_state,
+                                    previous[0].with_property(wall_face, "true") if previous else vine_state,
                                     cur_attr,
                                     volume.source_id_at(cur_pos),
                                 )

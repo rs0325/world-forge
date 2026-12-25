@@ -48,7 +48,7 @@ def test_state_store_optimistic_lock_and_monotonic_source_id(tmp_path: Path) -> 
     assert loaded is not None
     assert loaded.revision == 1
     assert loaded.minecraft_version == "26.4.1"
-    assert loaded.data_version == 5139
+    assert loaded.data_version == 5141
     assert loaded.next_part_seq == {"cottage.s1": 2, "cottage.roof": 1}
     assert loaded.inspection.rendered_shots == {"overview": "sha256:aaa"}
     assert loaded.inspection.delivered_shots == ["overview"]

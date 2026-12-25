@@ -431,11 +431,26 @@ def compile_part(
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     chosen_type, eff_size, notices = resolve_part_template(part, host_span, resolved_catalog)
-    generator = str(resolved_catalog["parts"][chosen_type]["generator"])
+    spec = resolved_catalog["parts"][chosen_type]
+    generator = str(spec["generator"])
 
     u0 = part.u if part.u is not None else max(0, (host_span[0] - eff_size[0]) // 2)
     v0 = part.v if part.v is not None else default_v
     w0 = part.w
+
+    if spec.get("primitiveGenerator") and chosen_type == part.part_type:
+        from worldforge.ir.primitives import expand_large_building_part
+
+        clearances = expand_large_building_part(
+            volume,
+            part,
+            frame,
+            eff_size,
+            u0=u0,
+            v0=v0,
+            w0=w0,
+        )
+        return clearances, notices
 
     if generator == "framed_door":
         clearances = _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size)

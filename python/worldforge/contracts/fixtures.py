@@ -1,6 +1,6 @@
 """3トラック共通の「小住宅リファレンス fixture」（正常・欠陥）の決定論的ビルダーと I/O。
 
-基準版 26.4.1 (DataVersion 5139)。不変 sourceId 付き BlockVolume と期待 ViolationReport、
+基準版 26.4.1 (DataVersion 5141)。不変 sourceId 付き BlockVolume と期待 ViolationReport、
 推奨 ShotSpec 一式を提供する。
 """
 

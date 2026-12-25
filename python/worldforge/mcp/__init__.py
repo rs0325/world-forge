@@ -1,5 +1,6 @@
-"""WorldForge MCP サーバーおよび画像伝達 3層契約公開 API。"""
+"""WorldForge MCP サーバー、薄い CLI ラッパー、および画像伝達 3層契約公開 API。"""
 
+from worldforge.mcp.cli import main
 from worldforge.mcp.image_contract import (
     SUPPORTED_VLM_PROVIDERS,
     BlindGenerationContractViolation,
@@ -29,5 +30,6 @@ __all__ = [
     "build_l1_inspection_content",
     "create_mcp_server",
     "evaluate_l3_ingestion",
+    "main",
     "record_l1_delivery",
 ]

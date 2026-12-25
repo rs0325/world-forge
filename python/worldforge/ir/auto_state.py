@@ -13,7 +13,11 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
-from worldforge.blockdata.physical import can_connect, physical_shape_for_state
+from worldforge.blockdata.physical import (
+    can_connect,
+    get_default_physical_shape_registry,
+    physical_shape_for_state,
+)
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -128,7 +132,9 @@ class AutoStateLinker:
     ) -> None:
         if halo_margin < 1:
             raise WorldForgeError(f"halo_margin は 1 以上である必要があります: {halo_margin}")
-        self._runtime_shapes = runtime_shapes
+        self._runtime_shapes = (
+            runtime_shapes if runtime_shapes is not None else get_default_physical_shape_registry()
+        )
         self.halo_margin = halo_margin
 
     def _physical_of(self, state: BlockState) -> BlockPhysicalShape:

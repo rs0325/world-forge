@@ -1,7 +1,7 @@
 """Ported/Adapted from mc-blueprint/src/mcblueprint/exporters/litematic.py (MIT License).
 
 Volume / RegionSpool を受け取る純関数の Litematica v6 (``.litematic``) エクスポータ。
-64bit 境界跨ぎビットパックおよび Minecraft 26.4.1 (DataVersion 5139) に対応。
+64bit 境界跨ぎビットパックおよび Minecraft 26.4.1 (DataVersion 5141) に対応。
 """
 
 from __future__ import annotations

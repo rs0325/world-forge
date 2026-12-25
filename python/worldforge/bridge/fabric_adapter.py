@@ -117,6 +117,11 @@ def _chunk_batches(
     return batches
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class FabricBridgeAdapter:
     """``tools/fabric-bridge`` ループバック HTTP 契約準拠の ``LiveWorldBridge`` 実装。
 
@@ -140,6 +145,9 @@ class FabricBridgeAdapter:
         self.base_url = _validate_loopback_url(base_url)
         if tick_budget_ms <= 0:
             raise ValueError(f"tick_budget_ms は正の整数である必要があります: {tick_budget_ms}")
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _RejectRedirects()
+        )
         self._auth_token = auth_token if auth_token else None
         self.tick_budget_ms = int(tick_budget_ms)
         self.timeout_seconds = float(timeout_seconds)
@@ -185,7 +193,7 @@ class FabricBridgeAdapter:
 
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             reason = self._redact(str(exc.reason))
@@ -225,8 +233,12 @@ class FabricBridgeAdapter:
         return TargetCapabilities(
             adapter_name=str(data.get("adapterName", "fabric-bridge")),
             mc_version=str(data.get("mcVersion", TARGET_BASELINE_MC_VERSION)),
-            supports_block_entity_read=bool(data.get("supportsBlockEntityRead", True)),
-            supports_block_entity_write=bool(data.get("supportsBlockEntityWrite", True)),
+            supports_block_entity_read=data.get(
+                "supportsBlockEntityRead", data.get("supports_block_entity_read")
+            ) is True,
+            supports_block_entity_write=data.get(
+                "supportsBlockEntityWrite", data.get("supports_block_entity_write")
+            ) is True,
             supports_suppress_updates=bool(data.get("supportsSuppressUpdates", True)),
             supports_chunk_batch=bool(data.get("supportsChunkBatch", True)),
             notes=notes,

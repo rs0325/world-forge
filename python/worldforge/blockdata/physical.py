@@ -18,6 +18,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -584,6 +585,17 @@ def _stairs_collision_and_sturdy(
         sturdy[FACE_INDEX[right_map[facing]]] = True
 
     return _q24_boxes(rotated), tuple(sturdy)  # type: ignore[return-value]
+
+
+@lru_cache(maxsize=1)
+def get_default_physical_shape_registry() -> Mapping[str, BlockPhysicalShape]:
+    """ローカルの基準版抽出表を優先し、未生成なら代表表を共有する。"""
+    version = DEFAULT_MINECRAFT_VERSION
+    for suffix in ("jsonl", "json"):
+        path = _extractor_cache_dir() / version / f"physical-shapes-{version}.{suffix}"
+        if path.is_file():
+            return load_physical_shapes(path)
+    return representative_physical_shapes()
 
 
 def physical_shape_for_state(

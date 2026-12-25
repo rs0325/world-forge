@@ -388,7 +388,7 @@ def test_blockdata_jar_and_reports_pipeline_with_synthetic_jars(tmp_path: Path) 
     with ZipFile(server_jar, "w") as zf:
         zf.writestr("version.json", json.dumps({"world_version": DEFAULT_DATA_VERSION}))
         zf.writestr("data/minecraft/tags/block/sample.json", b'{"values":[]}')
-    assert read_data_version(server_jar) == 5139
+    assert read_data_version(server_jar) == 5141
     assert "data/minecraft/tags/block/sample.json" in read_server_entries(server_jar, "data/")
 
     # 2. client JAR からのモデル継承・x/y 回転・variants/multipart 抽出
@@ -504,7 +504,7 @@ def _grounded_components_via_contact(vol) -> list[set[Vec3]]:
 def test_normal_small_house_integrity_and_json_fixture_sync(tmp_path: Path) -> None:
     normal = build_normal_small_house()
     assert normal.minecraft_version == "26.4.1"
-    assert normal.data_version == 5139
+    assert normal.data_version == 5141
     assert normal.expected_report.passed
     assert len(normal.expected_report.violations) == 0
 
@@ -537,8 +537,8 @@ def test_normal_small_house_integrity_and_json_fixture_sync(tmp_path: Path) -> N
 
     imp_s = read_schematic(schem_path, strict=True)
     imp_l = read_schematic(lite_path, strict=True)
-    assert imp_s.data_version == 5139
-    assert imp_l.data_version == 5139
+    assert imp_s.data_version == 5141
+    assert imp_l.data_version == 5141
     assert len(imp_s.volume) == len(normal.volume)
     assert len(imp_l.volume) == len(normal.volume)
     for pos, state in normal.volume:
@@ -558,7 +558,7 @@ def test_defective_small_house_source_id_immutability_and_four_defects(tmp_path:
     defective = build_defective_small_house()
 
     assert defective.minecraft_version == "26.4.1"
-    assert defective.data_version == 5139
+    assert defective.data_version == 5141
     assert not defective.expected_report.passed
     assert [v.badge for v in defective.expected_report.violations] == ["V1", "V2", "V3", "V4"]
     assert [v.code for v in defective.expected_report.violations] == [

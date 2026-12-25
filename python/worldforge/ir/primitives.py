@@ -376,10 +376,12 @@ def generate_arch(
     arch_rise = height - spring_height
     opening_2d: set[tuple[int, int]] = set()
     max_open_v = 0
+    min_open_h = height
     for u in range(span):
         curve_h = _arch_curve_height(u, span, arch_rise, arch_type)
         col_h = min(height, spring_height + curve_h)
         max_open_v = max(max_open_v, col_h - 1)
+        min_open_h = min(min_open_h, col_h)
         for v in range(col_h):
             opening_2d.add((u, v))
 
@@ -415,12 +417,18 @@ def generate_arch(
                 carved.append(pos)
 
     clearances: tuple[ClearanceReservation, ...] = ()
-    if carved:
+    if carved and min_open_h > 0:
+        rect_opening_cells = [
+            origin + (u_axis * u) + (v_axis * v) + (w_axis * (-depth_idx))
+            for depth_idx in range(thickness)
+            for u in range(span)
+            for v in range(min_open_h)
+        ]
         clearances = (
             ClearanceReservation(
                 owner_id=source_id,
                 kind="arch_opening",
-                bounds=AABB.from_points(carved),
+                bounds=AABB.from_points(rect_opening_cells),
             ),
         )
 
@@ -766,7 +774,17 @@ def expand_large_building_part(
         )
         for pos in res.carved_cells:
             volume.set(pos, frame.transform_state(glazing), source_id=sid)
-        return list(res.clearances)
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="daylight",
+                bounds=frame.to_world_aabb(
+                    (u0 + 1, u0 + inner_span),
+                    (v0, v0 + inner_h - 1),
+                    (w0 + 1, w0 + 1),
+                ),
+            )
+        ]
 
     if ptype == "opening.portico_entry":
         pillar = resolve_role_block(roles, "pillar", "minecraft:stone_bricks")
@@ -776,12 +794,11 @@ def expand_large_building_part(
         mid = u0 + width // 2
         _put(mid, v0, w0, door_lo)
         _put(mid, v0 + 1, w0, door_hi)
-        for v in range(v0, v0 + height):
+        for v in range(v0 - 1, v0 + height):
             _put(u0, v, w0 + 1, pillar)
             _put(u0 + width - 1, v, w0 + 1, pillar)
         for u in range(u0, u0 + width):
             _put(u, v0 + height, w0 + 1, roof_slab)
-            _put(u, v0 + height, w0, roof_slab)
         return [
             ClearanceReservation(
                 owner_id=sid,

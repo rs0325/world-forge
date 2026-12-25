@@ -20,7 +20,7 @@ from worldforge.storage.spool import RegionSpool
 from worldforge.storage.volume import BlockVolume, RegionVolume, Volume
 
 DEFAULT_MINECRAFT_VERSION = "26.4.1"
-DEFAULT_DATA_VERSION = 5139
+DEFAULT_DATA_VERSION = 5141
 
 
 def indexed_rows(

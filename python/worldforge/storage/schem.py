@@ -1,7 +1,7 @@
 """Ported/Adapted from mc-blueprint/src/mcblueprint/exporters/schem.py (MIT License).
 
 Volume / RegionSpool を受け取る純関数の Sponge Schematic v2 (``.schem``) エクスポータ。
-既定 DataVersion は Minecraft 26.4.1 (5139)。
+既定 DataVersion は Minecraft 26.4.1 (5141)。
 """
 
 from __future__ import annotations

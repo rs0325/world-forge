@@ -19,6 +19,7 @@ except ModuleNotFoundError:
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
 from mcp.types import CallToolResult
 
+from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import ShotSpec as ContractShotSpec, ViolationReport
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
 from worldforge.ir.schema import STAGE_INDEX, STAGES, CompileResult, load_parts_catalog
@@ -82,6 +83,7 @@ class WorldForgeService:
     ) -> None:
         self.state_store = StateStore(state_root, lock_dir=lock_dir)
         self._assets_dir = Path(assets_dir).resolve() if assets_dir is not None else None
+        self._physical_shapes = get_default_physical_shape_registry()
         self.verification_engine = verification_engine or VerificationEngine()
         self._catalog = catalog if catalog is not None else load_parts_catalog()
 
@@ -106,9 +108,13 @@ class WorldForgeService:
             build_id=build_id,
             revision=revision,
             ground_y=ground_y,
+            physical_shapes=self._physical_shapes,
             clearances=clearances,
             normalized_ir=compile_result.normalized_ir,
             stage=compile_result.stage,
+            structural_source_ids=compile_result.structural_source_ids,
+            entry_anchor=compile_result.entry_anchor,
+            traversal_targets=compile_result.traversal_targets or None,
         )
 
     def compose_scene(
@@ -151,6 +157,7 @@ class WorldForgeService:
 
         compile_result = compile_authoring_ir(
             authoring_ir,
+            physical_shapes=self._physical_shapes,
             state_store=seq_holder,
             target_stage=target_stage,
             catalog=self._catalog,
@@ -202,6 +209,7 @@ class WorldForgeService:
 
         before_result = compile_authoring_ir(
             current.ir,
+            physical_shapes=self._physical_shapes,
             target_stage=current.stage,
             catalog=self._catalog,
         )
@@ -213,6 +221,7 @@ class WorldForgeService:
         )
         after_result = compile_authoring_ir(
             patched_ir,
+            physical_shapes=self._physical_shapes,
             target_stage=current.stage,
             catalog=self._catalog,
         )
@@ -274,6 +283,7 @@ class WorldForgeService:
 
         compile_result = compile_authoring_ir(
             current.ir,
+            physical_shapes=self._physical_shapes,
             target_stage=current.stage,
             catalog=self._catalog,
         )
@@ -363,6 +373,12 @@ class WorldForgeService:
 
         newly_rendered_legends: dict[str, dict[str, Any]] = {}
         if to_render:
+            def _has_visible_cell(box: AABB) -> bool:
+                for pos, st in volume:
+                    if st.id != "minecraft:air" and box.contains(pos):
+                        return True
+                return False
+
             headless_shots = []
             for spec in to_render:
                 frame_bounds: AABB | None = None
@@ -372,6 +388,12 @@ class WorldForgeService:
                         frame_bounds = v_item.bounds
                 elif spec.shot_id == "roi_changed_bounds" and changed_bounds is not None:
                     frame_bounds = changed_bounds
+                if frame_bounds is not None and not _has_visible_cell(frame_bounds):
+                    expanded = AABB(
+                        frame_bounds.min - Vec3(1, 1, 1),
+                        frame_bounds.max + Vec3(1, 1, 1),
+                    )
+                    frame_bounds = expanded if _has_visible_cell(expanded) else None
                 headless_shots.append(
                     shot_from_contract(
                         spec,
@@ -489,6 +511,7 @@ class WorldForgeService:
 
         current_compile = compile_authoring_ir(
             current.ir,
+            physical_shapes=self._physical_shapes,
             target_stage=current.stage,
             catalog=self._catalog,
         )
@@ -523,6 +546,7 @@ class WorldForgeService:
         next_revision = current.revision + 1
         next_compile = compile_authoring_ir(
             current.ir,
+            physical_shapes=self._physical_shapes,
             target_stage=target_stage,
             catalog=self._catalog,
         )
@@ -576,7 +600,7 @@ class WorldForgeService:
         *,
         name: str | None = None,
     ) -> dict[str, Any]:
-        """確定済み Volume から純関数静的出力（.schem / .litematic、MC 26.4.1 / DataVersion 5139）を行う。"""
+        """確定済み Volume から純関数静的出力（.schem / .litematic、MC 26.4.1 / DataVersion 5141）を行う。"""
         if format not in ("schem", "litematic"):
             raise WorldForgeError(f"未対応の出力形式です: {format!r}（許可: 'schem', 'litematic'）")
 
@@ -592,6 +616,7 @@ class WorldForgeService:
 
         compile_result = compile_authoring_ir(
             current.ir,
+            physical_shapes=self._physical_shapes,
             target_stage=current.stage,
             catalog=self._catalog,
         )
@@ -708,7 +733,7 @@ def create_mcp_server(
         output_path: str,
         format: ExportFormat = "schem",
     ) -> dict[str, Any]:
-        """確定 Volume から .schem または .litematic (MC 26.4.1 / DataVersion 5139) を静的出力する。"""
+        """確定 Volume から .schem または .litematic (MC 26.4.1 / DataVersion 5141) を静的出力する。"""
         return resolved_service.export_build(
             build_id,
             output_path,

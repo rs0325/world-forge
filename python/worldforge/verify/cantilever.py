@@ -37,17 +37,6 @@ STRUCTURAL_CORBEL_WEIGHT = 0.5
 HORIZONTAL_STEP_WEIGHT = 1.0
 HANGING_SUPPORT_WEIGHT = 0.0
 
-_STRUCTURAL_ID_TOKENS: tuple[str, ...] = (
-    "corbel",
-    "capital",
-    "knee_brace",
-    "brace",
-    "bracket",
-)
-_COLUMN_ID_TOKENS: tuple[str, ...] = (
-    "pillar",
-    "column",
-)
 _EAVE_ID_TOKENS: tuple[str, ...] = (
     "eave",
     "bargeboard",
@@ -73,27 +62,18 @@ def _collect_structural_source_ids(
     explicit_ids: Collection[str] | None,
 ) -> set[str]:
     result: set[str] = set(explicit_ids) if explicit_ids is not None else set()
-    if normalized_ir is None:
+    if explicit_ids is not None or normalized_ir is None:
         return result
     for building in normalized_ir.buildings:
         for story in building.stories:
             for part in story.parts:
-                if part.structural:
+                if part.structural and part.stage in ("structural_frame", "envelope_roof"):
                     result.add(part.source_id)
         if building.roof is not None:
             for part in building.roof.parts:
-                if part.structural:
+                if part.structural and part.stage in ("structural_frame", "envelope_roof"):
                     result.add(part.source_id)
     return result
-
-
-def _is_structural_source_id(source_id: str | None, structural_ids: set[str]) -> bool:
-    if source_id is None:
-        return False
-    if source_id in structural_ids:
-        return True
-    lower = source_id.lower()
-    return any(tok in lower for tok in _STRUCTURAL_ID_TOKENS)
 
 
 def _is_column_source_id(source_id: str | None, column_ids: set[str]) -> bool:
@@ -101,8 +81,8 @@ def _is_column_source_id(source_id: str | None, column_ids: set[str]) -> bool:
         return False
     if source_id in column_ids:
         return True
-    lower = source_id.lower()
-    return any(tok in lower for tok in _COLUMN_ID_TOKENS)
+    role = source_id.rsplit(".", 1)[-1].lower().rstrip("_0123456789")
+    return role.rsplit("_", 1)[-1] in ("pillar", "pillars", "column", "columns")
 
 
 def _extract_building_footprints(
@@ -175,6 +155,8 @@ def analyze_cantilever(
             unsupported_columns=(),
         )
 
+    if ground_y is None and normalized_ir is not None and normalized_ir.buildings:
+        ground_y = min(b.base_y for b in normalized_ir.buildings)
     resolved_ground_y = ground_y if ground_y is not None else min(p.y for p in positions)
     pos_to_index = c_analysis.pos_to_index
     valid_contact6 = c_analysis.valid_contact6
@@ -188,12 +170,19 @@ def analyze_cantilever(
     structural_indices: set[int] = {
         idx
         for idx, sid in enumerate(source_ids_by_idx)
-        if _is_structural_source_id(sid, structural_ids)
+        if sid in structural_ids
     }
-    anchor_indices = np.array(
-        [idx for idx, pos in enumerate(positions) if pos.y == resolved_ground_y],
-        dtype=np.int32,
-    )
+    anchors = [idx for idx, pos in enumerate(positions) if pos.y == resolved_ground_y]
+    if normalized_ir is not None:
+        supports = structural_ids | column_ids
+        for building in normalized_ir.buildings:
+            supports.add(f"{building.source_id}.foundation")
+            for story in building.stories:
+                supports.update(f"{story.source_id}.{role}" for role in (
+                    "floor", "frame.pillars", "walls.north", "walls.south", "walls.east", "walls.west",
+                ))
+        anchors = [idx for idx in anchors if source_ids_by_idx[idx] in supports]
+    anchor_indices = np.array(anchors, dtype=np.int32)
 
     rows: list[int] = []
     cols: list[int] = []

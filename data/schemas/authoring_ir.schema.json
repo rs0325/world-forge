@@ -9,6 +9,19 @@
     "irVersion": {
       "const": "worldforge.authoring.v1"
     },
+    "site": {
+      "type": "object",
+      "properties": {
+        "contextPolicy": {
+          "type": "object",
+          "properties": {
+            "excludeTags": { "type": "array", "items": { "type": "string" } },
+            "allowTags": { "type": "array", "items": { "type": "string" } },
+            "forbiddenBlocks": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
     "style": {
       "type": "string",
       "minLength": 1,

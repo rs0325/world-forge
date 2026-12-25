@@ -153,6 +153,20 @@
     }
   },
   "parts": {
+    "circulation.stairs": {
+      "shortType": "stairs",
+      "allowedHosts": ["floor"],
+      "stage": "structural_frame",
+      "structural": true,
+      "description": "下階の床上 (u, v) から props.direction 方位へ次階まで上る直線階段"
+    },
+    "circulation.spiral_stairs": {
+      "shortType": "spiral_stairs",
+      "allowedHosts": ["floor"],
+      "stage": "structural_frame",
+      "structural": true,
+      "description": "下階の床上 (u, v) を中心柱として次階まで上る螺旋階段"
+    },
     "opening.arch_window": {
       "shortType": "arch_window",
       "category": "opening",

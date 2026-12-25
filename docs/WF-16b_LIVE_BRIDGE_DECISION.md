@@ -2,7 +2,7 @@
 
 - **判定日**: 2026-12-25
 - **対象タスク**: WF-16b（Track L1: ライブブリッジ規模ベンチマーク・WF-24 採否判定・`FabricBridgeAdapter` 整備）
-- **対象基準 Minecraft バージョン**: `26.4.1`（DataVersion `5139`）
+- **対象基準 Minecraft バージョン**: `26.4.1`（DataVersion `5141`）
 - **正式判定**: **M2 で WF-24（軽量 Fabric Mod ブリッジ `tools/fabric-bridge`）を採用する**（`GdmcHttpBridge` は MC `1.21.11` 互換経路として維持）。
 
 ---
@@ -13,7 +13,7 @@
 
 1. **公式最新リリースと対応バージョン**:
    - `Niels-NTG/gdmc_http_interface`（GitHub Releases / Modrinth）の最新公式リリースは **`v1.8.4`**（`1.8.4-1.21.11`、公開日 `2026-05-29`、Fabric / NeoForge 対応）。
-   - 対応対象は **Minecraft `1.21.11` 専用** であり、WorldForge の基準版である **Minecraft `26.4.1`（DataVersion `5139`）向け公式配布は未提供・非対応**。
+   - 対応対象は **Minecraft `1.21.11` 専用** であり、WorldForge の基準版である **Minecraft `26.4.1`（DataVersion `5141`）向け公式配布は未提供・非対応**。
 2. **機能面の制約（`gdmc_adapter.py` 調査根拠）**:
    - `GdmcHttpBridge` は `supports_block_entity_roundtrip=False` を既定としており、既存 BlockEntity（チェスト等）の完全 NBT 読取・復元が未保証である。そのため安全ポリシー（`UnsafeBlockEntityOverwriteError`）により、BlockEntity を含む範囲のライブ適用・Undo が既定拒否される。
    - サーバー側メインスレッドでのティック予算制御（`<= 15 ms/tick` 分割適用）やループバック限定＋Bearer トークン認証を Python 側から直接強制できない。
@@ -30,6 +30,8 @@
 - **競合スキップ条件**: 適用後に全体の 1% のセル（10 / 100 / 1,000 セル）へプレイヤー手修正を注入した状態で `LiveSessionManager.undo` を実行。
 
 ### 2.2 実測結果
+
+全規模（`10^3〜10^5` セル）の計測対象は `SimulatedMinecraftBridge` と Python 側の差分・Undo 処理に限る。実 MC `26.4.1` のサーバー負荷、ティック時間、実サーバーでの BlockEntity NBT 復元は未計測。M2 の WF-24 実装時に実サーバーで負荷を測定し、適用前と Undo 後の NBT を照合する。
 
 | 規模 (cells) | 構成内訳 (RIGID / GRAVITY / DEPENDENT / BE) | ステージ | 実行時間 (s) | 操作数 (ops) | スループット (cells/s) | Peak tracemalloc (MiB) | RSS (MiB) | Peak RSS (MiB) |
 | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -50,15 +52,15 @@
 
 - **線形スケーリングとメモリ余裕**: `10^3` → `10^5` セルまで、`plan_three_phase_diff` は `~21,000〜24,000 cells/s`、`apply_volume` / `undo` は `~3,600〜5,500 cells/s` で安定して線形推移した。`10^5` セル時の Peak RSS は `372.84 MiB`（Peak tracemalloc `95.93 MiB`）であり、アーキテクチャ上限（`<= 2 GiB`）に対して十分な余裕がある。
 - **物理安全性の維持**: 全規模・全ステージ（通常適用・通常 Undo・競合スキップ Undo）で `dropped_items == 0`、`fallen_blocks == 0` を維持した。
-- **サーバー側ティック分割の必要性**: `10^5` セル規模では 3 相合計 `113,850 ops`（BlockEntity `504` 件含む）が生成される。実 Minecraft サーバーの 1 ティック（50 ms）で一括反映するとサーバー凍結・クライアント切断を招くため、Java 側での `<= 15 ms/tick` 分割適用と完全 NBT 往復が不可欠である。
+- **サーバー側ティック分割の必要性**: `10^5` セル規模では 3 相合計 `113,850 ops`（BlockEntity `504` 件含む）が生成される。実 Minecraft サーバーの 1 ティック（50 ms）で一括反映するとサーバー凍結・クライアント切断のリスクがあるため、Java 側での `<= 15 ms/tick` 分割適用と完全 NBT 往復が不可欠である。
 
 ---
 
 ## 3. WF-24 正式採否判定と今後の経路
 
 1. **正式判定: M2 で WF-24（軽量 Fabric Mod ブリッジ `tools/fabric-bridge`）を採用する**
-   - **理由 1（基準版互換）**: `GDMC-HTTP v1.8.4` が MC `1.21.11` 専用であり、基準版 `26.4.1`（DataVersion `5139`）では動作しない。
-   - **理由 2（大規模適用時のサーバー負荷制御）**: `10^5` セル規模（`113,850 ops`）でもクライアント側計画・Undo は線形にスケールするため、ボトルネックとなるサーバー側適用を `15 ms/tick` 予算内で分割実行する `tools/fabric-bridge` が必要。
+   - **理由 1（基準版互換）**: `GDMC-HTTP v1.8.4` が MC `1.21.11` 専用であり、基準版 `26.4.1`（DataVersion `5141`）では動作しない。
+   - **理由 2（大規模適用時のサーバー負荷制御）**: `10^5` セル規模（`113,850 ops`）でもクライアント側計画・Undo は線形にスケールするため、サーバー側の負荷を抑える設計として適用を `15 ms/tick` 予算内で分割実行する `tools/fabric-bridge` が必要。
    - **理由 3（完全 BlockEntity NBT 往復と安全性）**: 既定でチェスト等の既存 BlockEntity を保護・復元するため、`supports_block_entity_read=True` / `supports_block_entity_write=True` を満たす専用ブリッジが必須。
 2. **Python 側クライアント先行整備（本タスク WF-16b で完了）**:
    - `python/worldforge/bridge/fabric_adapter.py` に `FabricBridgeAdapter` を標準ライブラリのみで実装し、`GET /v1/capabilities`・`GET /v1/region`・`POST /v1/apply`、ループバック専用 URL 強制（`127.0.0.1` / `localhost` / `::1`）、Bearer トークン認証（エラー文非漏洩）、`tick_budget_ms=15`・`suppress_updates`・完全 NBT 往復に対応済み。

@@ -140,7 +140,7 @@ def _build_two_story_stair_volume(*, add_low_ceiling: bool = False, add_fence_bl
     stone = BlockState.parse("minecraft:stone_bricks")
     oak = BlockState.parse("minecraft:oak_planks")
     stair_e = BlockState.parse("minecraft:oak_stairs[facing=east,half=bottom,shape=straight]")
-    stair_corner = BlockState.parse("minecraft:oak_stairs[facing=south,half=bottom,shape=outer_right]")
+    stair_corner = BlockState.parse("minecraft:oak_stairs[facing=south,half=bottom,shape=outer_left]")
     stair_s = BlockState.parse("minecraft:oak_stairs[facing=south,half=bottom,shape=straight]")
     door_lo = BlockState.parse("minecraft:oak_door[facing=east,half=lower,hinge=left,open=false]")
     door_hi = BlockState.parse("minecraft:oak_door[facing=east,half=upper,hinge=left,open=false]")
@@ -200,6 +200,15 @@ def test_sweep_traversal_stairs_open_door_and_second_floor_reachability() -> Non
     assert analysis.unreachable_targets == ()
     assert Vec3(3, 3, 3) in analysis.reachable_support_cells
     assert detect_traversal_unreachable(vol, entry_anchor=entry, targets=(target_f2,)) == []
+
+
+def test_sweep_rejects_half_width_corner_entry() -> None:
+    vol = _build_two_story_stair_volume()
+    # 西側の進入口を半分だけ塞ぐ向きに反転する。
+    vol.set(Vec3(3, 2, 0), BlockState.parse("oak_stairs[facing=south,half=bottom,shape=outer_right]"))
+    target = Vec3(3, 4, 3)
+    result = analyze_traversal(vol, entry_anchor=Vec3(0, 1, 0), targets=(target,))
+    assert result.unreachable_targets == (target,)
 
 
 def test_sweep_traversal_blocked_by_low_1_5_ceiling_and_1_5_fence() -> None:

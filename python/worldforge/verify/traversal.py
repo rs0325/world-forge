@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from worldforge.blockdata.physical import (
+    get_default_physical_shape_registry,
     is_passable,
     physical_shape_for_state,
     walkable_surface_height24,
@@ -44,8 +45,8 @@ _HORIZONTAL_STEPS: tuple[tuple[int, int], ...] = (
     (0, -1),
 )
 
-# 立ち位置ノード: (支持ブロック座標, 絶対踏面高さ[16単位], 階段下段フラグ)
-WalkNode = tuple[Vec3, int, bool]
+# 立ち位置ノード: (支持ブロック座標, 絶対踏面高さ[16単位], 階段下段の中心からの水平変位)
+WalkNode = tuple[Vec3, int, tuple[int, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,8 +60,15 @@ class TraversalAnalysis:
 
 
 class _PhysicalShapeCache:
-    def __init__(self, runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None) -> None:
-        self._runtime_shapes = runtime_shapes
+    def __init__(
+        self,
+        runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+        openings: frozenset[Vec3] = frozenset(),
+    ) -> None:
+        self.openings = openings
+        self._runtime_shapes = (
+            runtime_shapes if runtime_shapes is not None else get_default_physical_shape_registry()
+        )
         self._cache: dict[BlockState, BlockPhysicalShape] = {}
 
     def get(self, state: BlockState) -> BlockPhysicalShape:
@@ -103,8 +111,6 @@ def _sweep_collides(
     volume: Volume,
     sweep_box_sub: tuple[int, int, int, int, int, int],
     cache: _PhysicalShapeCache,
-    *,
-    ignore_cells: frozenset[Vec3] = frozenset(),
 ) -> bool:
     """10 倍整数スケールのスウィープ外接箱が Volume 内の開状態衝突箱と交差するか判定する。"""
     sx0, sy0, sz0, sx1, sy1, sz1 = sweep_box_sub
@@ -122,7 +128,7 @@ def _sweep_collides(
             bz_off = cz * _BLOCK_SUB
             for cx in range(cx_min, cx_max + 1):
                 pos = Vec3(cx, cy, cz)
-                if pos in ignore_cells:
+                if pos in cache.openings:
                     continue
                 state = volume.get(pos)
                 if state is None or is_air_state(state):
@@ -146,45 +152,14 @@ def _sweep_collides(
     return False
 
 
-def _stairs_blocks_entry_from(
-    state: BlockState,
-    shape: BlockPhysicalShape,
-    dx: int,
-    dz: int,
-) -> bool:
-    """下段階段セルへ (dx, dz) 方向から進入するとき、進入境界の全面が階段上段で塞がれているか判定する。"""
-    boxes = shape.collision_boxes24
-    upper_boxes = [b for b in boxes if b[4] > 8]
-    if not upper_boxes:
-        return False
-    # 進入境界の面全体（幅 16）が上段ボックスで覆われている場合のみ背面進入不可とする
-    # （outer_* コーナー階段は角 8 幅のみのため進入可能）
-    covered: list[tuple[int, int]] = []
-    for x0, _y0, z0, x1, _y1, z1 in upper_boxes:
-        if dx == 1 and x0 == 0:  # 西面 (x=0) から進入
-            covered.append((z0, z1))
-        elif dx == -1 and x1 == 16:  # 東面 (x=16) から進入
-            covered.append((z0, z1))
-        elif dz == 1 and z0 == 0:  # 北面 (z=0) から進入
-            covered.append((x0, x1))
-        elif dz == -1 and z1 == 16:  # 南面 (z=16) から進入
-            covered.append((x0, x1))
-    if not covered:
-        return False
-    covered.sort()
-    span_lo, span_hi = covered[0]
-    for lo, hi in covered[1:]:
-        if lo <= span_hi:
-            span_hi = max(span_hi, hi)
-    return span_lo == 0 and span_hi == 16
-
-
 def _walk_nodes_for_support_cell(
     volume: Volume,
     pos: Vec3,
     cache: _PhysicalShapeCache,
 ) -> tuple[WalkNode, ...]:
     """指定セルを支持体とする有効な歩行立ち位置ノード群を返す。"""
+    if pos in cache.openings:
+        return ()
     state = volume.get(pos)
     if state is None or is_air_state(state):
         return ()
@@ -202,26 +177,23 @@ def _walk_nodes_for_support_cell(
         return ()
 
     candidates: list[WalkNode] = []
+    levels = [(pos.y * 16 + surf_h, (0, 0))]
     if _is_bottom_stairs(state):
-        levels: tuple[tuple[int, bool], ...] = (
-            (pos.y * 16 + 8, True),
-            (pos.y * 16 + 16, False),
-        )
-    else:
-        levels = ((pos.y * 16 + surf_h, False),)
+        # 下段では体の先端を段鼻に合わせる。横幅は上段の角を含めて衝突検査する。
+        radius = (_HALF_WIDTH_HI - _HALF_WIDTH_LO) // 2
+        levels.extend((pos.y * 16 + 8, (dx * radius, dz * radius)) for dx, dz in _HORIZONTAL_STEPS)
 
-    for foot_h16, is_lower_stair in levels:
+    for foot_h16, (ox, oz) in levels:
         stand_box = (
-            pos.x * _BLOCK_SUB + _HALF_WIDTH_LO,
+            pos.x * _BLOCK_SUB + ox + _HALF_WIDTH_LO,
             foot_h16 * _SUB_SCALE,
-            pos.z * _BLOCK_SUB + _HALF_WIDTH_LO,
-            pos.x * _BLOCK_SUB + _HALF_WIDTH_HI,
+            pos.z * _BLOCK_SUB + oz + _HALF_WIDTH_LO,
+            pos.x * _BLOCK_SUB + ox + _HALF_WIDTH_HI,
             foot_h16 * _SUB_SCALE + _PLAYER_HEIGHT_SUB,
-            pos.z * _BLOCK_SUB + _HALF_WIDTH_HI,
+            pos.z * _BLOCK_SUB + oz + _HALF_WIDTH_HI,
         )
-        ignore = frozenset({pos}) if is_lower_stair else frozenset()
-        if not _sweep_collides(volume, stand_box, cache, ignore_cells=ignore):
-            candidates.append((pos, foot_h16, is_lower_stair))
+        if not _sweep_collides(volume, stand_box, cache):
+            candidates.append((pos, foot_h16, (ox, oz)))
 
     return tuple(candidates)
 
@@ -232,47 +204,19 @@ def _can_step(
     dst: WalkNode,
     cache: _PhysicalShapeCache,
 ) -> bool:
-    p, hp, p_lower = src
-    q, hq, q_lower = dst
-
-    # 同セル内の階段下段 <-> 上段遷移
-    if p == q:
-        return abs(hq - hp) <= MAX_STEP_UP_16
-
-    dh = hq - hp
-    if dh > MAX_STEP_UP_16 or dh < MAX_STEP_DOWN_16:
+    p, hp, (px, pz) = src
+    q, hq, (qx, qz) = dst
+    if not MAX_STEP_DOWN_16 <= hq - hp <= MAX_STEP_UP_16:
         return False
 
-    dx = q.x - p.x
-    dz = q.z - p.z
-
-    # 階段下段への進入時、背面（高い側）からの進入を禁止
-    if q_lower:
-        q_state = volume.get(q)
-        if q_state is not None and _stairs_blocks_entry_from(q_state, cache.get(q_state), dx, dz):
-            return False
-    # 階段下段からの退出時、背面側への直接退出を禁止（上段経由にする）
-    if p_lower:
-        p_state = volume.get(p)
-        if p_state is not None and _stairs_blocks_entry_from(p_state, cache.get(p_state), -dx, -dz):
-            return False
-
-    y_base_sub = max(hp, hq) * _SUB_SCALE
+    x0, z0 = p.x * _BLOCK_SUB + px, p.z * _BLOCK_SUB + pz
+    x1, z1 = q.x * _BLOCK_SUB + qx, q.z * _BLOCK_SUB + qz
+    y = max(hp, hq) * _SUB_SCALE
     sweep_box = (
-        min(p.x, q.x) * _BLOCK_SUB + _HALF_WIDTH_LO,
-        y_base_sub,
-        min(p.z, q.z) * _BLOCK_SUB + _HALF_WIDTH_LO,
-        max(p.x, q.x) * _BLOCK_SUB + _HALF_WIDTH_HI,
-        y_base_sub + _PLAYER_HEIGHT_SUB,
-        max(p.z, q.z) * _BLOCK_SUB + _HALF_WIDTH_HI,
+        min(x0, x1) + _HALF_WIDTH_LO, y, min(z0, z1) + _HALF_WIDTH_LO,
+        max(x0, x1) + _HALF_WIDTH_HI, y + _PLAYER_HEIGHT_SUB, max(z0, z1) + _HALF_WIDTH_HI,
     )
-    ignore: set[Vec3] = set()
-    if p_lower:
-        ignore.add(p)
-    if q_lower:
-        ignore.add(q)
-
-    return not _sweep_collides(volume, sweep_box, cache, ignore_cells=frozenset(ignore))
+    return not _sweep_collides(volume, sweep_box, cache)
 
 
 def _resolve_anchor_nodes(
@@ -288,14 +232,15 @@ def _resolve_anchor_nodes(
     return ()
 
 
-def _default_story_targets(
+def story_targets(
     volume: Volume,
     normalized_ir: NormalizedIR | None,
-    cache: _PhysicalShapeCache,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
 ) -> list[Vec3]:
     """``NormalizedIR`` の各階主要床から代表ターゲット点を抽出する。"""
     if normalized_ir is None:
         return []
+    cache = _PhysicalShapeCache(physical_shapes)
     targets: list[Vec3] = []
     for b in normalized_ir.buildings:
         ox, oz = b.origin
@@ -325,12 +270,11 @@ def analyze_traversal(
     *,
     entry_anchor: Vec3 | None = None,
     targets: Sequence[Vec3] | None = None,
+    planned_entry: bool = False,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     normalized_ir: NormalizedIR | None = None,
 ) -> TraversalAnalysis:
-    """``entry_anchor`` からスウィープ通行グラフを BFS 探索し、ターゲット到達性を返す。"""
-    cache = _PhysicalShapeCache(physical_shapes)
-
+    """玄関から各目標への到達性を返す。planned_entry は扉設置前の玄関上下 2 セルだけを仮開口する。"""
     resolved_anchor = entry_anchor
     if resolved_anchor is None and normalized_ir is not None and normalized_ir.buildings:
         resolved_anchor = normalized_ir.buildings[0].entry_anchor
@@ -346,9 +290,13 @@ def analyze_traversal(
     resolved_targets = (
         list(targets)
         if targets is not None
-        else _default_story_targets(volume, normalized_ir, cache)
+        else story_targets(volume, normalized_ir, physical_shapes)
     )
 
+    openings = frozenset()
+    if planned_entry:
+        openings = frozenset((resolved_anchor, resolved_anchor + Vec3(0, 1, 0)))
+    cache = _PhysicalShapeCache(physical_shapes, openings)
     start_nodes = _resolve_anchor_nodes(volume, resolved_anchor, cache)
     if not start_nodes:
         return TraversalAnalysis(
@@ -429,6 +377,7 @@ def detect_traversal_unreachable(
     *,
     entry_anchor: Vec3 | None = None,
     targets: Sequence[Vec3] | None = None,
+    planned_entry: bool = False,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     normalized_ir: NormalizedIR | None = None,
     traversal_analysis: TraversalAnalysis | None = None,
@@ -438,6 +387,7 @@ def detect_traversal_unreachable(
         volume,
         entry_anchor=entry_anchor,
         targets=targets,
+        planned_entry=planned_entry,
         physical_shapes=physical_shapes,
         normalized_ir=normalized_ir,
     )

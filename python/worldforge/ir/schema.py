@@ -30,9 +30,12 @@ STAGE_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGES)}
 DEFAULT_CATALOG_PATH = (
     Path(__file__).resolve().parents[3] / "data" / "parts" / "cottage_core.json"
 )
+LARGE_BUILDING_CATALOG_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "parts" / "large_building.json"
+)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _load_catalog_cached(path_str: str) -> dict[str, Any]:
     path = Path(path_str)
     if not path.exists():
@@ -40,9 +43,33 @@ def _load_catalog_cached(path_str: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=1)
+def _load_merged_default_catalog() -> dict[str, Any]:
+    base = _load_catalog_cached(str(DEFAULT_CATALOG_PATH.resolve()))
+    merged: dict[str, Any] = {
+        "catalogVersion": base.get("catalogVersion", "worldforge.parts.v1"),
+        "styles": dict(base.get("styles", {})),
+        "parts": dict(base.get("parts", {})),
+    }
+    large_path = LARGE_BUILDING_CATALOG_PATH.resolve()
+    if large_path.exists():
+        extra = _load_catalog_cached(str(large_path))
+        for style_name, style_spec in extra.get("styles", {}).items():
+            merged["styles"].setdefault(style_name, style_spec)
+        for part_name, part_spec in extra.get("parts", {}).items():
+            merged["parts"].setdefault(part_name, part_spec)
+    return merged
+
+
 def load_parts_catalog(path: Path | str | None = None) -> dict[str, Any]:
-    """実行可能パラメトリック建築部品カタログを読み込む。"""
-    resolved = Path(path).resolve() if path is not None else DEFAULT_CATALOG_PATH.resolve()
+    """実行可能パラメトリック建築部品カタログを読み込む。
+
+    ``path`` 省略時は ``cottage_core.json`` と ``large_building.json`` を
+    後方互換を保って統合ロードする。
+    """
+    if path is None:
+        return _load_merged_default_catalog()
+    resolved = Path(path).resolve()
     return _load_catalog_cached(str(resolved))
 
 
@@ -310,9 +337,11 @@ class NormalizedIR:
     roles: dict[str, str]
     buildings: tuple[NormalizedBuilding, ...]
     next_part_seq: dict[str, int] = field(default_factory=dict)
+    material_shader: dict[str, Any] | str | None = None
+    weathering: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "irVersion": self.ir_version,
             "style": self.style,
             "site": dict(self.site),
@@ -321,9 +350,28 @@ class NormalizedIR:
             "buildings": [b.to_dict() for b in self.buildings],
             "nextPartSeq": dict(self.next_part_seq),
         }
+        if self.material_shader is not None:
+            result["materialShader"] = (
+                dict(self.material_shader)
+                if isinstance(self.material_shader, Mapping)
+                else self.material_shader
+            )
+        if self.weathering is not None:
+            result["weathering"] = dict(self.weathering)
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedIR:
+        raw_shader = data.get("materialShader")
+        material_shader: dict[str, Any] | str | None
+        if isinstance(raw_shader, Mapping):
+            material_shader = dict(raw_shader)
+        elif isinstance(raw_shader, str):
+            material_shader = raw_shader
+        else:
+            material_shader = None
+        raw_weather = data.get("weathering")
+        weathering = dict(raw_weather) if isinstance(raw_weather, Mapping) else None
         return cls(
             ir_version=str(data.get("irVersion", NORMALIZED_IR_VERSION)),
             style=str(data["style"]),
@@ -332,6 +380,8 @@ class NormalizedIR:
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             buildings=tuple(NormalizedBuilding.from_dict(b) for b in data["buildings"]),
             next_part_seq={str(k): int(v) for k, v in data.get("nextPartSeq", {}).items()},
+            material_shader=material_shader,
+            weathering=weathering,
         )
 
 
@@ -345,3 +395,5 @@ class CompileResult:
     notices: tuple[CompileNotice, ...]
     entry_anchor: Vec3 | None
     stage: str
+    structural_source_ids: frozenset[str] = frozenset()
+    traversal_targets: tuple[Vec3, ...] = ()

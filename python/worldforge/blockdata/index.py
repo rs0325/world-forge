@@ -46,6 +46,7 @@ class BlockRecordV3:
     shape: str
     material: str
     default_properties: Mapping[str, str]
+    properties: Mapping[str, tuple[str, ...]]
     context_tags: tuple[str, ...]
     face_oklab: Mapping[str, tuple[float, float, float] | None]
     face_alpha: Mapping[str, float]
@@ -241,6 +242,7 @@ class BlockIndex:
                     family=family,
                     shape=str(raw["shape"]),
                     material=str(raw["material"]),
+                    properties=MappingProxyType({k: tuple(v) for k, v in raw["properties"].items()}),
                     default_properties=MappingProxyType(dict(raw.get("default", {}))),
                     context_tags=tags,
                     face_oklab=MappingProxyType(oklab_map),

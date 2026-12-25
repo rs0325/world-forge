@@ -229,6 +229,24 @@ def build_representative_blockdata_v3(
             )
         blocks[block_id] = entry
 
+    # オフラインでも風化・酸化の実在バリアントを状態定義ごと照合できるようにする。
+    blocks["minecraft:mossy_cobblestone"] = {"properties": {}, "default": {}, "faces": _uniform_face_colors((113, 119, 105))}
+    for shape in ("stairs", "slab", "wall"):
+        template = blocks[f"minecraft:stone_brick_{shape}"]
+        template["properties"]["waterlogged"] = ["true", "false"]
+        template["default"]["waterlogged"] = "false"
+        blocks[f"minecraft:mossy_stone_brick_{shape}"] = {
+            **template, "faces": blocks["minecraft:mossy_stone_bricks"]["faces"],
+        }
+        if shape == "wall":
+            continue
+        for wax in ("", "waxed_"):
+            for stage in ("", "exposed_", "weathered_", "oxidized_"):
+                copper = "copper_block" if not stage else f"{stage}copper"
+                blocks[f"minecraft:{wax}{stage}cut_copper_{shape}"] = {
+                    **template, "faces": blocks[f"minecraft:{wax}{copper}"]["faces"],
+                }
+
     families = classify_blocks(blocks, server_jar=None)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():

@@ -6,6 +6,9 @@ import copy
 from collections.abc import Mapping
 from typing import Any
 
+from worldforge.blockdata.physical import get_default_physical_shape_registry
+from worldforge.contracts.types import BlockPhysicalShape
+from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
     HORIZONTAL_HOSTS,
@@ -16,6 +19,7 @@ from worldforge.ir.normalizer import (
     wall_host_span,
 )
 from worldforge.ir.parts import compile_part, resolve_role_block
+from worldforge.ir.primitives import generate_spiral_stairs, generate_stairs
 from worldforge.ir.roof import compile_gable_roof, compile_roof_parts
 from worldforge.ir.schema import (
     STAGE_INDEX,
@@ -30,20 +34,16 @@ from worldforge.ir.schema import (
     NormalizedStory,
     load_parts_catalog,
 )
+from worldforge.ir.shaders import (
+    MaterialShader,
+    apply_material_shader,
+    load_building_shader_preset,
+)
+from worldforge.ir.weather import apply_weather
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
-from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
-
-_NON_CONNECTABLE_PREFIXES = (
-    "minecraft:air",
-    "minecraft:lantern",
-    "minecraft:campfire",
-    "minecraft:spruce_trapdoor",
-    "minecraft:oak_trapdoor",
-    "minecraft:oak_door",
-)
 
 
 def _should_stage_run(stage_name: str, target_stage: str) -> bool:
@@ -131,7 +131,22 @@ def _compile_story_parts(
     for part in story.parts:
         if part.stage != stage_filter:
             continue
-        if part.host in CARDINAL_HOSTS:
+        if part.stage == "structural_frame":
+            if part.host != "floor" or is_top_story or part.u is None or part.v is None or part.w != 0:
+                raise WorldForgeError("階段には次階と下階の床上の開始位置 (u, v, w=0) が必要です")
+            frame = make_horizontal_frame("floor", building.facing, building.origin, building.size, story.base_y + 1)
+            start = frame.to_world(part.u, part.v, 0)
+            stair = resolve_role_block(part.roles, "stairs", "minecraft:oak_stairs")
+            if part.part_type == "circulation.spiral_stairs":
+                generate_spiral_stairs(volume, start, story.height, stair_block=stair, source_id=part.source_id)
+            elif part.part_type == "circulation.stairs":
+                generate_stairs(
+                    volume, start, str(part.props.get("direction", "north")), story.height,
+                    stair_block=stair, source_id=part.source_id,
+                )
+            else:
+                raise WorldForgeError(f"未対応の構造部品です: {part.part_type}")
+        elif part.host in CARDINAL_HOSTS:
             frame = make_wall_frame(part.host, building.origin, building.size, story.base_y + 1)
             span = wall_host_span(part.host, building.size, wall_height)
             default_v = wall_height - 1 if part.structural else 0
@@ -159,51 +174,110 @@ def _compile_story_parts(
     return clearances, notices
 
 
-def _is_pane_connectable(state: BlockState | None) -> bool:
-    if state is None:
-        return False
-    if state.id in _NON_CONNECTABLE_PREFIXES:
-        return False
-    if state.id.endswith("_trapdoor") or state.id.endswith("_door") or state.id.endswith("_slab"):
-        return False
-    return True
-
-
-def _apply_auto_connections(volume: BlockVolume) -> None:
-    """最小限の接続状態補完（ガラス板の4方位接続、扉上下ペア整合）。"""
-    updates: list[tuple[Vec3, BlockState, str | None]] = []
-
+def _sync_door_pairs(volume: BlockVolume) -> None:
+    """扉の上下ペア整合を保ち、既存 sourceId / CellAttributes を保持する。"""
+    updates: list[tuple[Vec3, BlockState, Any, str | None]] = []
     for pos, state in volume:
-        sid = volume.source_id_at(pos)
-        if state.id.endswith("_pane") or state.id == "minecraft:iron_bars":
-            props = dict(state.properties)
-            for direction in ("north", "south", "east", "west"):
-                neighbor = volume.get(pos + DIRECTIONS[direction])
-                props[direction] = "true" if _is_pane_connectable(neighbor) else "false"
-            updated = BlockState(state.id, tuple(sorted(props.items())))
-            if updated != state:
-                updates.append((pos, updated, sid))
-        elif state.id.endswith("_door") and state.get("half") == "lower":
+        if state.id.endswith("_door") and state.get("half") == "lower":
             upper_pos = pos + Vec3(0, 1, 0)
             upper = volume.get(upper_pos)
             if upper is not None and upper.id == state.id:
                 expected_upper = state.with_property("half", "upper")
                 if upper != expected_upper:
-                    updates.append((upper_pos, expected_upper, volume.source_id_at(upper_pos)))
+                    updates.append(
+                        (
+                            upper_pos,
+                            expected_upper,
+                            volume.attributes(upper_pos),
+                            volume.source_id_at(upper_pos),
+                        )
+                    )
+    for pos, state, attrs, sid in updates:
+        volume.set(pos, state, attrs, source_id=sid)
 
-    for pos, state, sid in updates:
-        volume.set(pos, state, source_id=sid)
+
+def _apply_auto_connections(
+    volume: BlockVolume, physical_shapes: Mapping[str, BlockPhysicalShape],
+) -> None:
+    """AutoStateLinker と扉上下ペア整合を適用する（sourceId・CellAttributes 完全保持）。"""
+    _sync_door_pairs(volume)
+    AutoStateLinker(runtime_shapes=physical_shapes).apply(volume)
+
+
+def _apply_stage4_shader_and_weather(
+    volume: BlockVolume,
+    normalized: NormalizedIR,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+) -> None:
+    """IR に materialShader / weathering 指定があれば Stage 4 で適用する。"""
+    ground_y = min((b.base_y for b in normalized.buildings), default=0)
+
+    if normalized.material_shader is not None:
+        shader_spec = normalized.material_shader
+        shader_seed = 0
+        if isinstance(shader_spec, str):
+            shader, _ = load_building_shader_preset(shader_spec)
+        elif isinstance(shader_spec, Mapping):
+            shader_seed = int(shader_spec.get("seed", 0))
+            if "preset" in shader_spec:
+                shader, _ = load_building_shader_preset(str(shader_spec["preset"]))
+            else:
+                shader = MaterialShader.from_dict(shader_spec)
+        else:
+            raise WorldForgeError(f"materialShader の形式が不正です: {type(shader_spec).__name__}")
+        apply_material_shader(
+            volume,
+            shader,
+            seed=shader_seed,
+            ground_height=ground_y,
+        )
+
+    if normalized.weathering is not None:
+        weather_cfg = normalized.weathering
+        w_seed = int(weather_cfg.get("seed", 0))
+        w_randomness = float(weather_cfg.get("randomness", 0.0))
+        apply_weather(
+            volume,
+            seed=w_seed,
+            config=weather_cfg,
+            ground_height=ground_y,
+            randomness=w_randomness,
+            physical_shapes=physical_shapes,
+        )
+
+
+def _collect_structural_source_ids(
+    normalized: NormalizedIR,
+    resolved_stage: str,
+) -> frozenset[str]:
+    """当該ステージまでに展開された structural=True 部品の sourceId 集合を収集する。"""
+    ids: set[str] = set()
+    for building in normalized.buildings:
+        for story in building.stories:
+            for part in story.parts:
+                if part.structural and part.stage in STAGES[1:3] and _should_stage_run(part.stage, resolved_stage):
+                    ids.add(part.source_id)
+        if building.roof is not None:
+            for part in building.roof.parts:
+                if part.structural and part.stage in STAGES[1:3] and _should_stage_run(part.stage, resolved_stage):
+                    ids.add(part.source_id)
+    return frozenset(ids)
 
 
 def compile_authoring_ir(
     ir_dict: Mapping[str, Any] | NormalizedIR,
     *,
     state_store: Any | None = None,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     target_stage: str | None = None,
     catalog: Mapping[str, Any] | None = None,
     existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
 ) -> CompileResult:
     """Authoring IR または正規化 IR をコンパイルし、不変 sourceId 付き BlockVolume 等を返す。"""
+    from worldforge.verify.traversal import story_targets
+
+    if physical_shapes is None:
+        physical_shapes = get_default_physical_shape_registry()
     resolved_stage = target_stage if target_stage is not None else STAGES[-1]
     if resolved_stage not in STAGE_INDEX:
         raise WorldForgeError(f"未対応の target_stage です: {resolved_stage!r}")
@@ -223,6 +297,10 @@ def compile_authoring_ir(
     for building in normalized.buildings:
         if _should_stage_run("structural_frame", resolved_stage):
             _build_structural_frame(volume, building)
+            for idx, story in enumerate(building.stories):
+                _compile_story_parts(
+                    volume, building, story, idx, stage_filter="structural_frame", catalog=resolved_catalog,
+                )
 
         if _should_stage_run("envelope_roof", resolved_stage):
             _build_walls(volume, building)
@@ -279,9 +357,18 @@ def compile_authoring_ir(
             clearances.extend(c)
             notices.extend(n)
 
-    _apply_auto_connections(volume)
+    if _should_stage_run("props_weathering", resolved_stage):
+        _apply_stage4_shader_and_weather(volume, normalized, physical_shapes)
+
+    _apply_auto_connections(volume, physical_shapes)
 
     primary_entry = normalized.buildings[0].entry_anchor if normalized.buildings else None
+    structural_source_ids = _collect_structural_source_ids(normalized, resolved_stage)
+    traversal_targets = (
+        tuple(story_targets(volume, normalized, physical_shapes))
+        if _should_stage_run("structural_frame", resolved_stage)
+        else ()
+    )
     return CompileResult(
         volume=volume,
         normalized_ir=normalized,
@@ -289,6 +376,8 @@ def compile_authoring_ir(
         notices=tuple(notices),
         entry_anchor=primary_entry,
         stage=resolved_stage,
+        structural_source_ids=structural_source_ids,
+        traversal_targets=traversal_targets,
     )
 
 
@@ -452,4 +541,6 @@ def patch_part(
         roles=dict(ir.roles),
         buildings=tuple(new_buildings),
         next_part_seq=dict(ir.next_part_seq),
+        material_shader=copy.deepcopy(ir.material_shader),
+        weathering=copy.deepcopy(ir.weathering),
     )

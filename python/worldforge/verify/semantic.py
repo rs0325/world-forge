@@ -85,7 +85,9 @@ def detect_forbidden_blocks(
 ) -> list[ViolationItem]:
     """Stage 0 ``contextPolicy`` に違反する禁止ブロックを ``FORBIDDEN_BLOCK_POLICY`` として検出する。"""
     active_exclude = _resolve_exclude_tags(exclude_tags, normalized_ir)
-    if not active_exclude:
+    policy = normalized_ir.site.get("contextPolicy", {}) if normalized_ir else {}
+    forbidden = set(policy.get("forbiddenBlocks", ()))
+    if not active_exclude and not forbidden:
         return []
 
     tag_cache: dict[str, tuple[str, ...]] = {}
@@ -96,6 +98,8 @@ def detect_forbidden_blocks(
             continue
         tags = _context_tags_for_block_id(state.id, tag_cache)
         matched = tuple(sorted(t for t in tags if t in active_exclude))
+        if state.id in forbidden:
+            matched += ("forbiddenBlocks",)
         if matched:
             hits_by_source[volume.source_id_at(pos)].append((pos, state.id, matched))
 
@@ -280,10 +284,13 @@ def _check_single_survival(
     # 8. ツタ: 隣接面支持または直上の別ツタによる垂下支持
     if name == "vine":
         above = volume.get(pos + Vec3(0, 1, 0))
-        if above is not None and _block_name(above) == "vine":
-            return None
         for face in ("north", "south", "east", "west", "up"):
             if state.get(face) == "true":
+                if (
+                    face != "up" and above is not None
+                    and _block_name(above) == "vine" and above.get(face) == "true"
+                ):
+                    return None
                 nbr = volume.get(pos + DIRECTIONS[face])
                 if _has_sturdy_face(nbr, OPPOSITE_FACE[face], shape_cache, runtime_shapes):
                     return None

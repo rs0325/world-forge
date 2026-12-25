@@ -40,6 +40,7 @@ class _MockFabricBridgeServer:
             supports_block_entity_write=True,
             strict_physics=True,
         )
+        self.redirect = False
         self.capabilities_requests: int = 0
         self.region_queries: list[dict[str, list[str]]] = []
         self.apply_payloads: list[dict[str, Any]] = []
@@ -97,12 +98,17 @@ class _MockFabricBridgeServer:
 
                 if parsed.path == "/v1/capabilities":
                     parent.capabilities_requests += 1
+                    if parent.redirect:
+                        self.send_response(302)
+                        self.send_header("Location", "/v1/region")
+                        self.end_headers()
+                        return
                     self._send_json(
                         200,
                         {
                             "adapterName": "fabric-bridge",
                             "mcVersion": "26.4.1",
-                            "dataVersion": 5139,
+                            "dataVersion": 5141,
                             "supportsBlockEntityRead": True,
                             "supportsBlockEntityWrite": True,
                             "supportsSuppressUpdates": True,
@@ -219,6 +225,38 @@ def test_fabric_adapter_rejects_non_loopback_urls_and_invalid_options() -> None:
 
     with pytest.raises(ValueError):
         FabricBridgeAdapter("http://127.0.0.1:9100", tick_budget_ms=0)
+
+
+@pytest.mark.parametrize("value", [None, False, "false", "true", 1, True])
+@pytest.mark.parametrize("camel", [True, False])
+def test_entity_capabilities_require_explicit_true(monkeypatch: pytest.MonkeyPatch, value: Any, camel: bool) -> None:
+    adapter = FabricBridgeAdapter("http://localhost:9100")
+    data = {}
+    if value is not None:
+        for op in ("read", "write"):
+            key = f"supportsBlockEntity{op.title()}" if camel else f"supports_block_entity_{op}"
+            data[key] = value
+    monkeypatch.setattr(adapter, "_request_json", lambda *args: data)
+    caps = adapter.get_capabilities()
+    assert caps.supports_block_entity_read is (value is True)
+    assert caps.supports_block_entity_write is (value is True)
+    assert caps.can_safely_roundtrip_block_entities is (value is True)
+
+
+def test_fabric_rejects_redirect_without_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _MockFabricBridgeServer()
+    server.redirect = True
+    server.start()
+    try:
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("no_proxy", "")
+        adapter = FabricBridgeAdapter(server.base_url, auth_token="test-only")
+        with pytest.raises(BridgeConnectionError, match="status=302"):
+            adapter.get_capabilities()
+        assert server.capabilities_requests == 1
+        assert not server.region_queries
+    finally:
+        server.stop()
 
 
 def test_fabric_adapter_auth_token_and_no_leak_in_errors() -> None:

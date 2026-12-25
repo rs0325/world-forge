@@ -422,8 +422,8 @@ def test_compiled_volume_exports_to_schem_litematic_and_scene(tmp_path: Path) ->
 
     reimported_schem = read_schematic(schem_path, strict=True)
     reimported_lite = read_schematic(litematic_path, strict=True)
-    assert reimported_schem.data_version == 5139
-    assert reimported_lite.data_version == 5139
+    assert reimported_schem.data_version == 5141
+    assert reimported_lite.data_version == 5141
     assert len(reimported_schem.volume) == len(vol)
     assert len(reimported_lite.volume) == len(vol)
 

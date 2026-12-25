@@ -50,46 +50,6 @@ _NEIGHBORS: tuple[tuple[Vec3, str], ...] = (
     (Vec3(0, 0, -1), "north"),
 )
 
-# 形状クラス別の標準プロパティ（BlockData 未登録ブロックの互換判定に使用）
-_SHAPE_ALLOWED_PROPERTIES: Mapping[str, frozenset[str]] = {
-    "stairs": frozenset({"facing", "half", "shape", "waterlogged"}),
-    "slab": frozenset({"type", "waterlogged"}),
-    "wall": frozenset({"up", "north", "south", "east", "west", "waterlogged"}),
-    "fence": frozenset({"north", "south", "east", "west", "waterlogged"}),
-    "fence_gate": frozenset({"facing", "in_wall", "open", "powered"}),
-    "pane": frozenset({"north", "south", "east", "west", "waterlogged"}),
-    "door": frozenset({"facing", "half", "hinge", "open", "powered"}),
-    "trapdoor": frozenset({"facing", "half", "open", "powered", "waterlogged"}),
-    "button": frozenset({"face", "facing", "powered"}),
-    "pressure_plate": frozenset({"powered"}),
-    "carpet": frozenset(),
-    "sign": frozenset({"rotation", "waterlogged"}),
-    "hanging_sign": frozenset({"attached", "rotation", "waterlogged"}),
-}
-
-_AXIS_FULL_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae", "_pillar")
-_AXIS_FULL_EXACT: frozenset[str] = frozenset(
-    {"basalt", "polished_basalt", "bone_block", "hay_block", "chain", "muddy_mangrove_roots"}
-)
-
-# 形状クラス名 -> ブロック ID サフィックス
-_SHAPE_TO_SUFFIX: Mapping[str, str] = {
-    "stairs": "_stairs",
-    "slab": "_slab",
-    "wall": "_wall",
-    "fence": "_fence",
-    "fence_gate": "_fence_gate",
-    "pane": "_pane",
-    "door": "_door",
-    "trapdoor": "_trapdoor",
-    "button": "_button",
-    "pressure_plate": "_pressure_plate",
-    "carpet": "_carpet",
-}
-
-# 形状バリアントを持たない既知のフルブロック（cracked 系など）
-_NO_SHAPE_VARIANT_PREFIXES: tuple[str, ...] = ("cracked_", "chiseled_", "infested_")
-
 
 def normalize_block_id(block_id: str) -> str:
     """名前空間省略 ID を ``minecraft:`` 付きへ正規化する。"""
@@ -161,10 +121,6 @@ def is_block_excluded(
     return bool(tags & effective)
 
 
-def _supports_axis(path: str) -> bool:
-    return path in _AXIS_FULL_EXACT or path.endswith(_AXIS_FULL_SUFFIXES)
-
-
 def is_shape_and_property_compatible(
     original: BlockState,
     candidate_id: str,
@@ -175,6 +131,18 @@ def is_shape_and_property_compatible(
 ) -> bool:
     """置換先が除外タグ非該当・形状クラス完全一致・全状態プロパティ保存を満たすか検証する。"""
     cand_id = normalize_block_id(candidate_id)
+    if block_data is not None:
+        raw = block_data.get("blocks", {}).get(cand_id)
+        if not isinstance(raw, Mapping):
+            return False
+        props_spec = raw.get("properties", {})
+    else:
+        if block_index is None:
+            block_index = representative_block_index()
+        rec = block_index.get(cand_id)
+        if rec is None:
+            return False
+        props_spec = rec.properties
     if is_block_excluded(
         cand_id,
         block_index=block_index,
@@ -189,40 +157,9 @@ def is_shape_and_property_compatible(
     dst_shape = resolve_block_shape(
         cand_id, block_index=block_index, block_data=block_data
     )
-    if src_shape != dst_shape:
-        return False
-
-    if not original.properties:
-        return True
-
-    # BlockData に明示的プロパティ定義がある場合は値まで厳密照合
-    if block_data is not None:
-        raw = block_data.get("blocks", {}).get(cand_id)
-        if isinstance(raw, Mapping) and isinstance(raw.get("properties"), Mapping):
-            props_spec = raw["properties"]
-            return all(
-                key in props_spec and val in props_spec[key]
-                for key, val in original.properties
-            )
-
-    # BlockIndex の default_properties がある場合はキー整合を確認
-    if block_index is not None:
-        rec = block_index.get(cand_id)
-        if rec is not None:
-            allowed_keys = set(rec.default_properties.keys())
-            if dst_shape in _SHAPE_ALLOWED_PROPERTIES:
-                allowed_keys |= _SHAPE_ALLOWED_PROPERTIES[dst_shape]
-            return all(key in allowed_keys for key, _ in original.properties)
-
-    # 未登録バニラブロックは形状クラス標準プロパティで検証
-    cand_path = cand_id.partition(":")[2]
-    if dst_shape == "full":
-        allowed = frozenset({"axis"}) if _supports_axis(cand_path) else frozenset()
-        return all(key in allowed for key, _ in original.properties)
-    allowed = _SHAPE_ALLOWED_PROPERTIES.get(dst_shape)
-    if allowed is None:
-        return False
-    return all(key in allowed for key, _ in original.properties)
+    return src_shape == dst_shape and all(
+        key in props_spec and val in props_spec[key] for key, val in original.properties
+    )
 
 
 def derive_shape_variant_id(
@@ -234,10 +171,12 @@ def derive_shape_variant_id(
 ) -> str | None:
     """フルブロック ID から同一ファミリーの指定形状バリアント ID を導出する。"""
     cand_id = normalize_block_id(full_block_id)
+    if block_index is None and block_data is None:
+        block_index = representative_block_index()
     if target_shape == "full":
-        return cand_id
-    if target_shape not in _SHAPE_TO_SUFFIX:
-        return None
+        if block_data is not None:
+            return cand_id if cand_id in block_data.get("blocks", {}) else None
+        return cand_id if block_index is not None and cand_id in block_index else None
 
     # BlockData / BlockIndex のファミリー表を優先参照
     if block_data is not None:
@@ -247,31 +186,16 @@ def derive_shape_variant_id(
             fam = raw.get("family")
             if fam:
                 variant = block_data.get("families", {}).get(fam, {}).get(target_shape)
-                if isinstance(variant, str):
+                if isinstance(variant, str) and variant in blocks:
                     return variant
+        return None
     if block_index is not None:
         rec = block_index.get(cand_id)
         if rec is not None and target_shape in rec.family_variants:
-            return rec.family_variants[target_shape]
+            variant = rec.family_variants[target_shape]
+            return variant if variant in block_index else None
 
-    # バニラ命名規則による安全な導出（cracked/chiseled 等の非存在バリアントは除外）
-    ns, _, path = cand_id.partition(":")
-    if path.startswith(_NO_SHAPE_VARIANT_PREFIXES):
-        return None
-    suffix = _SHAPE_TO_SUFFIX[target_shape]
-    if path.endswith("_planks"):
-        stem = path.removesuffix("_planks")
-    elif path.endswith("_bricks"):
-        stem = path.removesuffix("s")
-    elif path.endswith("_tiles"):
-        stem = path.removesuffix("s")
-    elif path.endswith("_block"):
-        stem = path.removesuffix("_block")
-    elif path == "bricks":
-        stem = "brick"
-    else:
-        stem = path
-    return f"{ns}:{stem}{suffix}"
+    return None
 
 
 def _spatial_fbm_unit(
@@ -427,7 +351,10 @@ class MaterialLayerRule:
                 if normalize_block_id(bid).partition(":")[2].startswith("infested_"):
                     raise WorldForgeError(f"除外対象ブロックは指定できません: {bid}")
 
-    def matches(self, state: BlockState, role: str | None) -> bool:
+    def matches(
+        self, state: BlockState, role: str | None, *,
+        block_index: BlockIndex | None = None, block_data: Mapping[str, Any] | None = None,
+    ) -> bool:
         if self.target_roles and role not in self.target_roles:
             return False
         if not self.target_blocks:
@@ -438,10 +365,12 @@ class MaterialLayerRule:
         if state.id in normalized_targets:
             return True
         if self.match_family_shapes:
-            src_shape = resolve_block_shape(state.id)
+            src_shape = resolve_block_shape(state.id, block_index=block_index, block_data=block_data)
             if src_shape != "full":
                 for target in normalized_targets:
-                    if derive_shape_variant_id(target, src_shape) == state.id:
+                    if derive_shape_variant_id(
+                        target, src_shape, block_index=block_index, block_data=block_data,
+                    ) == state.id:
                         return True
         return False
 
@@ -771,7 +700,7 @@ def apply_material_shader(
 
         matched_idx: int | None = None
         for r_idx, rule in enumerate(shader.rules):
-            if rule.matches(original, attr.role):
+            if rule.matches(original, attr.role, block_index=index, block_data=block_data):
                 matched_idx = r_idx
                 break
         if matched_idx is None:

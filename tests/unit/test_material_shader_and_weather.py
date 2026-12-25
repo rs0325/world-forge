@@ -13,7 +13,9 @@ from worldforge.ir.shaders import (
     MaterialLayerRule,
     MaterialShader,
     apply_material_shader,
+    derive_shape_variant_id,
     is_block_excluded,
+    is_shape_and_property_compatible,
     list_building_presets,
     load_building_shader_preset,
     resolve_block_shape,
@@ -23,6 +25,7 @@ from worldforge.ir.weather import apply_weather, required_halo
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
+from worldforge.verify.semantic import detect_vanilla_survival_violations
 from worldforge.storage.spool import RegionTile
 from worldforge.storage.volume import BlockVolume, CellAttributes, RegionVolume
 
@@ -688,3 +691,33 @@ def test_weather_preserves_reservations_and_enforces_memory_budget() -> None:
     assert vol.source_id_at(Vec3(2, 1, 1)) == "struct.1"
     assert vol.get(Vec3(3, 1, 1)) == BlockState.of("minecraft:stone_bricks")
 
+
+def test_shader_only_uses_registered_family_states() -> None:
+    wall = BlockState.parse("stone_brick_wall[north=low]")
+    assert derive_shape_variant_id("stone", "wall") is None
+    assert not is_shape_and_property_compatible(wall, "stone_wall")
+    assert derive_shape_variant_id("stone_bricks", "wall") == wall.id
+    assert not is_shape_and_property_compatible(wall.with_property("north", "invalid"), wall.id)
+    vol = BlockVolume()
+    pos = Vec3(0, 0, 0)
+    vol.set(pos, wall)
+    rule = MaterialLayerRule(name="wall", target_blocks=(wall.id,), base_layers=(("minecraft:stone", 1.0),))
+    apply_material_shader(vol, MaterialShader(name="wall", rules=(rule,)))
+    assert vol.get(pos) == wall
+
+
+def test_vines_require_sturdy_face_and_matching_hanging_direction() -> None:
+    vol = RegionVolume(AABB(Vec3(0, 0, 0), Vec3(15, 5, 2)))
+    for x in range(16):
+        vol.set(Vec3(x, 4, 1), BlockState.parse("oak_slab[type=bottom]"))
+    apply_weather(vol, seed=314, config={"age": 1.0, "vegetation": 1.0})
+    assert not any(st.id == "minecraft:vine" for _, st in vol)
+
+    stack = BlockVolume()
+    stack.set(Vec3(1, 2, 0), BlockState.of("stone"))
+    stack.set(Vec3(0, 2, 0), BlockState.parse("vine[east=true]"))
+    lower = Vec3(0, 1, 0)
+    stack.set(lower, BlockState.parse("vine[west=true]"))
+    assert [v.cells for v in detect_vanilla_survival_violations(stack)] == [(lower,)]
+    stack.set(lower, BlockState.parse("vine[east=true]"))
+    assert not detect_vanilla_survival_violations(stack)

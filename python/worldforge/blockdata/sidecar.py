@@ -116,8 +116,6 @@ _HAZARD_PATHS = frozenset(
         "wither_rose",
         "powder_snow",
         "pointed_dripstone",
-        "campfire",
-        "soul_campfire",
     }
 )
 

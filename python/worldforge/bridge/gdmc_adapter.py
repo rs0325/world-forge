@@ -3,7 +3,7 @@
 一次情報確認結果（2026-12-25 時点）:
 - ``Niels-NTG/gdmc_http_interface``（GitHub Releases / Modrinth）の最新公式リリースは
   ``v1.8.4``（``1.8.4-1.21.11``、公開日 2026-05-29、対応版 Minecraft ``1.21.11`` Fabric/NeoForge）。
-- 基準版 Minecraft **``26.4.1``（DataVersion 5139）向け公式 GDMC-HTTP 配布は未確認・未提供**。
+- 基準版 Minecraft **``26.4.1``（DataVersion 5141）向け公式 GDMC-HTTP 配布は未確認・未提供**。
 
 ``26.4.1`` 非対応時に ``tools/fabric-bridge`` へ差し替える際の ``LiveWorldBridge`` 境界と
 Java 側必須エンドポイント仕様:

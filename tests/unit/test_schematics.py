@@ -50,7 +50,7 @@ def test_schem_v2_roundtrip_with_mc_26_4_1_data_version(tmp_path: Path) -> None:
     export_schem(vol, out, origin=Vec3(10, 2, -5))
 
     imported = read_schematic(out, strict=True)
-    assert imported.data_version == DEFAULT_DATA_VERSION == 5139
+    assert imported.data_version == DEFAULT_DATA_VERSION == 5141
     assert imported.offset == Vec3(0, 0, 0)
 
     bounds = vol.bounds()
@@ -81,7 +81,7 @@ def test_litematic_v6_roundtrip_and_64bit_boundary_packing(tmp_path: Path) -> No
     )
 
     imported = read_schematic(out, strict=True)
-    assert imported.data_version == DEFAULT_DATA_VERSION == 5139
+    assert imported.data_version == DEFAULT_DATA_VERSION == 5141
     assert imported.name == "SmallHouse"
     assert imported.offset == Vec3(0, 0, 0)
 
@@ -135,8 +135,8 @@ def test_export_from_region_spool_to_schem_and_litematic(tmp_path: Path) -> None
 
     imp_s = read_schematic(schem_out, strict=True)
     imp_l = read_schematic(lite_out, strict=True)
-    assert imp_s.data_version == 5139
-    assert imp_l.data_version == 5139
+    assert imp_s.data_version == 5141
+    assert imp_l.data_version == 5141
     assert len(imp_s.volume) == 64 + 4
     assert len(imp_l.volume) == 64 + 4
     assert imp_s.volume.get(Vec3(4, 1, 4)) == brick
@@ -150,7 +150,7 @@ def test_read_sponge_v3_schematic(tmp_path: Path) -> None:
             "Schematic": Compound(
                 {
                     "Version": Int(3),
-                    "DataVersion": Int(5139),
+                    "DataVersion": Int(5141),
                     "Width": Short(2),
                     "Height": Short(1),
                     "Length": Short(1),
@@ -172,7 +172,7 @@ def test_read_sponge_v3_schematic(tmp_path: Path) -> None:
         File(root, gzipped=True, root_name="").write(stream)
 
     imported = read_schematic(path, strict=True)
-    assert imported.data_version == 5139
+    assert imported.data_version == 5141
     assert imported.offset == Vec3(1, 2, 3)
     assert imported.volume.get(Vec3(0, 0, 0)) is None
     assert imported.volume.get(Vec3(1, 0, 0)) == BlockState.parse("minecraft:deepslate")

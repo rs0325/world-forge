@@ -4,7 +4,7 @@
 > 本設計書は、`mc-blueprint` 全7リポジトリの実装精査、検証・視覚フィードバック解剖、リアルタイム Minecraft 接続・VoxelShape・Python ライブラリ一次情報調査に基づき策定し、**重点監査（全20項目）の指摘反映と承認を完了した確定版（v1.1）** である。
 >
 > **確定事項（2026-12-25）**:
-> - **初期基準 Minecraft バージョン**: **`26.4.1`**（DataVersion `5139`）
+> - **初期基準 Minecraft バージョン**: **`26.4.1`**（DataVersion `5141`）
 > - **ライブ連携主対象**: ローカル Fabric（シングルプレイ統合サーバー／専用サーバー）。WF-16a 着手時に `GDMC-HTTP` の `26.4.1` 対応可否を確認し、未対応または WF-16b 実測で不足が判明した場合は軽量 Fabric Mod ブリッジ（`tools/fabric-bridge`）を採用する。
 > - **Undo 安全ポリシー**: 完全復元未確認の BlockEntity 上書きは既定拒否、Undo 時の他者変更セルは競合スキップ＋座標報告。
 > - **M1前半優先経路**: MCP サーバー（`ImageContent`）先行実装、CLI ラッパーは M1後半で追加。
@@ -143,6 +143,7 @@ flowchart LR
    - **壁面・軒面ホスト（外向き法線 $\mathbf{w} \in \{\pm\mathbf{X}, \pm\mathbf{Z}\}$）**: $\mathbf{v} = +\mathbf{Y}$（下→上）、$\mathbf{u} = \mathbf{v} \times \mathbf{w}$（屋外正対時の左→右）。$w > 0$ が屋外突出（庇・鎧戸・持ち送り）、$w < 0$ が壁内後退/彫込（後退ガラス）。
    - **水平面ホスト（床面 $\mathbf{w} = +\mathbf{Y}$ / 天井面 $\mathbf{w} = -\mathbf{Y}$）**: 親 `Story`/`Building` の正面方位 $\mathbf{f} \in \{\pm\mathbf{X}, \pm\mathbf{Z}\}$ から、**奥行軸 $\mathbf{v} = -\mathbf{f}$、幅軸 $\mathbf{u} = \mathbf{v} \times \mathbf{w}$** として一意定義し、外積ゼロ特異点を防ぐ（床は $w \ge 0$ が床上配置、天井は $w \ge 0$ が吊下げ）。
 2. **意味論的建築部品カタログと構造/装飾の分離**:
+   - **階間階段** は下階の `floor` に `circulation.stairs`（直線、`props.direction` はワールド方位で既定 north）または `circulation.spiral_stairs`（螺旋）を配置する。床の局所座標 `u, v` が初段または中心柱となる。Stage 1 で次階の床まで生成し、踏面の上 3 マスを切り抜く。
    - **開口・窓組 (`opening.*`)**: `shuttered_window`, `recessed_window`, `arch_window`, `dormer_window`, `framed_door`, `portico_entry`, `engawa_bay`。自動 `carve`＋後退ガラス＋上下階段枠＋両脇鎧戸を一括展開し、幅不足時はテンプレート側 `fallbackChain`（例: `shuttered_window` → `recessed_window` → `slit_window`）へ決定論的に縮退。
    - **構造・装飾接合 (`joint.*`)**: `column_base`, `column_capital`, `beam_corbel`, `knee_brace`。**構造支持属性 `structural: true` を持つ持ち送り・方杖・構造柱頭は Stage 1〜2 で生成**し、片持ち支持アンカーとして機能させる（純装飾部品のみ Stage 3）。
    - **軒下・破風・帯 (`eave.*` / `trim.*`)**: 妻側オーバーハング下面への逆さ階段裏打ち（`backed_bargeboard`）、垂木（`rafter_tails`）、角留め継ぎ帯（`belt_course_mitered`）。
@@ -183,7 +184,17 @@ flowchart LR
    - 予約箱と実配置ブロック（通行系は開状態 `PhysicalShape`）の AABB 交差を検出。
    - M1 通行検査は **床・上下ハーフ・直進/コーナー階段・開状態扉/ゲート** に絞り、隣接ステップ $(p \to q)$（踏面高差 $\Delta h \in [-1.0, +0.5]$）間で **移動途中を包含するスウィープ外接箱（高さ `1.8` マス）と `PhysicalShape` の交差** を判定（はしご・足場等の垂直移動は M2 へ分離）。
 7. **性能方針と検証基準**:
-   - メモリハード上限は `<= 2 GiB` とし、処理時間・追加 RSS（例: `256×128×256` で暫定目標 `~300 MiB / < 1s`）は M1後半の代表データ実測で校正する。
+   - メモリハード上限は `<= 2 GiB` とし、処理時間・追加 RSS（例: `256×128×256` で暫定目標 `~300 MiB / < 1s`）は大規模領域で別途確認する。
+   - M1後半の代表建築は Windows x64、Python 3.12.15 で各 1 回、Stage 4 の `VerificationEngine.verify` のみを計測した。時間は `perf_counter`、ピークは検証中の `tracemalloc` 追跡量。コンパイル・描画を除き、プロセス全体の RSS やネイティブ確保量は未計測。
+
+     | 建築 | 時間 | ピーク | 検証結果 |
+     | --- | ---: | ---: | --- |
+     | `grand_hall` | 143.93 ms | 0.82 MiB | 違反なし |
+     | `cylinder_tower` | 73.70 ms | 0.24 MiB | 違反なし |
+     | `large_hall_25x17_2F` | 803.26 ms | 1.45 MiB | 片持ち上限超過 4 件 |
+
+     前 2 件は `tests/integration/test_m1b_end_to_end.py` の風化済みホールと円筒塔。最後は同ファイルの直線階段付き 2 階建てを 25×17、玄関の u を 12 に変更し、追加の中間支持なしで検証した。
+
    - テストは **定義済み欠陥 fixture 検出 100% かつ 定義済み正常 fixture 誤検出 0 件** の両面ゲートとする。
 
 ---
@@ -198,7 +209,7 @@ M1〜M2 の Stage 0 は平坦仮想地盤＋`entryAnchor` のみとし（造成�
 | :--- | :--- | :--- | :--- |
 | **`0: site_anchor`** | 敷地境界・仮想地盤・`entryAnchor` *(M3 で造成・擁壁追加)* | 境界内・`contextPolicy`（危険/異世界ブロック0件）・基礎予定域整合 | 斜俯瞰1枚 *(M3: 地盤断面追加)* |
 | **`1: structural_frame`** | 基礎・柱・梁・床・主階段 | 接地連結性・柱直下支持・`entryAnchor` → 各階床のスウィープ通行到達 | 対角斜俯瞰2枚＋階段室鉛直断面 |
-| **`2: envelope_roof`** | 外壁・屋根（裏打ち・偶数棟）＋**構造持ち送り/柱頭 (`structural=true`)** | Stage 0〜1 再検証＋二段ピンホール0件・擬似浮遊0件・Dijkstra 片持ち上限内 | 4正面立面＋**仰角軒下ショット** |
+| **`2: envelope_roof`** | 外壁・屋根（裏打ち・偶数棟）＋**構造持ち送り/柱頭 (`structural=true`)** | Stage 0〜1 再検証（通行検査時のみ予定玄関の上下 2 セルを仮開口）＋二段ピンホール0件・擬似浮遊0件・Dijkstra 片持ち上限内 | 4正面立面＋**仰角軒下ショット** |
 | **`3: openings_trims`** | 窓・扉・純装飾部品 | **Stage 0〜2 累積再検証**＋開口クリアランス0違反・`entryAnchor` 実扉開通・`AutoState` 整合 | 主要ファサード近接（`[S1]` ラベル付）＋細部近接 |
 | **`4: props_weathering`** | 内装小物・`MaterialShader`・風化 | **Stage 0〜3 累積再検証**＋バニラ生存条件0違反・室内動線非遮蔽・`age` 整合 | 外観完成俯瞰＋変更階/1階代表 Y 水平断面 |
 
@@ -254,7 +265,7 @@ flowchart LR
     subgraph M1b["M1後半: 単体完成 & 実測 (並列)"]
         T1b["T1b: 緩斜面補間+有機樹木"]
         B1b["B1b: 実行時PhysicalShape+大型単体/小物+MaterialShader/Weather+Stage累積ゲート"]
-        L1b["L1b: GDMC負荷/NBT実測 -> WF-24採否判定"]
+        L1b["L1b: 模擬ブリッジ計測 -> WF-24採否判定"]
     end
 
     subgraph M2["M2: スケール拡張 (並列)"]
@@ -289,7 +300,7 @@ flowchart LR
 | **M1後半** | **WF-12**: 空間相関 `MaterialShader` と修正版 `weather.py` 統合 | **Track B1** | WF-02b, WF-13a | 低周波3Dクラスタ混色、形状保存置換、`age=0` 劣化ゼロ保証、チャンク境界一致テスト。 |
 | **M1後半** | **WF-13b**: 大型単体部品（円筒・円床・アーチ・階段/螺旋階段・内装小物）拡張 | **Track B1** | WF-13a, WF-12 | 石造円筒塔・大型ホール・和風建築・内装小物と `AutoStateLinker` 互換表統合。 |
 | **M1後半** | **WF-14b**: Dijkstra 片持ち・クリアランス・スウィープ通行・Stage 0〜4 累積ゲート＋CLI 薄いラッパー | **Track B1** | WF-02b, WF-14a, WF-15a | 重み付き片持ち、移動途中衝突込み通行検査、Stage 0〜4 累積再検証、代表建築のメモリ/時間実測。 |
-| **M1後半** | **WF-16b**: GDMC-HTTP 負荷/NBT 実測ベンチマークと WF-24 採否判定 | **Track L1** | WF-16a | `10^3〜10^5` セル適用速度・サーバー負荷・BlockEntity 復元可否を実測し WF-24 実施要否を確定。 |
+| **M1後半** | **WF-16b**: 模擬ブリッジの規模計測と WF-24 採否判定 | **Track L1** | WF-16a | `10^3〜10^5` セルは `SimulatedMinecraftBridge` で計測。実 MC `26.4.1` のサーバー負荷・実サーバーでの NBT 復元は未計測で、M2 の WF-24 実装時に測定する。 |
 | **M2** | **WF-21**: 大型地形（水系・侵食谷）と `RegionSpool` 広域ストリーミング・境界連結検証 | **Track T2** | WF-11b | `512³+` 領域の `<=2GiB` ストリーミング生成・実測に基づくタイル間連結方式選定・シームゼロ確認。 |
 | **M2** | **WF-22**: L/T字・入母屋・ドーマー 2D 距離場複合屋根ソルバ | **Track B2** | WF-13b, WF-14b | 多翼建築の谷樋・隅棟統合、ピンホール誤検出0件/欠陥検出100%。 |
 | **M2** | **WF-23**: `District` 街区・道路網・棟間非干渉・垂直移動（はしご/足場）拡張 | **Track B2** | WF-22 | 複数棟配置・道路クリアランス・街区パレット統制・垂直移動含む拡張通行検査。 |

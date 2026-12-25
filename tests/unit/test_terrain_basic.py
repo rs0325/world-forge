@@ -179,8 +179,8 @@ def test_terrain_roundtrip_schem_litematic_and_scene(tmp_path: Path) -> None:
     imp_s = read_schematic(schem_path, strict=True)
     imp_l = read_schematic(lite_path, strict=True)
 
-    assert imp_s.data_version == DEFAULT_DATA_VERSION == 5139
-    assert imp_l.data_version == DEFAULT_DATA_VERSION == 5139
+    assert imp_s.data_version == DEFAULT_DATA_VERSION == 5141
+    assert imp_l.data_version == DEFAULT_DATA_VERSION == 5141
     assert len(imp_s.volume) == len(vol)
     assert len(imp_l.volume) == len(vol)
 

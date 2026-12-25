@@ -15,7 +15,7 @@ from worldforge.blockdata.geometry import (
     extract_visual_shape_from_elements,
     visual_shape_for_state,
 )
-from worldforge.blockdata.physical import physical_shape_for_state
+from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import (
     BlockPhysicalShape,
     BlockVisualShape,
@@ -154,12 +154,14 @@ def suggest_camera_for_violation(
     return SuggestedCamera(target=target, position=position, clip_box=clip_box)
 
 
-def _default_visual_shape_resolver(state: BlockState) -> BlockVisualShape:
+def _default_visual_shape_resolver(
+    state: BlockState, physical_shapes: Mapping[str, BlockPhysicalShape],
+) -> BlockVisualShape:
     """代表 VisualShape 未登録ブロック（禁止ブロック等）を PhysicalShape 由来でフォールバック解決する。"""
     try:
         return visual_shape_for_state(state)
     except WorldForgeError:
-        phys = physical_shape_for_state(state)
+        phys = physical_shape_for_state(state, runtime_shapes=physical_shapes)
         boxes = [
             (
                 float(min(16, x0)),
@@ -216,6 +218,8 @@ class VerificationEngine:
         if stage is not None and stage not in STAGE_INDEX:
             raise WorldForgeError(f"未対応の stage です: {stage!r}")
 
+        if physical_shapes is None:
+            physical_shapes = get_default_physical_shape_registry()
         stage_idx: int | None = STAGE_INDEX[stage] if stage is not None else None
         run_stage0 = stage_idx is None or stage_idx >= 0
         run_stage1 = stage_idx is None or stage_idx >= 1
@@ -223,7 +227,9 @@ class VerificationEngine:
         run_stage3 = stage_idx is None or stage_idx >= 3
         run_stage4 = stage_idx is None or stage_idx >= 4
 
-        shape_cache = VisualShapeCache(self._shape_resolver or _default_visual_shape_resolver)
+        shape_cache = VisualShapeCache(
+            self._shape_resolver or (lambda state: _default_visual_shape_resolver(state, physical_shapes))
+        )
         occupied_positions: set[Vec3]
         cells: tuple[dict[Vec3, BlockState], dict[Vec3, BlockVisualShape]] | None = None
         if run_stage1:
@@ -322,20 +328,14 @@ class VerificationEngine:
                 )
             )
 
-        # Stage 1 / 3 / 4 (または明示ターゲット指定時): スウィープ通行性検査
-        # ※ Stage 2 (envelope_roof) は外壁生成済みかつ扉未設置 (Stage 3) のため、
-        #   自動 IR ターゲット検査は Stage 3 以降で実扉開通後に実施する。
-        explicit_traversal = entry_anchor is not None or traversal_targets is not None
-        should_run_traversal = run_stage1 and (
-            explicit_traversal
-            or (normalized_ir is not None and stage_idx != STAGE_INDEX["envelope_roof"])
-        )
-        if should_run_traversal:
+        # Stage 2 では予定玄関だけを仮開口し、他の障害物は累積検査する。
+        if run_stage1 and (normalized_ir is not None or entry_anchor is not None or traversal_targets is not None):
             raw_violations.extend(
                 detect_traversal_unreachable(
                     volume,
                     entry_anchor=entry_anchor,
                     targets=traversal_targets,
+                    planned_entry=stage == "envelope_roof",
                     physical_shapes=physical_shapes,
                     normalized_ir=normalized_ir,
                 )
