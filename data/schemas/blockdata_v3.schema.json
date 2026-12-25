@@ -148,6 +148,21 @@
         }
       }
     },
+    "DirectionalitySpec": {
+      "type": "object",
+      "required": ["kind", "strength"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": ["isotropic", "horizontal", "vertical", "grid", "diagonal"]
+        },
+        "strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
     "SemanticAttributes": {
       "type": "object",
       "required": ["subMaterial", "texture", "usages", "degradation"],
@@ -191,6 +206,59 @@
               "maximum": 1
             }
           }
+        },
+        "processingLevel": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "patternRegularity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "surfaceRoughness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "patternScale": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "directionality": {
+          "$ref": "#/$defs/DirectionalitySpec"
+        },
+        "visualComplexity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "metallicGloss": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "borderProminence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "themeAffinity": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "visualAttributeSource": {
+          "enum": ["measured", "estimated"]
+        },
+        "minecraftVersion": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },

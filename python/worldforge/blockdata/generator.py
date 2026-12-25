@@ -23,9 +23,14 @@ from worldforge.blockdata.classification import (
     classify_blocks,
 )
 from worldforge.blockdata.colors import (
-    extract_faces_from_client_jar,
+    extract_faces_and_visual_features_from_client_jar,
     extract_models_from_client_jar,
     rgb255_to_oklab,
+)
+from worldforge.blockdata.texture_metrics import (
+    DIRECTIONALITY_KINDS,
+    VISUAL_ATTRIBUTE_SOURCES,
+    attach_visual_attributes_to_blocks,
 )
 from worldforge.blockdata.physical import (
     extract_physical_shapes_from_server_jar,
@@ -81,18 +86,26 @@ def build_blockdata_v3(
         blocks_json = run_data_generator(server_jar, Path(tmp), java=str(java_exe))
         blocks = convert_blocks(blocks_json)
 
-    families = classify_blocks(blocks, server_jar)
+    families = classify_blocks(blocks, server_jar, minecraft_version=version)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():
         blocks[block_id].update(sc)
 
     if client_jar is not None:
         models = extract_models_from_client_jar(client_jar, blocks)
-        faces = extract_faces_from_client_jar(client_jar, blocks)
+        faces, visual_features = extract_faces_and_visual_features_from_client_jar(
+            client_jar, blocks
+        )
         for block_id, model_info in models.items():
             blocks[block_id]["modelFlags"] = model_info
         for block_id, face_colors in faces.items():
             blocks[block_id]["faces"] = face_colors
+        attach_visual_attributes_to_blocks(
+            blocks,
+            faces_by_block=faces,
+            features_by_block=visual_features,
+            minecraft_version=version,
+        )
 
     if physical_shapes_path is None:
         extraction = extract_physical_shapes_from_server_jar(
@@ -269,7 +282,7 @@ def build_representative_blockdata_v3(
                     **template, "faces": blocks[f"minecraft:{wax}{copper}"]["faces"],
                 }
 
-    families = classify_blocks(blocks, server_jar=None)
+    families = classify_blocks(blocks, server_jar=None, minecraft_version=version)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():
         blocks[block_id].update(sc)
@@ -397,3 +410,57 @@ def _validate_semantic_attributes(block_id: str, attrs: Any) -> None:
     level = deg.get("level")
     if isinstance(level, bool) or not isinstance(level, (int, float)) or not (0.0 <= float(level) <= 1.0):
         raise WorldForgeError(f"{block_id}: attributes.degradation.level は 0..1 の数値が必要です")
+
+    for num_key in (
+        "processingLevel",
+        "patternRegularity",
+        "surfaceRoughness",
+        "patternScale",
+        "visualComplexity",
+        "metallicGloss",
+        "borderProminence",
+    ):
+        if num_key in attrs:
+            val = attrs[num_key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+                raise WorldForgeError(f"{block_id}: attributes.{num_key} は 0..1 の数値が必要です")
+
+    if "directionality" in attrs:
+        dir_val = attrs["directionality"]
+        if not isinstance(dir_val, Mapping):
+            raise WorldForgeError(f"{block_id}: attributes.directionality はオブジェクトである必要があります")
+        if dir_val.get("kind") not in DIRECTIONALITY_KINDS:
+            raise WorldForgeError(
+                f"{block_id}: 不正な attributes.directionality.kind です: {dir_val.get('kind')!r}"
+            )
+        strength = dir_val.get("strength")
+        if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not (0.0 <= float(strength) <= 1.0):
+            raise WorldForgeError(
+                f"{block_id}: attributes.directionality.strength は 0..1 の数値が必要です"
+            )
+
+    if "themeAffinity" in attrs:
+        theme_map = attrs["themeAffinity"]
+        if not isinstance(theme_map, Mapping):
+            raise WorldForgeError(f"{block_id}: attributes.themeAffinity はオブジェクトである必要があります")
+        for theme_key, val in theme_map.items():
+            if not isinstance(theme_key, str) or not theme_key:
+                raise WorldForgeError(f"{block_id}: attributes.themeAffinity のキーは空でない文字列が必要です")
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+                raise WorldForgeError(
+                    f"{block_id}: attributes.themeAffinity.{theme_key} は 0..1 の数値が必要です"
+                )
+
+    if "visualAttributeSource" in attrs:
+        src = attrs["visualAttributeSource"]
+        if src not in VISUAL_ATTRIBUTE_SOURCES:
+            raise WorldForgeError(
+                f"{block_id}: 不正な attributes.visualAttributeSource です: {src!r}"
+            )
+
+    if "minecraftVersion" in attrs:
+        ver = attrs["minecraftVersion"]
+        if not isinstance(ver, str) or not ver:
+            raise WorldForgeError(
+                f"{block_id}: attributes.minecraftVersion は空でない文字列である必要があります"
+            )

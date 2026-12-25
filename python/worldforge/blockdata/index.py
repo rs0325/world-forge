@@ -25,6 +25,11 @@ from worldforge.blockdata.generator import build_representative_blockdata_v3
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.physical import can_connect, physical_shape_for_state
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, extract_block_sidecar
+from worldforge.blockdata.texture_metrics import (
+    DIRECTIONALITY_KINDS,
+    estimate_visual_attributes,
+    load_bundled_visual_attributes,
+)
 from worldforge.contracts.types import (
     FACE_ORDER,
     BlockPhysicalShape,
@@ -188,6 +193,18 @@ class BlockRecordV3:
     degradation_kind: str = "none"
     degradation_stage: str = "clean"
     degradation_level: float = 0.0
+    processing_level: float = 0.0
+    pattern_regularity: float = 0.0
+    surface_roughness: float = 0.0
+    pattern_scale: float = 0.0
+    directionality_kind: str = "isotropic"
+    directionality_strength: float = 0.0
+    visual_complexity: float = 0.0
+    metallic_gloss: float = 0.0
+    border_prominence: float = 0.0
+    theme_affinity: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+    visual_attribute_source: str = "estimated"
+    visual_attribute_minecraft_version: str = DEFAULT_MINECRAFT_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +235,15 @@ class SoftWeights:
     texture: float = 0.15
     usage: float = 0.15
     degradation: float = 0.20
+    processing_level: float = 0.15
+    roughness: float = 0.15
+    regularity: float = 0.15
+    pattern_scale: float = 0.10
+    directionality: float = 0.12
+    visual_complexity: float = 0.10
+    metallic_gloss: float = 0.15
+    border_prominence: float = 0.12
+    theme: float = 0.18
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,8 +260,209 @@ class SoftConstraints:
     usage: str | None = None
     degradation: str | None = None
     prefer_waxed: bool = True
-    weights: SoftWeights = field(default_factory=SoftWeights)
+    weights: SoftWeights | None = None
     color_sigma: float = _DEFAULT_COLOR_SIGMA
+    processing_level: float | None = None
+    roughness: float | None = None
+    regularity: float | None = None
+    pattern_scale: float | None = None
+    directionality: str | None = None
+    visual_complexity: float | None = None
+    metallic_gloss: float | None = None
+    border_prominence: float | None = None
+    theme: str | None = None
+
+
+_USAGE_WEIGHT_PROFILES: Mapping[str, Mapping[str, float]] = MappingProxyType(
+    {
+        "wall": MappingProxyType(
+            {
+                "color": 0.42,
+                "material": 0.34,
+                "texture": 0.18,
+                "usage": 0.16,
+                "degradation": 0.20,
+                "processing_level": 0.18,
+                "roughness": 0.16,
+                "regularity": 0.18,
+                "pattern_scale": 0.12,
+                "directionality": 0.14,
+                "visual_complexity": 0.12,
+                "metallic_gloss": 0.14,
+                "border_prominence": 0.14,
+                "theme": 0.18,
+            }
+        ),
+        "floor": MappingProxyType(
+            {
+                "color": 0.36,
+                "material": 0.32,
+                "texture": 0.20,
+                "usage": 0.20,
+                "degradation": 0.18,
+                "processing_level": 0.16,
+                "roughness": 0.22,
+                "regularity": 0.20,
+                "pattern_scale": 0.14,
+                "directionality": 0.12,
+                "visual_complexity": 0.12,
+                "metallic_gloss": 0.14,
+                "border_prominence": 0.14,
+                "theme": 0.18,
+            }
+        ),
+        "foundation": MappingProxyType(
+            {
+                "color": 0.30,
+                "material": 0.42,
+                "texture": 0.18,
+                "usage": 0.20,
+                "degradation": 0.20,
+                "processing_level": 0.22,
+                "roughness": 0.22,
+                "regularity": 0.14,
+                "pattern_scale": 0.12,
+                "directionality": 0.10,
+                "visual_complexity": 0.10,
+                "metallic_gloss": 0.12,
+                "border_prominence": 0.10,
+                "theme": 0.16,
+            }
+        ),
+        "roof": MappingProxyType(
+            {
+                "color": 0.42,
+                "material": 0.32,
+                "texture": 0.16,
+                "usage": 0.24,
+                "degradation": 0.20,
+                "processing_level": 0.16,
+                "roughness": 0.16,
+                "regularity": 0.16,
+                "pattern_scale": 0.12,
+                "directionality": 0.16,
+                "visual_complexity": 0.10,
+                "metallic_gloss": 0.16,
+                "border_prominence": 0.10,
+                "theme": 0.18,
+            }
+        ),
+        "trim": MappingProxyType(
+            {
+                "color": 0.34,
+                "material": 0.30,
+                "texture": 0.24,
+                "usage": 0.22,
+                "degradation": 0.18,
+                "processing_level": 0.24,
+                "roughness": 0.14,
+                "regularity": 0.18,
+                "pattern_scale": 0.12,
+                "directionality": 0.20,
+                "visual_complexity": 0.14,
+                "metallic_gloss": 0.18,
+                "border_prominence": 0.22,
+                "theme": 0.18,
+            }
+        ),
+        "decor": MappingProxyType(
+            {
+                "color": 0.36,
+                "material": 0.26,
+                "texture": 0.22,
+                "usage": 0.24,
+                "degradation": 0.18,
+                "processing_level": 0.16,
+                "roughness": 0.14,
+                "regularity": 0.16,
+                "pattern_scale": 0.12,
+                "directionality": 0.16,
+                "visual_complexity": 0.20,
+                "metallic_gloss": 0.22,
+                "border_prominence": 0.16,
+                "theme": 0.24,
+            }
+        ),
+        "glazing": MappingProxyType(
+            {
+                "color": 0.35,
+                "material": 0.28,
+                "texture": 0.14,
+                "usage": 0.35,
+                "degradation": 0.12,
+                "processing_level": 0.14,
+                "roughness": 0.12,
+                "regularity": 0.14,
+                "pattern_scale": 0.10,
+                "directionality": 0.10,
+                "visual_complexity": 0.12,
+                "metallic_gloss": 0.18,
+                "border_prominence": 0.14,
+                "theme": 0.16,
+            }
+        ),
+    }
+)
+
+
+def resolve_dynamic_soft_weights(soft: SoftConstraints) -> SoftWeights:
+    """用途 (``usage``) と指定属性に応じて ``SoftWeights`` を動的に算出する。
+
+    ``soft.weights`` が明示指定されている場合はそのまま返し完全後方互換を維持する。
+    """
+    if soft.weights is not None:
+        return soft.weights
+
+    base = _USAGE_WEIGHT_PROFILES.get(soft.usage or "")
+    w = (
+        dict(base)
+        if base is not None
+        else {
+            "color": 0.45,
+            "material": 0.35,
+            "texture": 0.15,
+            "usage": 0.15,
+            "degradation": 0.20,
+            "processing_level": 0.15,
+            "roughness": 0.15,
+            "regularity": 0.15,
+            "pattern_scale": 0.10,
+            "directionality": 0.12,
+            "visual_complexity": 0.10,
+            "metallic_gloss": 0.15,
+            "border_prominence": 0.12,
+            "theme": 0.18,
+        }
+    )
+
+    if soft.degradation is not None:
+        w["degradation"] = max(w["degradation"], 0.24)
+    if soft.processing_level is not None:
+        w["processing_level"] = round(w["processing_level"] + 0.05, 4)
+    if soft.roughness is not None:
+        w["roughness"] = round(w["roughness"] + 0.05, 4)
+    if soft.regularity is not None:
+        w["regularity"] = round(w["regularity"] + 0.05, 4)
+    if soft.directionality is not None:
+        w["directionality"] = round(w["directionality"] + 0.05, 4)
+    if soft.metallic_gloss is not None:
+        w["metallic_gloss"] = round(w["metallic_gloss"] + 0.05, 4)
+    if soft.border_prominence is not None:
+        w["border_prominence"] = round(w["border_prominence"] + 0.05, 4)
+    if soft.theme is not None:
+        w["theme"] = round(w["theme"] + 0.06, 4)
+
+    return SoftWeights(**w)
+
+
+def resolve_effective_color_sigma(soft: SoftConstraints) -> float:
+    """動的重み付け時の実効 ``color_sigma`` を返す（``degradation`` 指定時は色許容幅を緩和）。"""
+    if soft.weights is not None:
+        return float(soft.color_sigma)
+    sigma = float(soft.color_sigma)
+    if soft.degradation is not None and math.isclose(sigma, _DEFAULT_COLOR_SIGMA, rel_tol=1e-9):
+        return round(sigma * 1.35, 6)
+    return sigma
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +705,60 @@ class BlockIndex:
             variants = families.get(family, {}) if family else {}
             deg_raw = attrs.get("degradation", {})
             usages_raw = attrs.get("usages", {})
+            _VISUAL_SCALAR_KEYS = (
+                "processingLevel",
+                "patternRegularity",
+                "surfaceRoughness",
+                "patternScale",
+                "visualComplexity",
+                "metallicGloss",
+                "borderProminence",
+            )
+            has_all_visual = all(k in attrs for k in _VISUAL_SCALAR_KEYS) and (
+                isinstance(attrs.get("directionality"), Mapping)
+                and "kind" in attrs["directionality"]
+                and "strength" in attrs["directionality"]
+                and isinstance(attrs.get("themeAffinity"), Mapping)
+                and "visualAttributeSource" in attrs
+            )
+            if has_all_visual:
+                visual_raw = attrs
+            else:
+                bundled_ver, bundled_map = load_bundled_visual_attributes(version)
+                bundled_entry = bundled_map.get(block_id)
+                if bundled_entry is not None:
+                    base_visual: dict[str, Any] = {
+                        **bundled_entry,
+                        "directionality": dict(bundled_entry["directionality"]),
+                        "themeAffinity": dict(bundled_entry["themeAffinity"]),
+                        "minecraftVersion": bundled_ver,
+                    }
+                else:
+                    base_visual = estimate_visual_attributes(
+                        material=str(raw["material"]),
+                        sub_material=attrs.get("subMaterial"),
+                        texture=str(attrs.get("texture", "other")),
+                        degradation_kind=str(deg_raw.get("kind", "none")),
+                        degradation_stage=str(deg_raw.get("stage", "clean")),
+                        median_oklab=oklab_map.get("side"),
+                        minecraft_version=version,
+                    )
+                for k in (*_VISUAL_SCALAR_KEYS, "visualAttributeSource", "minecraftVersion"):
+                    if k in attrs:
+                        base_visual[k] = attrs[k]
+                if isinstance(attrs.get("directionality"), Mapping):
+                    base_visual["directionality"] = {
+                        **base_visual["directionality"],
+                        **attrs["directionality"],
+                    }
+                if isinstance(attrs.get("themeAffinity"), Mapping):
+                    base_visual["themeAffinity"] = {
+                        **base_visual["themeAffinity"],
+                        **attrs["themeAffinity"],
+                    }
+                visual_raw = base_visual
+            dir_raw = visual_raw.get("directionality", {})
+            theme_raw = visual_raw.get("themeAffinity", {})
             sp_raw = raw.get("supportProfiles", ())
             frozen_profiles = tuple(
                 MappingProxyType(
@@ -518,6 +799,22 @@ class BlockIndex:
                     degradation_kind=str(deg_raw.get("kind", "none")),
                     degradation_stage=str(deg_raw.get("stage", "clean")),
                     degradation_level=float(deg_raw.get("level", 0.0)),
+                    processing_level=float(visual_raw.get("processingLevel", 0.0)),
+                    pattern_regularity=float(visual_raw.get("patternRegularity", 0.0)),
+                    surface_roughness=float(visual_raw.get("surfaceRoughness", 0.0)),
+                    pattern_scale=float(visual_raw.get("patternScale", 0.0)),
+                    directionality_kind=str(dir_raw.get("kind", "isotropic")),
+                    directionality_strength=float(dir_raw.get("strength", 0.0)),
+                    visual_complexity=float(visual_raw.get("visualComplexity", 0.0)),
+                    metallic_gloss=float(visual_raw.get("metallicGloss", 0.0)),
+                    border_prominence=float(visual_raw.get("borderProminence", 0.0)),
+                    theme_affinity=MappingProxyType(
+                        {str(k): float(v) for k, v in theme_raw.items()}
+                    ),
+                    visual_attribute_source=str(visual_raw.get("visualAttributeSource", "estimated")),
+                    visual_attribute_minecraft_version=str(
+                        visual_raw.get("minecraftVersion", version)
+                    ),
                 )
             )
 
@@ -660,7 +957,8 @@ class BlockIndex:
             raise WorldForgeError(f"limit は 1〜{MAX_LIMIT} の範囲で指定してください: {q.limit}")
         if hard.available_support not in VALID_AVAILABLE_SUPPORTS:
             raise WorldForgeError(f"未対応の available_support 指定です: {hard.available_support!r}")
-        two_sigma_sq = 2.0 * soft.color_sigma * soft.color_sigma
+        effective_color_sigma = resolve_effective_color_sigma(soft)
+        two_sigma_sq = 2.0 * effective_color_sigma * effective_color_sigma
         if (
             not math.isfinite(soft.color_sigma)
             or soft.color_sigma <= 0.0
@@ -671,6 +969,23 @@ class BlockIndex:
                 "color_sigma は二乗がアンダーフロー/オーバーフローしない正の有限数値である必要があります: "
                 f"{soft.color_sigma}"
             )
+
+        for attr_name, attr_val in (
+            ("processing_level", soft.processing_level),
+            ("roughness", soft.roughness),
+            ("regularity", soft.regularity),
+            ("pattern_scale", soft.pattern_scale),
+            ("visual_complexity", soft.visual_complexity),
+            ("metallic_gloss", soft.metallic_gloss),
+            ("border_prominence", soft.border_prominence),
+        ):
+            if attr_val is not None and (
+                not math.isfinite(float(attr_val)) or not (0.0 <= float(attr_val) <= 1.0)
+            ):
+                raise WorldForgeError(f"{attr_name} は 0..1 の有限数値である必要があります: {attr_val}")
+
+        if soft.directionality is not None and soft.directionality not in DIRECTIONALITY_KINDS:
+            raise WorldForgeError(f"未対応の directionality 指定です: {soft.directionality!r}")
 
         color_specs = sum(
             x is not None for x in (soft.target_oklab, soft.target_hex, soft.target_color)
@@ -706,13 +1021,23 @@ class BlockIndex:
                 if level not in VALID_SUPPORT_LEVELS:
                     raise WorldForgeError(f"未対応の支持レベルです: {level!r}")
 
-        weights = soft.weights
+        use_dynamic_weights = soft.weights is None
+        weights = resolve_dynamic_soft_weights(soft)
         for w_name, w_val in (
             ("color", weights.color),
             ("material", weights.material),
             ("texture", weights.texture),
             ("usage", weights.usage),
             ("degradation", weights.degradation),
+            ("processing_level", weights.processing_level),
+            ("roughness", weights.roughness),
+            ("regularity", weights.regularity),
+            ("pattern_scale", weights.pattern_scale),
+            ("directionality", weights.directionality),
+            ("visual_complexity", weights.visual_complexity),
+            ("metallic_gloss", weights.metallic_gloss),
+            ("border_prominence", weights.border_prominence),
+            ("theme", weights.theme),
         ):
             if not math.isfinite(w_val) or w_val < 0.0:
                 raise WorldForgeError(f"weights.{w_name} は 0 以上の有限数値である必要があります: {w_val}")
@@ -802,8 +1127,32 @@ class BlockIndex:
             active_axes.append(("usage", float(weights.usage)))
         if soft.degradation is not None and weights.degradation > 0.0:
             active_axes.append(("degradation", float(weights.degradation)))
+        if soft.processing_level is not None and weights.processing_level > 0.0:
+            active_axes.append(("processing_level", float(weights.processing_level)))
+        if soft.roughness is not None and weights.roughness > 0.0:
+            active_axes.append(("roughness", float(weights.roughness)))
+        if soft.regularity is not None and weights.regularity > 0.0:
+            active_axes.append(("regularity", float(weights.regularity)))
+        if soft.pattern_scale is not None and weights.pattern_scale > 0.0:
+            active_axes.append(("pattern_scale", float(weights.pattern_scale)))
+        if soft.directionality is not None and weights.directionality > 0.0:
+            active_axes.append(("directionality", float(weights.directionality)))
+        if soft.visual_complexity is not None and weights.visual_complexity > 0.0:
+            active_axes.append(("visual_complexity", float(weights.visual_complexity)))
+        if soft.metallic_gloss is not None and weights.metallic_gloss > 0.0:
+            active_axes.append(("metallic_gloss", float(weights.metallic_gloss)))
+        if soft.border_prominence is not None and weights.border_prominence > 0.0:
+            active_axes.append(("border_prominence", float(weights.border_prominence)))
+        if soft.theme is not None and weights.theme > 0.0:
+            active_axes.append(("theme", float(weights.theme)))
 
         total_weight = sum(w for _, w in active_axes)
+        theme_key = soft.theme.strip().lower() if soft.theme is not None else None
+        suppress_large_surface_border = (
+            use_dynamic_weights
+            and soft.usage in {"wall", "floor"}
+            and soft.border_prominence is None
+        )
 
         scored: list[tuple[float, str, ScoredBlockCandidate]] = []
         for idx in filtered_indices:
@@ -851,7 +1200,64 @@ class BlockIndex:
                 breakdown["degradation"] = round(s_deg, 6)
                 weighted_sum += weights.degradation * s_deg
 
+            if soft.processing_level is not None and weights.processing_level > 0.0:
+                s_proc = max(0.0, 1.0 - abs(rec.processing_level - float(soft.processing_level)))
+                breakdown["processing_level"] = round(s_proc, 6)
+                weighted_sum += weights.processing_level * s_proc
+
+            if soft.roughness is not None and weights.roughness > 0.0:
+                s_rough = max(0.0, 1.0 - abs(rec.surface_roughness - float(soft.roughness)))
+                breakdown["roughness"] = round(s_rough, 6)
+                weighted_sum += weights.roughness * s_rough
+
+            if soft.regularity is not None and weights.regularity > 0.0:
+                s_reg = max(0.0, 1.0 - abs(rec.pattern_regularity - float(soft.regularity)))
+                breakdown["regularity"] = round(s_reg, 6)
+                weighted_sum += weights.regularity * s_reg
+
+            if soft.pattern_scale is not None and weights.pattern_scale > 0.0:
+                s_scale = max(0.0, 1.0 - abs(rec.pattern_scale - float(soft.pattern_scale)))
+                breakdown["pattern_scale"] = round(s_scale, 6)
+                weighted_sum += weights.pattern_scale * s_scale
+
+            if soft.directionality is not None and weights.directionality > 0.0:
+                if rec.directionality_kind == soft.directionality:
+                    s_dir = (
+                        max(0.0, 1.0 - 0.5 * rec.directionality_strength)
+                        if soft.directionality == "isotropic"
+                        else min(1.0, 0.5 + 0.5 * rec.directionality_strength)
+                    )
+                else:
+                    s_dir = 0.15
+                breakdown["directionality"] = round(s_dir, 6)
+                weighted_sum += weights.directionality * s_dir
+
+            if soft.visual_complexity is not None and weights.visual_complexity > 0.0:
+                s_comp = max(0.0, 1.0 - abs(rec.visual_complexity - float(soft.visual_complexity)))
+                breakdown["visual_complexity"] = round(s_comp, 6)
+                weighted_sum += weights.visual_complexity * s_comp
+
+            if soft.metallic_gloss is not None and weights.metallic_gloss > 0.0:
+                s_gloss = max(0.0, 1.0 - abs(rec.metallic_gloss - float(soft.metallic_gloss)))
+                breakdown["metallic_gloss"] = round(s_gloss, 6)
+                weighted_sum += weights.metallic_gloss * s_gloss
+
+            if soft.border_prominence is not None and weights.border_prominence > 0.0:
+                s_border = max(0.0, 1.0 - abs(rec.border_prominence - float(soft.border_prominence)))
+                breakdown["border_prominence"] = round(s_border, 6)
+                weighted_sum += weights.border_prominence * s_border
+
+            if theme_key is not None and weights.theme > 0.0:
+                s_theme = float(rec.theme_affinity.get(theme_key, 0.0))
+                breakdown["theme"] = round(s_theme, 6)
+                weighted_sum += weights.theme * s_theme
+
             score = (weighted_sum / total_weight) if total_weight > 0.0 else 1.0
+
+            # 大面積 wall / floor では過度な縁取り (borderProminence) を穏やかに抑制する
+            if suppress_large_surface_border and rec.border_prominence > 0.55:
+                excess = (rec.border_prominence - 0.55) / 0.45
+                score *= 1.0 - 0.12 * excess
 
             # 銅酸化ブロックに対する waxed 選好（スコア順序の微小バイアス、0..1 の範囲を維持）
             if rec.oxidation_waxed_chain is not None:
