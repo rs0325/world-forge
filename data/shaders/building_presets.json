@@ -1,0 +1,289 @@
+{
+  "version": 1,
+  "description": "WorldForge 建築マテリアルシェーダおよび風化プリセット定義（非 Mojang 数値・ID 定義のみ）",
+  "presets": {
+    "medieval_stone": {
+      "description": "中世石造建築向け（石レンガ・丸石・安山岩の低周波クラスタ混色＋基礎湿気暗色化）",
+      "shader": {
+        "name": "medieval_stone",
+        "noise": {
+          "wavelength": 10.0,
+          "octaves": 2,
+          "persistence": 0.5,
+          "lacunarity": 2.0
+        },
+        "rules": [
+          {
+            "name": "stone_masonry",
+            "target_blocks": [
+              "minecraft:stone_bricks",
+              "minecraft:cobblestone",
+              "minecraft:stone"
+            ],
+            "base_layers": [
+              ["minecraft:cobblestone", 0.20],
+              ["minecraft:andesite", 0.18],
+              ["minecraft:stone_bricks", 0.44],
+              ["minecraft:stone", 0.18]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_cobblestone", 0.45],
+              ["minecraft:mossy_stone_bricks", 0.40],
+              ["minecraft:cobblestone", 0.15]
+            ],
+            "ground_damp_weight": 0.65,
+            "ground_damp_height": 3,
+            "water_weight": 0.75,
+            "water_radius": 4,
+            "height_gradient_weight": 0.25,
+            "match_family_shapes": true
+          }
+        ]
+      },
+      "weathering": {
+        "age": 0.35,
+        "noise_wavelength": 8.0,
+        "moss": {
+          "amount": 0.45,
+          "water_proximity": { "weight": 0.65, "radius": 4 },
+          "ground_proximity": { "weight": 0.55, "height": 3 },
+          "north_facing": 0.25
+        },
+        "cracks": {
+          "amount": 0.30,
+          "exposure": 0.35
+        },
+        "missing_blocks": 0.0,
+        "vegetation": 0.15,
+        "vine_max_length": 4
+      }
+    },
+    "timber_cottage": {
+      "description": "木造コテージ向け（オーク・トウヒの温かみある木目クラスタ＋石基礎湿気）",
+      "shader": {
+        "name": "timber_cottage",
+        "noise": {
+          "wavelength": 9.0,
+          "octaves": 2,
+          "persistence": 0.5,
+          "lacunarity": 2.0
+        },
+        "rules": [
+          {
+            "name": "timber_planks",
+            "target_blocks": ["minecraft:oak_planks"],
+            "base_layers": [
+              ["minecraft:spruce_planks", 0.25],
+              ["minecraft:oak_planks", 0.60],
+              ["minecraft:birch_planks", 0.15]
+            ],
+            "ground_damp_weight": 0.45,
+            "ground_damp_height": 2,
+            "height_gradient_weight": 0.20,
+            "match_family_shapes": true
+          },
+          {
+            "name": "timber_foundation",
+            "target_blocks": ["minecraft:stone_bricks", "minecraft:cobblestone"],
+            "base_layers": [
+              ["minecraft:cobblestone", 0.35],
+              ["minecraft:stone_bricks", 0.45],
+              ["minecraft:andesite", 0.20]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_cobblestone", 0.55],
+              ["minecraft:mossy_stone_bricks", 0.45]
+            ],
+            "ground_damp_weight": 0.60,
+            "ground_damp_height": 2,
+            "water_weight": 0.65,
+            "water_radius": 3,
+            "match_family_shapes": true
+          }
+        ]
+      },
+      "weathering": {
+        "age": 0.20,
+        "noise_wavelength": 9.0,
+        "moss": {
+          "amount": 0.35,
+          "ground_proximity": { "weight": 0.60, "height": 2 },
+          "water_proximity": { "weight": 0.50, "radius": 3 },
+          "north_facing": 0.20
+        },
+        "cracks": {
+          "amount": 0.15,
+          "exposure": 0.25
+        },
+        "missing_blocks": 0.0,
+        "vegetation": 0.10,
+        "vine_max_length": 3
+      }
+    },
+    "copper_roof": {
+      "description": "銅屋根向け（4段階 waxed_* 酸化グラデーション＋上面露出・水際ブースト）",
+      "shader": {
+        "name": "copper_roof",
+        "noise": {
+          "wavelength": 10.0,
+          "octaves": 2,
+          "persistence": 0.5,
+          "lacunarity": 2.0
+        },
+        "rules": [
+          {
+            "name": "waxed_copper_patina",
+            "target_blocks": [
+              "minecraft:copper_block",
+              "minecraft:waxed_copper_block",
+              "minecraft:cut_copper",
+              "minecraft:waxed_cut_copper",
+              "minecraft:cut_copper_stairs",
+              "minecraft:waxed_cut_copper_stairs",
+              "minecraft:cut_copper_slab",
+              "minecraft:waxed_cut_copper_slab"
+            ],
+            "copper_oxidation": {
+              "intensity": 0.52,
+              "waxed": true,
+              "top_exposure_boost": 0.22,
+              "water_boost": 0.28,
+              "water_radius": 4,
+              "height_boost": 0.12,
+              "noise_weight": 0.42,
+              "stage_thresholds": [0.24, 0.52, 0.78]
+            }
+          }
+        ]
+      },
+      "weathering": {
+        "age": 0.40,
+        "noise_wavelength": 10.0,
+        "oxidation": {
+          "amount": 0.55,
+          "allow_unwaxed": false,
+          "water_weight": 0.45,
+          "water_radius": 4,
+          "top_exposure": 0.30
+        },
+        "moss": { "amount": 0.0 },
+        "cracks": { "amount": 0.0 },
+        "missing_blocks": 0.0,
+        "vegetation": 0.0
+      }
+    },
+    "japanese_plaster_cedar": {
+      "description": "和風漆喰・杉造り向け（白漆喰クラスタ＋ダークオーク/トウヒ木部＋腰壁湿気）",
+      "shader": {
+        "name": "japanese_plaster_cedar",
+        "noise": {
+          "wavelength": 11.0,
+          "octaves": 2,
+          "persistence": 0.5,
+          "lacunarity": 2.0
+        },
+        "rules": [
+          {
+            "name": "shikkui_plaster",
+            "target_blocks": ["minecraft:white_concrete", "minecraft:white_terracotta"],
+            "base_layers": [
+              ["minecraft:calcite", 0.24],
+              ["minecraft:white_concrete", 0.56],
+              ["minecraft:white_terracotta", 0.20]
+            ],
+            "ground_damp_weight": 0.30,
+            "ground_damp_height": 2,
+            "height_gradient_weight": 0.18,
+            "match_family_shapes": false
+          },
+          {
+            "name": "cedar_woodwork",
+            "target_blocks": ["minecraft:spruce_planks"],
+            "base_layers": [
+              ["minecraft:dark_oak_planks", 0.30],
+              ["minecraft:spruce_planks", 0.70]
+            ],
+            "ground_damp_weight": 0.40,
+            "ground_damp_height": 2,
+            "match_family_shapes": true
+          }
+        ]
+      },
+      "weathering": {
+        "age": 0.15,
+        "noise_wavelength": 10.0,
+        "moss": {
+          "amount": 0.25,
+          "ground_proximity": { "weight": 0.55, "height": 2 },
+          "water_proximity": { "weight": 0.60, "radius": 3 },
+          "north_facing": 0.20
+        },
+        "cracks": {
+          "amount": 0.10,
+          "exposure": 0.20
+        },
+        "missing_blocks": 0.0,
+        "vegetation": 0.05,
+        "vine_max_length": 3
+      }
+    },
+    "ancient_castle_weathering": {
+      "description": "古城・遺跡向け（深層岩/石レンガの重厚クラスタ＋高経年苔・ひび・連続垂下ツタ）",
+      "shader": {
+        "name": "ancient_castle_weathering",
+        "noise": {
+          "wavelength": 8.0,
+          "octaves": 2,
+          "persistence": 0.5,
+          "lacunarity": 2.0
+        },
+        "rules": [
+          {
+            "name": "castle_keep_wall",
+            "target_blocks": ["minecraft:stone_bricks", "minecraft:deepslate_bricks"],
+            "base_layers": [
+              ["minecraft:deepslate_bricks", 0.22],
+              ["minecraft:cobblestone", 0.24],
+              ["minecraft:stone_bricks", 0.36],
+              ["minecraft:andesite", 0.18]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_stone_bricks", 0.50],
+              ["minecraft:mossy_cobblestone", 0.50]
+            ],
+            "ground_damp_weight": 0.75,
+            "ground_damp_height": 4,
+            "water_weight": 0.80,
+            "water_radius": 5,
+            "height_gradient_weight": 0.30,
+            "match_family_shapes": true
+          }
+        ]
+      },
+      "weathering": {
+        "age": 0.75,
+        "noise_wavelength": 8.0,
+        "moss": {
+          "amount": 0.65,
+          "water_proximity": { "weight": 0.80, "radius": 5 },
+          "ground_proximity": { "weight": 0.65, "height": 4 },
+          "north_facing": 0.35
+        },
+        "cracks": {
+          "amount": 0.55,
+          "exposure": 0.45
+        },
+        "oxidation": {
+          "amount": 0.70,
+          "allow_unwaxed": false,
+          "water_weight": 0.50,
+          "water_radius": 5,
+          "top_exposure": 0.35
+        },
+        "missing_blocks": 0.08,
+        "vegetation": 0.35,
+        "vine_max_length": 5
+      }
+    }
+  }
+}
