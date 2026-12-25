@@ -13,12 +13,14 @@ from dataclasses import dataclass
 
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.ir.parts import (
+    _compute_mullion_columns,
     _derive_variant_id,
     _is_empty_cell,
     _is_solid_cell,
     _make_glazing_state,
     _place_around_column,
     _resolve_derived_slab,
+    _resolve_mullion_block,
     resolve_role_block,
 )
 from worldforge.ir.schema import ClearanceReservation, LocalFrame, NormalizedPart
@@ -983,6 +985,65 @@ def generate_spiral_stairs(
     )
 
 
+def _arch_origin_for_frame(
+    frame: LocalFrame,
+    u_start: int,
+    v0: int,
+    w0: int,
+    span: int,
+) -> Vec3:
+    """``generate_arch`` の標準 ``u = v × w`` 座標系へ鏡映フレームを整合させた起点を返す。"""
+    std_u = _cross(Vec3(0, 1, 0), frame.w_axis)
+    if frame.u_axis == std_u:
+        return frame.to_world(u_start, v0, w0)
+    if frame.u_axis == Vec3(-std_u.x, -std_u.y, -std_u.z):
+        return frame.to_world(u_start + span - 1, v0, w0)
+    return frame.to_world(u_start, v0, w0)
+
+
+def _compute_archway_clearance_aabb(
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    width: int,
+    height: int,
+    carved_set: set[Vec3],
+) -> AABB:
+    """実際に carve された空気セル集合から最大の中心対称通行矩形 AABB を算出する。"""
+    def _is_rect_air(u_lo: int, u_hi: int, h_req: int) -> bool:
+        for u in range(u_lo, u_hi + 1):
+            for dv in range(h_req):
+                if frame.to_world(u, v0 + dv, w0) not in carved_set:
+                    return False
+        return True
+
+    # まず高さ >= 2 の通行クリアランスを最大幅で確保
+    target_h = min(height, 2)
+    best: tuple[int, int, int] | None = None
+    for inset in range((width + 1) // 2):
+        u_lo = u0 + inset
+        u_hi = u0 + width - 1 - inset
+        if u_lo > u_hi:
+            break
+        if _is_rect_air(u_lo, u_hi, target_h):
+            h_max = target_h
+            while h_max < height and _is_rect_air(u_lo, u_hi, h_max + 1):
+                h_max += 1
+            best = (u_lo, u_hi, h_max)
+            break
+
+    if best is None:
+        # フォールバック: 全幅または中央列で空いている最大高さ
+        h_max = 1
+        while h_max < height and _is_rect_air(u0, u0 + width - 1, h_max + 1):
+            h_max += 1
+        best = (u0, u0 + width - 1, h_max)
+
+    u_lo, u_hi, h_clear = best
+    return frame.to_world_aabb((u_lo, u_hi), (v0, v0 + h_clear - 1), (w0, w0))
+
+
 def expand_large_building_part(
     volume: Volume,
     part: NormalizedPart,
@@ -993,6 +1054,8 @@ def expand_large_building_part(
     v0: int = 0,
     w0: int = 0,
     roles_override: Mapping[str, str] | None = None,
+    flush: bool = False,
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> list[ClearanceReservation]:
     """``data/parts/large_building.json`` の大型建築・和風・内装部品を専用プリミティブで展開する。"""
     roles = dict(part.roles)
@@ -1014,10 +1077,11 @@ def expand_large_building_part(
         arch_block = resolve_role_block(roles, "arch_stone", "minecraft:stone_bricks")
         glazing = _make_glazing_state(roles)
         normal = frame.host if frame.host in HORIZONTAL else "south"
-        origin = frame.to_world(u0 + 1, v0, w0)
+        u_inner_start = u0 + 1
         inner_span = max(3, width - 2)
         inner_h = max(2, height - 1)
-        # 壁内 w0 はフルブロックリング＋全面ガラスで気密 (ENVELOPE_GAP=0) を確保
+        origin = _arch_origin_for_frame(frame, u_inner_start, v0, w0, inner_span)
+        # 壁内 w0 はフルブロックリング＋全面ガラス（広幅時はマリオン分割）で気密 (ENVELOPE_GAP=0) を確保
         res = generate_arch(
             volume,
             origin,
@@ -1031,8 +1095,29 @@ def expand_large_building_part(
             carve_opening=True,
             smooth_intrados=False,
         )
+        mullion_prop = part.props.get("mullion")
+        mullion_cols = _compute_mullion_columns(
+            u_inner_start,
+            u_inner_start + inner_span - 1,
+            total_width=width,
+            mullion_prop=mullion_prop,
+            auto_min_width=7,
+        )
+        mullion_block = (
+            _resolve_mullion_block(roles, arch_block, mullion_prop=mullion_prop)
+            if mullion_cols
+            else None
+        )
+        mullion_world_xs_zs: set[tuple[int, int]] = set()
+        for mu in mullion_cols:
+            mp = frame.to_world(mu, v0, w0)
+            mullion_world_xs_zs.add((mp.x, mp.z))
+
         for pos in res.carved_cells:
-            volume.set(pos, frame.transform_state(glazing), source_id=sid)
+            if mullion_block is not None and (pos.x, pos.z) in mullion_world_xs_zs:
+                volume.set(pos, frame.transform_state(mullion_block), source_id=sid)
+            else:
+                volume.set(pos, frame.transform_state(glazing), source_id=sid)
 
         # 外周 w0+1 に平滑アーチ額縁（逆さ階段内周・要石・起拱受け）と突出窓台を重ねる
         if smooth_intrados:
@@ -1051,8 +1136,8 @@ def expand_large_building_part(
                 if "trim_stairs" in roles
                 else None
             )
-            origin_front = frame.to_world(u0 + 1, v0, w0 + 1)
-            generate_arch(
+            origin_front = _arch_origin_for_frame(frame, u_inner_start, v0, w0 + 1, inner_span)
+            front_res = generate_arch(
                 volume,
                 origin_front,
                 span=inner_span,
@@ -1068,6 +1153,11 @@ def expand_large_building_part(
                 keystone_block=keystone,
                 impost_block=impost,
             )
+            if locked_stairs_out is not None:
+                for p in front_res.placed_cells:
+                    st = volume.get(p)
+                    if st is not None and st.id.endswith("_stairs"):
+                        locked_stairs_out.add(p)
 
         sill_slab = _resolve_derived_slab(
             roles, "window_sill_slab", "arch_stone", "minecraft:stone_brick_slab", slab_type="top",
@@ -1083,10 +1173,85 @@ def expand_large_building_part(
                 owner_id=sid,
                 kind="daylight",
                 bounds=frame.to_world_aabb(
-                    (u0 + 1, u0 + inner_span),
+                    (u_inner_start, u_inner_start + inner_span - 1),
                     (v0, v0 + inner_h - 1),
                     (clear_w, clear_w),
                 ),
+            )
+        ]
+
+    if ptype == "opening.archway":
+        arch_type = str(part.props.get("archType", "semicircular"))
+        smooth_intrados = False if flush else (bool(part.props.get("smoothIntrados", True)) and height >= 3)
+        arch_block = resolve_role_block(
+            roles, "arch_stone", roles.get("pillar", "minecraft:stone_bricks"),
+        )
+        col_base = resolve_role_block(roles, "column_base", arch_block.id)
+        impost = resolve_role_block(roles, "impost", arch_block.id)
+        keystone = (
+            None
+            if flush
+            else (
+                resolve_role_block(roles, "keystone", "minecraft:chiseled_stone_bricks")
+                if "keystone" in roles
+                else None
+            )
+        )
+        stair_block = (
+            resolve_role_block(roles, "trim_stairs", "minecraft:stone_brick_stairs")
+            if "trim_stairs" in roles
+            else None
+        )
+        normal = frame.host if frame.host in HORIZONTAL else "south"
+        spring_height = 0 if height <= 2 else min(height - 2, max(1, height // 3))
+        origin = _arch_origin_for_frame(frame, u0, v0, w0, width)
+
+        res = generate_arch(
+            volume,
+            origin,
+            span=width,
+            height=height,
+            thickness=1,
+            arch_type=arch_type,
+            normal=normal,
+            block=arch_block,
+            source_id=sid,
+            spring_height=spring_height,
+            carve_opening=True,
+            include_spandrel=True,
+            smooth_intrados=smooth_intrados,
+            stair_block=stair_block,
+            keystone_block=keystone,
+            impost_block=impost,
+        )
+
+        # 両端アーチ脚部（礎石 -> ピア -> 起拱受け impost -> スパンドレル）の鉛直圧縮支持連続接地を確定
+        impost_v = v0 if height <= 2 else (v0 + spring_height)
+        for u_pier in (u0 - 1, u0 + width):
+            for v in range(v0, v0 + height + 1):
+                if v == impost_v:
+                    cell = impost
+                elif v == v0 and height >= 3:
+                    cell = col_base
+                else:
+                    cell = arch_block
+                _put(u_pier, v, w0, cell)
+
+        if locked_stairs_out is not None and smooth_intrados:
+            for p in res.placed_cells:
+                st = volume.get(p)
+                if st is not None and st.id.endswith("_stairs"):
+                    locked_stairs_out.add(p)
+
+        carved_set = set(res.carved_cells)
+        clearance_aabb = _compute_archway_clearance_aabb(
+            frame, u0, v0, w0, width, height, carved_set
+        )
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="arch_opening",
+                bounds=clearance_aabb,
             )
         ]
 

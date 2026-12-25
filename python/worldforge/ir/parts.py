@@ -244,6 +244,100 @@ def _is_pane_block(block_id: str) -> bool:
     return block_id.endswith("_pane") or block_id == "minecraft:iron_bars"
 
 
+def _compute_mullion_columns(
+    u_lo: int,
+    u_hi: int,
+    *,
+    total_width: int,
+    mullion_prop: Any,
+    auto_min_width: int = 5,
+) -> frozenset[int]:
+    """広幅窓の偶奇幅に対する左右対称なマリオン（方立）列インデックス集合を返す。"""
+    if mullion_prop is False:
+        return frozenset()
+    enabled = (mullion_prop is True) or (mullion_prop is None and total_width >= auto_min_width)
+    inner_w = u_hi - u_lo + 1
+    if not enabled or inner_w < 3:
+        return frozenset()
+    if inner_w == 3:
+        return frozenset({u_lo + 1})
+    if inner_w == 4:
+        return frozenset({u_lo + 1, u_lo + 2})
+    if inner_w == 5:
+        return frozenset({u_lo + 2})
+    if inner_w == 6:
+        return frozenset({u_lo + 1, u_lo + 4})
+    if inner_w == 7:
+        return frozenset({u_lo + 3})
+    if inner_w == 8:
+        return frozenset({u_lo + 2, u_lo + 5})
+    if inner_w == 9:
+        return frozenset({u_lo + 2, u_lo + 6})
+    # 10 以上も左右対称に 3 マス間隔で分割
+    cols: set[int] = set()
+    offset = 2
+    while u_lo + offset <= u_hi - offset:
+        cols.add(u_lo + offset)
+        cols.add(u_hi - offset)
+        offset += 3
+    return frozenset(cols)
+
+
+def _resolve_mullion_block(
+    roles: Mapping[str, str],
+    ref_block: BlockState,
+    *,
+    mullion_prop: Any = None,
+) -> BlockState:
+    """マリオン（方立）用ブロックを解決する（非対応ブロックへ axis を付与しない）。
+
+    明示 ``mullion=True`` 指定時は既存互換のフェンス派生を優先し、広幅自動分割時は
+    ``glass_pane`` と完全接続・気密（``ENVELOPE_GAP == 0``）を保つフルブロック柱材を用いる。
+    """
+    if "mullion" in roles:
+        return resolve_role_block(roles, "mullion", "minecraft:oak_fence", axis="y")
+    if "window_mullion" in roles:
+        return resolve_role_block(roles, "window_mullion", "minecraft:oak_fence", axis="y")
+    if mullion_prop is True:
+        return BlockState.of(_derive_variant_id(ref_block.id, "fence", "minecraft:oak_fence"))
+    return resolve_role_block(
+        roles,
+        "pillar",
+        roles.get("wall", "minecraft:stone_bricks"),
+        axis="y",
+    )
+
+
+def _reconcile_locked_stairs(
+    volume: BlockVolume,
+    locked_stairs_out: set[Vec3] | None,
+) -> None:
+    """``locked_stairs_out`` から階段以外で上書きされた座標を除外し整合を保つ。"""
+    if locked_stairs_out is None:
+        return
+    stale = {
+        pos
+        for pos in locked_stairs_out
+        if (st := volume.get(pos)) is None or not st.id.endswith("_stairs")
+    }
+    locked_stairs_out.difference_update(stale)
+
+
+class _WriteTrackingVolume:
+    """``compile_part`` の全書き込み座標を追跡し、ロック階段の上書き解除漏れを防ぐ薄いプロキシ。"""
+
+    def __init__(self, inner: BlockVolume) -> None:
+        self._inner = inner
+        self.written_positions: set[Vec3] = set()
+
+    def set(self, pos: Vec3, state: BlockState, *args: Any, **kwargs: Any) -> None:
+        self.written_positions.add(pos)
+        self._inner.set(pos, state, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 def resolve_part_template(
     part: NormalizedPart,
     host_span: tuple[int, int],
@@ -598,25 +692,25 @@ def _expand_shuttered_window(
         part.roles, "window_hood_slab", "trim_stairs", "minecraft:oak_slab", slab_type="bottom",
     )
 
-    use_mullion = width >= 5 and bool(part.props.get("mullion", False))
-    u_mullion = u0 + width // 2 if use_mullion else None
-    mullion_block: BlockState | None = None
-    if use_mullion:
-        if "mullion" in part.roles:
-            mullion_block = resolve_role_block(part.roles, "mullion", "minecraft:oak_fence")
-        elif "window_mullion" in part.roles:
-            mullion_block = resolve_role_block(part.roles, "window_mullion", "minecraft:oak_fence")
-        else:
-            mullion_block = BlockState.of(_derive_variant_id(sill.id, "fence", "minecraft:oak_fence"))
-        if mullion_block.id.endswith("_log") or mullion_block.id.endswith("_wood"):
-            mullion_block = mullion_block.with_defaults({"axis": "y"})
+    mullion_prop = part.props.get("mullion")
+    mullion_cols = _compute_mullion_columns(
+        u_inner_lo,
+        u_inner_hi,
+        total_width=width,
+        mullion_prop=mullion_prop,
+    )
+    mullion_block = (
+        _resolve_mullion_block(part.roles, sill, mullion_prop=mullion_prop)
+        if mullion_cols
+        else None
+    )
 
     for u in range(u_inner_lo, u_inner_hi + 1):
         _place(volume, frame, u, v0, w0, sill, sid)
         if enable_trim:
             _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_inner_lo, v_inner_hi + 1):
-            if u_mullion is not None and u == u_mullion and mullion_block is not None:
+            if u in mullion_cols and mullion_block is not None:
                 _place(volume, frame, u, v, w0, mullion_block, sid)
             else:
                 _place(volume, frame, u, v, w0, glazing, sid)
@@ -690,12 +784,28 @@ def _expand_recessed_window(
         part.roles, "window_hood_slab", "trim_stairs", "minecraft:oak_slab", slab_type="bottom",
     )
 
+    mullion_prop = part.props.get("mullion")
+    mullion_cols = _compute_mullion_columns(
+        u0,
+        u0 + width - 1,
+        total_width=width,
+        mullion_prop=mullion_prop,
+    )
+    mullion_block = (
+        _resolve_mullion_block(part.roles, sill, mullion_prop=mullion_prop)
+        if mullion_cols
+        else None
+    )
+
     for u in range(u0, u0 + width):
         _place(volume, frame, u, v0, w0, sill, sid)
         if enable_trim:
             _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_glass_lo, v_glass_hi + 1):
-            _place(volume, frame, u, v, w0, glazing, sid)
+            if u in mullion_cols and mullion_block is not None:
+                _place(volume, frame, u, v, w0, mullion_block, sid)
+            else:
+                _place(volume, frame, u, v, w0, glazing, sid)
         if height >= 3:
             _place(volume, frame, u, v0 + height - 1, w0, lintel, sid)
             if enable_trim:
@@ -726,9 +836,25 @@ def _expand_slit_window(
     sid = part.source_id
     width, height = size
     glazing = _make_glazing_state(part.roles)
+    mullion_prop = part.props.get("mullion")
+    mullion_cols = _compute_mullion_columns(
+        u0,
+        u0 + width - 1,
+        total_width=width,
+        mullion_prop=mullion_prop,
+    )
+    ref_block = resolve_role_block(part.roles, "trim_stairs", "minecraft:oak_stairs")
+    mullion_block = (
+        _resolve_mullion_block(part.roles, ref_block, mullion_prop=mullion_prop)
+        if mullion_cols
+        else None
+    )
     for u in range(u0, u0 + width):
         for v in range(v0, v0 + height):
-            _place(volume, frame, u, v, w0, glazing, sid)
+            if u in mullion_cols and mullion_block is not None:
+                _place(volume, frame, u, v, w0, mullion_block, sid)
+            else:
+                _place(volume, frame, u, v, w0, glazing, sid)
     return [
         ClearanceReservation(
             owner_id=sid,
@@ -769,6 +895,37 @@ def _expand_column_capital(
     return []
 
 
+def _place_beam_corbel_column(
+    volume: BlockVolume,
+    frame: LocalFrame,
+    roles: Mapping[str, str],
+    u: int,
+    v: int,
+    w0: int,
+    source_id: str,
+    *,
+    include_lower: bool = True,
+    locked_stairs_out: set[Vec3] | None = None,
+) -> Vec3:
+    """単一列 ``u`` の高さ ``v`` へ持ち送り階段（＋条件付き下段受けスラブ）を配置する共通ヘルパー。"""
+    corbel = resolve_role_block(
+        roles, "corbel_stairs", roles.get("trim_stairs", "minecraft:oak_stairs"),
+        facing="north", half="top", shape="straight",
+    )
+    corbel_pos = _place(volume, frame, u, v, w0 + 1, corbel, source_id)
+    if locked_stairs_out is not None and corbel.id.endswith("_stairs"):
+        locked_stairs_out.add(corbel_pos)
+    if include_lower:
+        lower_corbel = _resolve_derived_slab(
+            roles, "corbel_lower", "corbel_stairs", "minecraft:oak_slab", slab_type="top",
+        )
+        lower_pos = frame.to_world(u, v - 1, w0 + 1)
+        wall_pos = frame.to_world(u, v - 1, w0)
+        if _is_empty_cell(volume, lower_pos) and _is_solid_cell(volume, wall_pos):
+            _place(volume, frame, u, v - 1, w0 + 1, lower_corbel, source_id)
+    return corbel_pos
+
+
 def _expand_beam_corbel(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -780,19 +937,8 @@ def _expand_beam_corbel(
 ) -> list[ClearanceReservation]:
     sid = part.source_id
     width, _ = size
-    corbel = resolve_role_block(
-        part.roles, "corbel_stairs", "minecraft:oak_stairs",
-        facing="north", half="top", shape="straight",
-    )
-    lower_corbel = _resolve_derived_slab(
-        part.roles, "corbel_lower", "corbel_stairs", "minecraft:oak_slab", slab_type="top",
-    )
     for u in range(u0, u0 + width):
-        _place(volume, frame, u, v0, w0 + 1, corbel, sid)
-        lower_pos = frame.to_world(u, v0 - 1, w0 + 1)
-        wall_pos = frame.to_world(u, v0 - 1, w0)
-        if _is_empty_cell(volume, lower_pos) and _is_solid_cell(volume, wall_pos):
-            _place(volume, frame, u, v0 - 1, w0 + 1, lower_corbel, sid)
+        _place_beam_corbel_column(volume, frame, part.roles, u, v0, w0, sid, include_lower=True)
     return []
 
 
@@ -1018,6 +1164,267 @@ def _expand_hearth_assembly(
     return []
 
 
+def _expand_rect_archway(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+) -> list[ClearanceReservation]:
+    """矩形まぐさ通行開口（``opening.archway`` の幅 1..2 縮退先を含む）。密度 0 でも窓ガラスで閉塞しない。"""
+    sid = part.source_id
+    width, height = size
+    air = BlockState.of("minecraft:air")
+    arch_block = resolve_role_block(
+        part.roles, "arch_stone", part.roles.get("pillar", "minecraft:stone_bricks"),
+    )
+    col_base = resolve_role_block(part.roles, "column_base", arch_block.id)
+    impost = resolve_role_block(part.roles, "impost", arch_block.id)
+
+    # 通行開口を空気で carve
+    for u in range(u0, u0 + width):
+        for v in range(v0, v0 + height):
+            _place(volume, frame, u, v, w0, air, sid)
+
+    # 両端脚部ピア（礎石 -> ピア -> 起拱受け impost -> まぐさ受け）の鉛直圧縮支持連続接地
+    for u_pier in (u0 - 1, u0 + width):
+        for v in range(v0, v0 + height + 1):
+            if v == v0 and height >= 3:
+                cell = col_base
+            elif v == v0 + height - 1:
+                cell = impost
+            else:
+                cell = arch_block
+            _place(volume, frame, u_pier, v, w0, cell, sid)
+
+    # 上部まぐさ（両端脚部と面接触する連続フルブロック）
+    for u in range(u0, u0 + width):
+        _place(volume, frame, u, v0 + height, w0, arch_block, sid)
+
+    return [
+        ClearanceReservation(
+            owner_id=sid,
+            kind="arch_opening",
+            bounds=frame.to_world_aabb(
+                (u0, u0 + width - 1),
+                (v0, v0 + height - 1),
+                (w0, w0),
+            ),
+        )
+    ]
+
+
+def _is_existing_reserved_or_solid(volume: BlockVolume, pos: Vec3) -> bool:
+    """既存ソリッド構造物（上階床・壁・階段等）または既存 sourceId 付き carve 空洞（階段頭上等）か判定する。"""
+    if _is_solid_cell(volume, pos):
+        return True
+    return volume.source_id_at(pos) is not None
+
+
+def _expand_structural_column(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+    *,
+    host_height_limit: int | None = None,
+    locked_stairs_out: set[Vec3] | None = None,
+) -> list[ClearanceReservation]:
+    """独立・半独立柱（礎石＋axis='y' 柱身＋profile_sweep(column_loop) 柱頭/柱脚整合）。
+
+    階高上限および既存の構造物・上階床・既設階段（頭上クリアランス含む）を侵害しない高さへ自動クランプする。
+    """
+    from worldforge.ir.micro_ops import ProfileElement, profile_sweep
+    from worldforge.model.vec import AABB
+
+    sid = part.source_id
+    width, req_height = size
+    col_w = max(1, min(2, width))
+    col_d = col_w
+
+    # floor ホスト時は柱用の鉛直フレーム (u=+X, v=+Y, w=+Z) へ変換
+    is_horizontal_host = frame.host in ("floor", "ceiling")
+    if is_horizontal_host:
+        base_pos = frame.to_world(u0, v0, w0)
+        from worldforge.model.transform import Transform
+
+        col_frame = LocalFrame(
+            host="south",
+            origin=base_pos,
+            u_axis=Vec3(1, 0, 0),
+            v_axis=Vec3(0, 1, 0),
+            w_axis=Vec3(0, 0, 1),
+            state_transform=Transform.identity(),
+        )
+        cu0, cv0, cw0 = 0, 0, 0
+        max_h = req_height
+    else:
+        col_frame = frame
+        cu0, cv0, cw0 = u0, v0, w0
+        max_h = (
+            max(0, min(req_height, host_height_limit - cv0))
+            if host_height_limit is not None
+            else req_height
+        )
+
+    if max_h <= 0:
+        return []
+
+    core_u = range(cu0, cu0 + col_w)
+    core_w = range(cw0 - col_d + 1, cw0 + 1)
+
+    # 上方にある既設構造物（上階床・階段・階段頭上 carve 等）を上書きしないよう高さを安全クランプ
+    # 壁面ホストの柱は壁面 w0 内へ埋め込む場合があるため、floor ホスト時は全コア既存予約を回避し、
+    # 壁面ホスト時は階段・上階床（source_id が walls/foundation 以外）の衝突を回避する
+    eff_height = 0
+    for dv in range(max_h):
+        blocked = False
+        for u in core_u:
+            for w in core_w:
+                pos = col_frame.to_world(u, cv0 + dv, w)
+                if is_horizontal_host:
+                    if _is_existing_reserved_or_solid(volume, pos):
+                        blocked = True
+                        break
+                else:
+                    existing_sid = volume.source_id_at(pos)
+                    if existing_sid is not None and ".walls." not in existing_sid and not existing_sid.startswith("host."):
+                        blocked = True
+                        break
+            if blocked:
+                break
+        if blocked:
+            break
+        eff_height = dv + 1
+
+    if eff_height <= 0:
+        return []
+
+    base_block = resolve_role_block(
+        part.roles, "column_base", part.roles.get("foundation", "minecraft:polished_andesite"),
+    )
+    shaft_block = resolve_role_block(part.roles, "pillar", "minecraft:oak_log", axis="y")
+
+    # 既存ソリッド壁・階段・階段頭上 carve を破壊しないよう、柱コア外の既存占有/予約セルを保護クリアランスとして収集
+    protected: list[AABB] = []
+    for dv in (0, eff_height - 1):
+        for u in range(cu0 - 1, cu0 + col_w + 1):
+            for w in range(cw0 - col_d, cw0 + 2):
+                if u in core_u and w in core_w:
+                    continue
+                pos = col_frame.to_world(u, cv0 + dv, w)
+                if _is_existing_reserved_or_solid(volume, pos):
+                    protected.append(AABB(pos, pos))
+
+    # 1. 柱コア（礎石 + axis='y' 柱身）
+    for v in range(cv0, cv0 + eff_height):
+        state = base_block if v == cv0 else shaft_block
+        for u in core_u:
+            for w in core_w:
+                _place(volume, col_frame, u, v, w, state, sid)
+
+    # 2. profile_sweep(path_kind="column_loop") で柱脚・柱頭リングを 4 方位・鏡映整合で展開
+    enable_base = bool(part.props.get("columnBase", eff_height >= 3))
+    enable_capital = bool(part.props.get("columnCapital", eff_height >= 2))
+    sweep_profile: list[ProfileElement] = []
+    if enable_base:
+        sweep_profile.append(
+            ProfileElement(
+                dv=0,
+                dw=1,
+                block_shape="stairs_bottom",
+                facing_mode="inward",
+                role="capital_stairs",
+            )
+        )
+    if enable_capital:
+        sweep_profile.append(
+            ProfileElement(
+                dv=eff_height - 1,
+                dw=1,
+                block_shape="stairs_top",
+                facing_mode="inward",
+                role="capital_stairs",
+            )
+        )
+
+    if sweep_profile:
+        sweep_roles = dict(part.roles)
+        if "capital_stairs" not in sweep_roles:
+            sweep_roles["capital_stairs"] = sweep_roles.get("trim_stairs", "minecraft:stone_brick_stairs")
+        res = profile_sweep(
+            volume,
+            col_frame,
+            sweep_profile,
+            path_kind="column_loop",
+            u0=cu0,
+            v0=cv0,
+            w0=cw0,
+            width=col_w,
+            height=eff_height,
+            depth=col_d,
+            roles=sweep_roles,
+            clearances=protected,
+            lock_stairs=True,
+            source_id=sid,
+        )
+        if locked_stairs_out is not None:
+            locked_stairs_out.update(res.locked_stair_positions)
+
+    return []
+
+
+def _expand_structural_beam(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+    *,
+    host_height_limit: int | None = None,
+    locked_stairs_out: set[Vec3] | None = None,
+) -> list[ClearanceReservation]:
+    """水平梁（向きに応じた水平 axis 自動変換＋両端 beam_corbel 受け）。"""
+    sid = part.source_id
+    width, height = size
+    raw_v_beam = v0 + height - 1
+    v_beam = (
+        min(raw_v_beam, max(0, host_height_limit - 1))
+        if host_height_limit is not None
+        else raw_v_beam
+    )
+    w_beam = w0 + 1
+
+    # 基準フレーム (south 壁: u=+X) の水平軸 axis="x" を付与し、transform_state で east/west は axis="z" へ変換
+    beam_state = resolve_role_block(part.roles, "beam", "minecraft:oak_log", axis="x")
+    for u in range(u0, u0 + width):
+        _place(volume, frame, u, v_beam, w_beam, beam_state, sid)
+
+    # 両端 beam_corbel 受け（既存 beam_corbel ヘルパーと実装を一本化）
+    end_us = (u0,) if width == 1 else (u0, u0 + width - 1)
+    for u_end in end_us:
+        _place_beam_corbel_column(
+            volume,
+            frame,
+            part.roles,
+            u_end,
+            v_beam - 1,
+            w0,
+            sid,
+            include_lower=(height >= 3),
+            locked_stairs_out=locked_stairs_out,
+        )
+
+    return []
+
+
 def compile_part(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -1030,6 +1437,7 @@ def compile_part(
     flush_openings: bool = False,
     enable_shutters: bool = True,
     enable_window_trim: bool = True,
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
@@ -1037,33 +1445,68 @@ def compile_part(
     spec = resolved_catalog["parts"][chosen_type]
     generator = str(spec["generator"])
 
+    # 床面ホストの柱は part.size[1] が鉛直高さであり床奥行き (host_span[1]) で切り詰めない
+    if generator == "structural_column" and frame.host in ("floor", "ceiling"):
+        default_w, default_h = spec.get("defaultSize", [1, 4])
+        req_w, req_h = part.size if part.size is not None else (int(default_w), int(default_h))
+        eff_size = (min(req_w, max(1, host_span[0])), max(1, req_h))
+
     u0 = part.u if part.u is not None else max(0, (host_span[0] - eff_size[0]) // 2)
-    v0 = part.v if part.v is not None else default_v
+    if part.v is not None:
+        v0 = part.v
+    elif generator == "structural_column" and frame.host not in ("floor", "ceiling"):
+        # 壁面柱の既定位置は床側（下端基準）とし、壁最上段からの上向き逸脱を防ぐ
+        v0 = 0
+    elif generator == "structural_beam":
+        # 梁の既定位置は上端 v_beam が default_v（壁最上段）に収まるよう下端基準を補正する
+        v0 = max(0, default_v - eff_size[1] + 1)
+    else:
+        v0 = default_v
     w0 = part.w
+
+    tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+    target_vol: BlockVolume = tracker if tracker is not None else volume  # type: ignore[assignment]
+    newly_locked: set[Vec3] | None = set() if locked_stairs_out is not None else None
 
     if spec.get("primitiveGenerator") and chosen_type == part.part_type:
         if flush_openings and spec.get("category") == "opening":
             if chosen_type == "opening.portico_entry":
-                return _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size, flush=True), notices
-            return _expand_recessed_window(volume, part, frame, u0, v0, w0, eff_size, flush=True), notices
-        from worldforge.ir.primitives import expand_large_building_part
+                clearances = _expand_framed_door(target_vol, part, frame, u0, v0, w0, eff_size, flush=True)
+            elif chosen_type != "opening.archway":
+                clearances = _expand_recessed_window(target_vol, part, frame, u0, v0, w0, eff_size, flush=True)
+            else:
+                from worldforge.ir.primitives import expand_large_building_part
 
-        clearances = expand_large_building_part(
-            volume,
-            part,
-            frame,
-            eff_size,
-            u0=u0,
-            v0=v0,
-            w0=w0,
-        )
-        return clearances, notices
+                clearances = expand_large_building_part(
+                    target_vol,
+                    part,
+                    frame,
+                    eff_size,
+                    u0=u0,
+                    v0=v0,
+                    w0=w0,
+                    flush=True,
+                    locked_stairs_out=newly_locked,
+                )
+        else:
+            from worldforge.ir.primitives import expand_large_building_part
 
-    if generator == "framed_door":
-        clearances = _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size, flush=flush_openings)
+            clearances = expand_large_building_part(
+                target_vol,
+                part,
+                frame,
+                eff_size,
+                u0=u0,
+                v0=v0,
+                w0=w0,
+                flush=flush_openings,
+                locked_stairs_out=newly_locked,
+            )
+    elif generator == "framed_door":
+        clearances = _expand_framed_door(target_vol, part, frame, u0, v0, w0, eff_size, flush=flush_openings)
     elif generator == "shuttered_window":
         clearances = _expand_shuttered_window(
-            volume,
+            target_vol,
             part,
             frame,
             u0,
@@ -1076,7 +1519,7 @@ def compile_part(
         )
     elif generator == "recessed_window":
         clearances = _expand_recessed_window(
-            volume,
+            target_vol,
             part,
             frame,
             u0,
@@ -1087,24 +1530,58 @@ def compile_part(
             enable_trim=enable_window_trim,
         )
     elif generator == "slit_window":
-        clearances = _expand_slit_window(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_slit_window(target_vol, part, frame, u0, v0, w0, eff_size)
+    elif generator == "rect_archway":
+        clearances = _expand_rect_archway(target_vol, part, frame, u0, v0, w0, eff_size)
+    elif generator == "structural_column":
+        clearances = _expand_structural_column(
+            target_vol,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            host_height_limit=None if frame.host in ("floor", "ceiling") else host_span[1],
+            locked_stairs_out=newly_locked,
+        )
+    elif generator == "structural_beam":
+        clearances = _expand_structural_beam(
+            target_vol,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            host_height_limit=host_span[1],
+            locked_stairs_out=newly_locked,
+        )
     elif generator == "column_capital":
-        clearances = _expand_column_capital(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_column_capital(target_vol, part, frame, u0, v0, w0, eff_size)
     elif generator == "beam_corbel":
-        clearances = _expand_beam_corbel(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_beam_corbel(target_vol, part, frame, u0, v0, w0, eff_size)
     elif generator == "backed_bargeboard":
-        clearances = _expand_backed_bargeboard(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_backed_bargeboard(target_vol, part, frame, u0, v0, w0, eff_size)
     elif generator == "ridge_finial":
-        clearances = _expand_ridge_finial(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_ridge_finial(target_vol, part, frame, u0, v0, w0, eff_size)
     elif generator == "hip_corner_trim":
-        clearances = _expand_hip_corner_trim(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_hip_corner_trim(target_vol, part, frame, u0, v0, w0, eff_size)
     elif generator == "hanging_lantern":
         clearances = _expand_hanging_lantern(
-            volume, part, frame, u0, v0, w0, snap_to_support=snap_ceiling_support
+            target_vol, part, frame, u0, v0, w0, snap_to_support=snap_ceiling_support
         )
     elif generator == "hearth_assembly":
-        clearances = _expand_hearth_assembly(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_hearth_assembly(target_vol, part, frame, u0, v0, w0, eff_size)
     else:
         raise WorldForgeError(f"未対応の部品ジェネレータです: {generator!r}")
+
+    if locked_stairs_out is not None and tracker is not None and newly_locked is not None:
+        # 今回書き込んだ全座標のうち、新規ロック対象外（非ロック階段・非階段・空気）を確実に解除
+        locked_stairs_out.difference_update(tracker.written_positions - newly_locked)
+        locked_stairs_out.update(
+            p for p in newly_locked if (st := volume.get(p)) is not None and st.id.endswith("_stairs")
+        )
+        _reconcile_locked_stairs(volume, locked_stairs_out)
 
     return clearances, notices
