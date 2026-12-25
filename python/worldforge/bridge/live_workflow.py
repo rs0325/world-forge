@@ -1015,14 +1015,24 @@ class LiveFusionWorkflow:
             ):
                 latest = self.service.state_store.load(svc_build_id)
                 if latest is not None:
+                    merged_seq = {
+                        scope: max(
+                            latest.next_part_seq.get(scope, 0),
+                            pre_patch_state.next_part_seq.get(scope, 0),
+                        )
+                        for scope in set(latest.next_part_seq) | set(pre_patch_state.next_part_seq)
+                    }
+                    restored_ir = copy.deepcopy(pre_patch_state.ir)
+                    if isinstance(restored_ir, dict) and "nextPartSeq" in restored_ir:
+                        restored_ir["nextPartSeq"] = dict(merged_seq)
                     restored = BuildState(
                         build_id=latest.build_id,
                         revision=latest.revision + 1,
                         minecraft_version=pre_patch_state.minecraft_version,
                         data_version=pre_patch_state.data_version,
                         stage=pre_patch_state.stage,
-                        ir=copy.deepcopy(pre_patch_state.ir),
-                        next_part_seq=dict(pre_patch_state.next_part_seq),
+                        ir=restored_ir,
+                        next_part_seq=merged_seq,
                         inspection=InspectionState(revision=latest.revision + 1),
                         metadata=copy.deepcopy(pre_patch_state.metadata),
                     )

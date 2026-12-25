@@ -63,11 +63,12 @@ from worldforge.ir.shaders import (
     apply_material_shader,
     load_building_shader_preset,
 )
+from worldforge.ir.symmetry_ops import is_derived_source_id, parent_source_id
 from worldforge.ir.weather import apply_weather
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.storage.volume import BlockVolume, CellAttributes
 
 
 def _should_stage_run(stage_name: str, target_stage: str) -> bool:
@@ -91,20 +92,90 @@ def _building_outline(building: NormalizedBuilding) -> dict[tuple[int, int], tup
     return outline
 
 
+def _propagate_roof_role_attributes(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+) -> None:
+    """屋根セルへ論理ロール属性 ``CellAttributes(role=...)`` を非破壊伝播する。
+
+    ``roof.py`` の外壁真上密閉セル（``source_id == <roof>.gable`` かつ ``gable_wall_block`` 使用）も
+    ``role='gable_wall'`` へ正確に分類する。
+    """
+    roof = building.roof
+    if roof is None:
+        return
+    prefix_dot = f"{roof.source_id}."
+    sid_gable = f"{roof.source_id}.gable"
+    gable_wall_block = resolve_role_block(roof.roles, "gable_wall", "minecraft:oak_planks")
+    ox, oz = building.origin
+    width, depth = building.size
+    x_min, x_max = ox, ox + width - 1
+    z_min, z_max = oz, oz + depth - 1
+
+    updates: list[tuple[Vec3, BlockState, CellAttributes, str]] = []
+    for pos, state in volume:
+        sid = volume.source_id_at(pos)
+        if sid is None or not sid.startswith(prefix_dot):
+            continue
+        attr = volume.attributes(pos)
+        if attr.role is not None:
+            continue
+        if sid.endswith(".gable_wall"):
+            role = "gable_wall"
+        elif sid == sid_gable and state == gable_wall_block and volume.source_id_at(pos + Vec3(0, 1, 0)) == sid_gable:
+            on_eave_wall = (
+                (pos.z in (z_min, z_max) and x_min < pos.x < x_max)
+                if roof.axis == "x"
+                else (pos.x in (x_min, x_max) and z_min < pos.z < z_max)
+            )
+            role = "gable_wall" if on_eave_wall else "roof"
+        else:
+            role = "roof"
+        updates.append((pos, state, replace(attr, role=role, element=attr.element or "roof"), sid))
+    for pos, state, new_attr, sid in updates:
+        volume.set(pos, state, new_attr, source_id=sid)
+
+
+def _propagate_exact_source_roles(
+    volume: BlockVolume,
+    role_by_source_id: Mapping[str, tuple[str, str]],
+) -> None:
+    """指定 sourceId 集合のセルへ一括で論理ロール属性を伝播する。"""
+    if not role_by_source_id:
+        return
+    updates: list[tuple[Vec3, BlockState, CellAttributes, str]] = []
+    for pos, state in volume:
+        sid = volume.source_id_at(pos)
+        if sid is None or sid not in role_by_source_id:
+            continue
+        attr = volume.attributes(pos)
+        if attr.role is not None:
+            continue
+        role, element = role_by_source_id[sid]
+        updates.append((pos, state, replace(attr, role=role, element=attr.element or element), sid))
+    for pos, state, new_attr, sid in updates:
+        volume.set(pos, state, new_attr, source_id=sid)
+
+
 def _build_structural_frame(
     volume: BlockVolume, building: NormalizedBuilding, outline: Mapping[tuple[int, int], tuple[str, ...]]
 ) -> None:
-    """外周に基礎と梁、角に柱、内部に各階床を置く。"""
+    """外周に基礎と梁、角に柱、内部に各階床を置き、論理ロール属性を伝播する。"""
     foundation_block = resolve_role_block(building.roles, "foundation", "minecraft:stone_bricks")
     pillar_block = resolve_role_block(building.roles, "pillar", "minecraft:oak_log", axis="y")
     beam_x = resolve_role_block(building.roles, "beam", "minecraft:oak_log", axis="x")
     beam_z = resolve_role_block(building.roles, "beam", "minecraft:oak_log", axis="z")
 
+    foundation_attr = CellAttributes(role="foundation", element="foundation")
+    floor_attr = CellAttributes(role="floor", element="floor")
+    pillar_attr = CellAttributes(role="pillar", element="pillar")
+    beam_attr = CellAttributes(role="beam", element="beam")
+
     # 1. 石基礎（外周）
     sid_foundation = f"{building.source_id}.foundation"
     for (x, z), faces in outline.items():
         if faces:
-            volume.set(Vec3(x, building.base_y, z), foundation_block, source_id=sid_foundation)
+            volume.set(Vec3(x, building.base_y, z), foundation_block, foundation_attr, source_id=sid_foundation)
 
     for story in building.stories:
         floor_block = resolve_role_block(story.roles, "floor", "minecraft:oak_planks")
@@ -115,24 +186,31 @@ def _build_structural_frame(
         top = story.base_y + story.height
         for (x, z), faces in outline.items():
             if not faces:
-                volume.set(Vec3(x, story.base_y, z), floor_block, source_id=sid_floor)
+                volume.set(Vec3(x, story.base_y, z), floor_block, floor_attr, source_id=sid_floor)
             elif len(faces) > 1:
                 for y in range(story.base_y + 1, top + 1):
-                    volume.set(Vec3(x, y, z), pillar_block, source_id=sid_pillars)
+                    volume.set(Vec3(x, y, z), pillar_block, pillar_attr, source_id=sid_pillars)
             else:
                 beam = beam_x if faces[0] in ("north", "south") else beam_z
-                volume.set(Vec3(x, top, z), beam, source_id=sid_beams)
+                volume.set(Vec3(x, top, z), beam, beam_attr, source_id=sid_beams)
 
 
 def _build_walls(
     volume: BlockVolume, building: NormalizedBuilding, outline: Mapping[tuple[int, int], tuple[str, ...]]
 ) -> None:
+    """外壁セルを配置し、Stage 4 ロール基準シェーダ向けに ``role='wall'`` と面情報を伝播する。"""
     for story in building.stories:
         wall = resolve_role_block(story.roles, "wall", "minecraft:oak_planks")
         for (x, z), faces in outline.items():
             if len(faces) == 1:
+                wall_attr = CellAttributes(role="wall", element="wall", face=faces[0])
                 for y in range(story.base_y + 1, story.base_y + story.height):
-                    volume.set(Vec3(x, y, z), wall, source_id=f"{story.source_id}.walls.{faces[0]}")
+                    volume.set(
+                        Vec3(x, y, z),
+                        wall,
+                        wall_attr,
+                        source_id=f"{story.source_id}.walls.{faces[0]}",
+                    )
 
 
 def _should_skip_part_for_density(
@@ -162,6 +240,7 @@ def _compile_story_parts(
     stage_filter: str,
     catalog: Mapping[str, Any],
     resolved_decor: ResolvedBuildingDecoration | None = None,
+    pending_roles: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
@@ -176,6 +255,8 @@ def _compile_story_parts(
             continue
         if _should_skip_part_for_density(part, resolved_decor, catalog):
             continue
+        if part.clearances:
+            clearances.extend(part.clearances)
         if part.stage == "structural_frame":
             if part.host != "floor" or is_top_story or part.u is None or part.v is None or part.w != 0:
                 raise WorldForgeError("階段には次階と下階の床上の開始位置 (u, v, w=0) が必要です")
@@ -198,6 +279,8 @@ def _compile_story_parts(
                         part.props.get("lightSteps", part.props.get("light_steps", False))
                     )
                 generate_spiral_stairs(volume, start, story.height, **spiral_kwargs)
+                if pending_roles is not None:
+                    pending_roles[part.source_id] = ("stairs", "stairs")
             elif part.part_type == "circulation.stairs":
                 stairs_kwargs: dict[str, Any] = {
                     "stair_block": stair,
@@ -219,6 +302,8 @@ def _compile_story_parts(
                     volume, start, str(part.props.get("direction", "north")), story.height,
                     **stairs_kwargs,
                 )
+                if pending_roles is not None:
+                    pending_roles[part.source_id] = ("stairs", "stairs")
             else:
                 raise WorldForgeError(f"未対応の構造部品です: {part.part_type}")
         elif part.host in CARDINAL_HOSTS:
@@ -294,7 +379,19 @@ def _apply_stage4_shader_and_weather(
     normalized: NormalizedIR,
     physical_shapes: Mapping[str, BlockPhysicalShape],
 ) -> None:
-    """IR に materialShader / weathering 指定があれば Stage 4 で適用する。"""
+    """Stage 4 マテリアルシェーダ・風化を絶対世界座標ベースで適用する。
+
+    適用優先順位（明文化・統一）:
+    1. 明示 IR ``materialShader``（インライン定義またはプリセット名/辞書）: 最優先
+    2. 明示 IR ``weathering``: 最優先
+    3. ``decorationDensity`` 連動の既存プリセット（``materialShader`` / ``weathering`` 未指定項目のみ、
+       呼び出し元の ``apply_building_density_shader_and_weather`` が補完）
+    4. いずれも未指定: Stage 1〜3 のパレット（ロール解決）結果をそのまま維持
+
+    Stage 1〜3 で完全対称に配置された構造セル（同一 ``role``・形状/向きプロパティ）に対し、
+    Stage 4 は絶対世界座標 ``(wx, wy, wz)`` の空間相関ノイズで材質混合と苔・ひび・植生を適用するため、
+    構造のみ対称／材質混合・風化・植生は非対称という対称クラス 4 分離を実現する。
+    """
     ground_y = min((b.base_y for b in normalized.buildings), default=0)
 
     if normalized.material_shader is not None:
@@ -501,8 +598,9 @@ def compile_authoring_ir(
                 extra_structural_ids.update(
                     build_layered_exterior_frame(volume, building, outline, comp)
                 )
+            pending_stair_roles: dict[str, tuple[str, str]] = {}
             for idx, story in enumerate(building.stories):
-                _compile_story_parts(
+                c, n = _compile_story_parts(
                     volume,
                     building,
                     story,
@@ -510,7 +608,11 @@ def compile_authoring_ir(
                     stage_filter="structural_frame",
                     catalog=resolved_catalog,
                     resolved_decor=resolved_decor,
+                    pending_roles=pending_stair_roles,
                 )
+                clearances.extend(c)
+                notices.extend(n)
+            _propagate_exact_source_roles(volume, pending_stair_roles)
 
         if _should_stage_run("envelope_roof", resolved_stage):
             _build_walls(volume, building, outline)
@@ -532,7 +634,12 @@ def compile_authoring_ir(
                 resolved_catalog,
                 stage_filter="envelope_roof",
             )
+            _propagate_roof_role_attributes(volume, building_for_roof)
             clearances.extend(c)
+            if building_for_roof.roof is not None:
+                for rp in building_for_roof.roof.parts:
+                    if rp.stage == "envelope_roof" and rp.clearances:
+                        clearances.extend(rp.clearances)
             notices.extend(n)
             if has_masses_or_chimneys:
                 c, n = compile_building_masses_and_chimneys(
@@ -561,6 +668,10 @@ def compile_authoring_ir(
                 catalog=resolved_catalog,
             )
             clearances.extend(c)
+            if building_for_roof.roof is not None:
+                for rp in building_for_roof.roof.parts:
+                    if rp.stage == "openings_trims" and rp.clearances:
+                        clearances.extend(rp.clearances)
             notices.extend(n)
 
         if _should_stage_run("props_weathering", resolved_stage):
@@ -583,6 +694,10 @@ def compile_authoring_ir(
                 catalog=resolved_catalog,
             )
             clearances.extend(c)
+            if building_for_roof.roof is not None:
+                for rp in building_for_roof.roof.parts:
+                    if rp.stage == "props_weathering" and rp.clearances:
+                        clearances.extend(rp.clearances)
             notices.extend(n)
             if resolved_decor is not None and resolved_decor.density > 0.0:
                 apply_building_decorations(
@@ -693,6 +808,7 @@ def _apply_part_patch(
         structural=bool(spec.get("structural", False)),
         stage=str(spec.get("stage", "openings_trims")),
         min_density=new_min_density,
+        clearances=part.clearances,
     )
 
 
@@ -738,6 +854,7 @@ def patch_part(
                     height=story.height,
                     roles=dict(story.roles),
                     parts=tuple(new_parts),
+                    ops=story.ops,
                 )
             )
 
@@ -771,6 +888,7 @@ def patch_part(
                 pitch=building.roof.pitch,
                 profile=building.roof.profile,
                 ridge_style=building.roof.ridge_style,
+                ops=building.roof.ops,
             )
 
         new_buildings.append(
@@ -790,10 +908,25 @@ def patch_part(
                 secondary_masses=building.secondary_masses,
                 chimneys=building.chimneys,
                 decoration_density=building.decoration_density,
+                defs=copy.deepcopy(building.defs),
+                ops=building.ops,
             )
         )
 
     if match_count == 0:
+        derived_children = [
+            p.source_id
+            for b in ir.buildings
+            for scope in (*b.stories, *([b.roof] if b.roof is not None else ()))
+            for p in scope.parts
+            if is_derived_source_id(p.source_id) and parent_source_id(p.source_id) == target_source_id
+        ]
+        if derived_children:
+            raise WorldForgeError(
+                f"patch_part は展開済み単一実体のみを対象とします（親 ID {target_source_id!r} ではなく "
+                f"{derived_children[0]!r} 等の派生 sourceId を指定してください。"
+                "再生成後も保持したい個別変更は IR の override / variation で管理してください）"
+            )
         raise WorldForgeError(f"パッチ対象の sourceId が見つかりません: {target_source_id!r}")
 
     return NormalizedIR(
@@ -807,4 +940,5 @@ def patch_part(
         material_shader=copy.deepcopy(ir.material_shader),
         weathering=copy.deepcopy(ir.weathering),
         decoration_density=ir.decoration_density,
+        defs=copy.deepcopy(ir.defs),
     )
