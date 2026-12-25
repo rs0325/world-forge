@@ -473,6 +473,32 @@ class SlotIntent:
             ),
         )
 
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.color is not None:
+            result["color"] = self.color
+        if self.oklab is not None:
+            result["oklab"] = [float(self.oklab[0]), float(self.oklab[1]), float(self.oklab[2])]
+        if self.material is not None:
+            result["material"] = self.material
+        if self.sub_material is not None:
+            result["subMaterial"] = self.sub_material
+        if self.texture is not None:
+            result["texture"] = self.texture
+        if self.processing_level is not None:
+            result["processingLevel"] = self.processing_level
+        if self.roughness is not None:
+            result["roughness"] = self.roughness
+        if self.regularity is not None:
+            result["regularity"] = self.regularity
+        if self.degradation is not None:
+            result["degradation"] = self.degradation
+        if self.fixed_block is not None:
+            result["fixedBlock"] = self.fixed_block
+        if self.required_family_shapes is not None:
+            result["requiredFamilyShapes"] = list(self.required_family_shapes)
+        return result
+
 
 @dataclass(frozen=True, slots=True)
 class PaletteIntent:
@@ -513,6 +539,27 @@ class PaletteIntent:
             wavelength=float(data.get("wavelength", 10.0)),
             seed_offset=int(data.get("seed_offset", data.get("seedOffset", 0))),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "theme": self.theme,
+            "weathering": self.weathering,
+            "allowFantasy": self.allow_fantasy,
+            "maxVariations": self.max_variations,
+            "wavelength": self.wavelength,
+            "seedOffset": self.seed_offset,
+        }
+        for slot_name, slot in (
+            ("wall", self.wall),
+            ("roof", self.roof),
+            ("foundation", self.foundation),
+            ("floor", self.floor),
+            ("decor", self.decor),
+        ):
+            slot_dict = slot.to_dict()
+            if slot_dict:
+                result[slot_name] = slot_dict
+        return result
 
 
 @dataclass(frozen=True, slots=True)

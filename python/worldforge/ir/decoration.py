@@ -51,6 +51,7 @@ from worldforge.ir.schema import (
     load_parts_catalog,
 )
 from worldforge.ir.shaders import (
+    MaterialShader,
     _spatial_fbm_unit,
     apply_material_shader,
     is_block_excluded,
@@ -67,6 +68,7 @@ from worldforge.storage.volume import BlockVolume, CellAttributes
 
 DECORATION_ANCHORS: tuple[float, float, float, float, float] = (0.0, 0.2, 0.45, 0.8, 1.0)
 COMPOUND_PROMOTION_DENSITY: float = 0.65
+PLAIN_WALL_BAY_DENSITY: float = 0.35
 
 _AIR_IDS: frozenset[str] = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 _NON_HOST_WALL_SUFFIXES: tuple[str, ...] = (
@@ -1014,6 +1016,238 @@ def _apply_auto_ridge_finials(
     return added
 
 
+def _collect_op_hosts(
+    node: Any,
+    *,
+    eave_hosts: tuple[str, ...] = (),
+    gable_hosts: tuple[str, ...] = (),
+) -> set[str]:
+    """ops ノード内で明示参照されている壁面 host 集合を収集する（eaves/gable 展開対応）。"""
+    hosts: set[str] = set()
+    if isinstance(node, Mapping):
+        raw_host = node.get("host")
+        if isinstance(raw_host, str):
+            if raw_host in CARDINAL_HOSTS:
+                hosts.add(raw_host)
+            elif raw_host == "eaves":
+                hosts.update(eave_hosts)
+            elif raw_host == "gable":
+                hosts.update(gable_hosts)
+        for v in node.values():
+            if isinstance(v, (Mapping, list, tuple)):
+                hosts.update(_collect_op_hosts(v, eave_hosts=eave_hosts, gable_hosts=gable_hosts))
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            if isinstance(item, (Mapping, list, tuple)):
+                hosts.update(_collect_op_hosts(item, eave_hosts=eave_hosts, gable_hosts=gable_hosts))
+    return hosts
+
+
+def _detect_plain_wall_faces(building: NormalizedBuilding) -> frozenset[str]:
+    """明示 parts / ops / roof.parts / secondaryMasses / chimneys が一切ない無地壁面のみを返す。
+
+    明示部品・開口・屋根面部品・従属マス・煙突が 1 つでもある壁面は除外し完全不干渉を保証する。
+    """
+    occupied_faces: set[str] = set()
+    eave_hosts: tuple[str, ...] = ()
+    gable_hosts: tuple[str, ...] = ()
+    if building.roof is not None:
+        eave_hosts = ("north", "south") if building.roof.axis == "x" else ("west", "east")
+        gable_hosts = ("west", "east") if building.roof.axis == "x" else ("north", "south")
+        for rpart in building.roof.parts:
+            if rpart.host == "eaves":
+                occupied_faces.update(eave_hosts)
+            elif rpart.host == "gable":
+                occupied_faces.update(gable_hosts)
+            elif rpart.host in CARDINAL_HOSTS:
+                occupied_faces.add(rpart.host)
+        for rop in building.roof.ops:
+            occupied_faces.update(
+                _collect_op_hosts(rop, eave_hosts=eave_hosts, gable_hosts=gable_hosts)
+            )
+    for story in building.stories:
+        for part in story.parts:
+            if part.host in CARDINAL_HOSTS:
+                occupied_faces.add(part.host)
+        for op in story.ops:
+            occupied_faces.update(
+                _collect_op_hosts(op, eave_hosts=eave_hosts, gable_hosts=gable_hosts)
+            )
+    for op in building.ops:
+        occupied_faces.update(
+            _collect_op_hosts(op, eave_hosts=eave_hosts, gable_hosts=gable_hosts)
+        )
+    for mass in building.secondary_masses:
+        if mass.attach_face in CARDINAL_HOSTS:
+            occupied_faces.add(mass.attach_face)
+    for chimney in building.chimneys:
+        if chimney.face in CARDINAL_HOSTS:
+            occupied_faces.add(chimney.face)
+    return frozenset(face for face in CARDINAL_HOSTS if face not in occupied_faces)
+
+
+def _symmetric_bay_groups(span_len: int, bay_spacing: int) -> tuple[tuple[int, ...], ...]:
+    """直線壁スパン長 ``span_len`` に対して ``bay_spacing`` 周期の鏡像ペア単位ベイ列を返す。"""
+    if span_len < 3:
+        return ()
+    step = max(3, int(bay_spacing))
+    groups: list[tuple[int, ...]] = []
+    if span_len % 2 == 1:
+        center = span_len // 2
+        groups.append((center,))
+        k = 1
+        while True:
+            left = center - k * step
+            right = center + k * step
+            if left < 1 or right > span_len - 2:
+                break
+            groups.append((left, right))
+            k += 1
+    else:
+        half_step = max(1, (step - 1) // 2)
+        k = 0
+        while True:
+            offset = half_step + k * step
+            left = (span_len // 2 - 1) - offset
+            right = (span_len // 2) + offset
+            if left < 1 or right > span_len - 2:
+                break
+            groups.append((left, right))
+            k += 1
+        if not groups and span_len >= 4:
+            groups.append((1, span_len - 2))
+    return tuple(groups)
+
+
+def _apply_plain_wall_bay_allocations(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    plain_faces: frozenset[str],
+    straight_by_face: Mapping[str, list[tuple[int, int]]],
+    resolved: ResolvedBuildingDecoration,
+    protected: Sequence[AABB],
+    concave_xz: frozenset[tuple[int, int]],
+    palette_cache: _PaletteCache,
+    locked_stairs_out: set[Vec3] | None = None,
+) -> tuple[int, dict[str, set[tuple[int, int]]]]:
+    """Track A-3: 無地壁面のみを対象に bay_spacing 周期の対称ブラインドレリーフを自動割付する。
+
+    鏡像ペアは両側の非干渉を確認してから同時確定し、片側のみの非対称残存を防ぐ。
+    永続 IR（NormalizedIR / NormalizedBuilding.parts / next_part_seq）は一切改変しない。
+    """
+    if not plain_faces or resolved.density + 1e-9 < PLAIN_WALL_BAY_DENSITY:
+        return 0, {}
+
+    bay_spacing = (
+        building.composition.bay_spacing
+        if (building.composition is not None and building.composition.enabled)
+        else resolved.bay_spacing
+    )
+    sid = f"{building.source_id}.decor.plain_bay"
+    added = 0
+    bay_cols_by_face: dict[str, set[tuple[int, int]]] = {f: set() for f in plain_faces}
+
+    for story in building.stories:
+        wall_h = story.height - 1
+        if wall_h < 2:
+            continue
+        s_roles = _derive_decor_roles(
+            building, story.roles, style=resolved.style, palette_cache=palette_cache
+        )
+        lintel_stair = resolve_role_block(
+            s_roles,
+            "trim_stairs",
+            "minecraft:stone_brick_stairs",
+            facing="north",
+            half="top",
+            shape="straight",
+        )
+        sill_stair = resolve_role_block(
+            s_roles,
+            "trim_stairs",
+            "minecraft:stone_brick_stairs",
+            facing="north",
+            half="bottom",
+            shape="straight",
+        )
+        blind_panel = resolve_role_block(
+            s_roles,
+            "shutter",
+            "minecraft:spruce_trapdoor",
+            facing="south",
+            half="bottom",
+            open="true",
+        )
+        y_sill = story.base_y + 1
+        y_lintel = story.base_y + wall_h
+
+        for face in sorted(plain_faces):
+            for span in _split_straight_spans(face, straight_by_face[face]):
+                for group in _symmetric_bay_groups(len(span), bay_spacing):
+                    group_pending: dict[Vec3, tuple[BlockState, str | None]] = {}
+                    group_locked: set[Vec3] = set()
+                    group_cols: list[tuple[int, int]] = []
+                    group_ok = True
+
+                    for idx in group:
+                        x, z = span[idx]
+                        if not (
+                            _is_full_wall_support(volume.get(Vec3(x, y_sill, z)))
+                            and _is_full_wall_support(volume.get(Vec3(x, y_lintel, z)))
+                        ):
+                            group_ok = False
+                            break
+                        frame = _make_column_frame(face, x, y_sill, z)
+                        probe = _UnitProbeVolume(volume)
+                        unit_locked: set[Vec3] = set()
+
+                        p_sill = frame.to_world(0, 0, 1)
+                        st_sill = frame.transform_state(sill_stair)
+                        probe.set(p_sill, st_sill, source_id=sid)
+                        if st_sill.id.endswith("_stairs"):
+                            unit_locked.add(p_sill)
+
+                        p_lintel = frame.to_world(0, wall_h - 1, 1)
+                        st_lintel = frame.transform_state(lintel_stair)
+                        probe.set(p_lintel, st_lintel, source_id=sid)
+                        if st_lintel.id.endswith("_stairs"):
+                            unit_locked.add(p_lintel)
+
+                        # 高密度帯では中間段へブラインドパネルを追加し、単調非減少の立体感を強化
+                        if wall_h >= 3 and resolved.density + 1e-9 >= 0.70:
+                            for dv in range(1, wall_h - 1):
+                                if _is_full_wall_support(volume.get(Vec3(x, y_sill + dv, z))):
+                                    probe.set(
+                                        frame.to_world(0, dv, 1),
+                                        frame.transform_state(blind_panel),
+                                        source_id=sid,
+                                    )
+
+                        if not _can_commit_unit(
+                            volume, probe.pending, protected, forbidden_xz=concave_xz
+                        ):
+                            group_ok = False
+                            break
+                        if any(pos in group_pending for pos in probe.pending):
+                            group_ok = False
+                            break
+                        group_pending.update(probe.pending)
+                        group_locked.update(unit_locked & probe.pending.keys())
+                        group_cols.append((x, z))
+
+                    if group_ok and group_pending:
+                        added += _commit_unit(
+                            volume,
+                            group_pending,
+                            sid,
+                            locked_stairs_out=locked_stairs_out,
+                            locked_positions=group_locked,
+                        )
+                        bay_cols_by_face[face].update(group_cols)
+
+    return added, bay_cols_by_face
+
+
 def apply_building_decorations(
     volume: BlockVolume,
     building: NormalizedBuilding,
@@ -1038,6 +1272,7 @@ def apply_building_decorations(
     )
     straight_by_face = _iter_straight_wall_columns(building, outline)
     corners = _iter_corner_columns(outline)
+    plain_faces = _detect_plain_wall_faces(building)
     roof = building.roof
     added = 0
 
@@ -1413,7 +1648,22 @@ def apply_building_decorations(
                         locked_stairs_out=locked_stairs_out,
                     )
 
-    # 10. 壁掛けランタン (既存 prop.wall_lantern 再利用)
+    # 9.5. Track A-3: 無地壁面のみへの対称・反復ベイ自動割付（永続 IR 非改変）
+    plain_bay_added, plain_bay_cols = _apply_plain_wall_bay_allocations(
+        volume,
+        building,
+        plain_faces,
+        straight_by_face,
+        resolved,
+        protected,
+        concave_xz,
+        palette_cache,
+        locked_stairs_out=locked_stairs_out,
+    )
+    added += plain_bay_added
+
+    # 10. 壁掛けランタン (既存 prop.wall_lantern 再利用、無地壁面は片側ワンポイント統合で二重配置防止)
+    plain_prop_used_xz: dict[str, set[tuple[int, int]]] = {f: set() for f in plain_faces}
     if resolved.enabled("wallLantern"):
         first_story = building.stories[0]
         if first_story.height >= 3:
@@ -1427,6 +1677,34 @@ def apply_building_decorations(
                 cols = straight_by_face[face]
                 if not cols:
                     continue
+                if face in plain_faces:
+                    # 無地壁面では片側 1 箇所のみ非対称ワンポイント配置（ベイ列と重複させない）
+                    bay_cols = plain_bay_cols.get(face, set())
+                    preferred = [
+                        i for i in range(len(cols)) if cols[i] not in bay_cols
+                    ] or [0]
+                    for idx in preferred:
+                        x, z = cols[idx]
+                        if not _is_full_wall_support(volume.get(Vec3(x, bracket_y, z))):
+                            continue
+                        frame = _make_column_frame(face, x, lantern_v_y, z)
+                        part = _make_decor_part(sid, face, "prop.wall_lantern", s_roles, size=(1, 2))
+                        placed = _try_run_part_expander(
+                            volume,
+                            protected,
+                            sid,
+                            lambda pr, p=part, fr=frame: expand_large_building_part(
+                                pr, p, fr, (1, 2), u0=0, v0=0, w0=0  # type: ignore[arg-type]
+                            ),
+                            forbidden_xz=concave_xz,
+                            locked_stairs_out=locked_stairs_out,
+                        )
+                        if placed > 0:
+                            added += placed
+                            plain_prop_used_xz[face].add((x, z))
+                            break
+                    continue
+
                 pick_indices = sorted({1, max(0, len(cols) - 2)}) if len(cols) >= 3 else [0]
                 if resolved.density >= 0.80 and len(cols) >= 5:
                     pick_indices = sorted(set(pick_indices) | {len(cols) // 2})
@@ -1447,7 +1725,7 @@ def apply_building_decorations(
                         locked_stairs_out=locked_stairs_out,
                     )
 
-    # 11. プランターボックス (1 階空き外壁の v=0、既存 prop.planter_box 再利用)
+    # 11. プランターボックス (1 階空き外壁の v=0、既存 prop.planter_box 再利用、無地壁面は反対側ワンポイント統合)
     if resolved.enabled("planterBox"):
         first_story = building.stories[0]
         sid = f"{building.source_id}.decor.planter_box"
@@ -1455,14 +1733,27 @@ def apply_building_decorations(
             building, first_story.roles, style=resolved.style, palette_cache=palette_cache
         )
         soil_y = first_story.base_y + 1
+        step = max(3, resolved.bay_spacing)
         for face in CARDINAL_HOSTS:
             cols = straight_by_face[face]
             if len(cols) < 2:
                 continue
-            step = max(3, resolved.bay_spacing)
-            for idx in range(0, len(cols) - 1, step):
+            is_plain = face in plain_faces
+            used_cols = (
+                plain_prop_used_xz.get(face, set()) | plain_bay_cols.get(face, set())
+                if is_plain
+                else set()
+            )
+            candidate_starts = (
+                range(len(cols) - 2, -1, -1)
+                if is_plain
+                else range(0, len(cols) - 1, step)
+            )
+            for idx in candidate_starts:
                 x0, z0 = cols[idx]
                 x1, z1 = cols[idx + 1]
+                if is_plain and ((x0, z0) in used_cols or (x1, z1) in used_cols):
+                    continue
                 if abs(x1 - x0) + abs(z1 - z0) != 1:
                     continue
                 if not (
@@ -1476,7 +1767,7 @@ def apply_building_decorations(
                     if frame.to_world(1, 0, 0) != Vec3(x0, soil_y, z0):
                         continue
                 part = _make_decor_part(sid, face, "prop.planter_box", s_roles, size=(2, 2))
-                added += _try_run_part_expander(
+                placed = _try_run_part_expander(
                     volume,
                     protected,
                     sid,
@@ -1486,6 +1777,11 @@ def apply_building_decorations(
                     forbidden_xz=concave_xz,
                     locked_stairs_out=locked_stairs_out,
                 )
+                if placed > 0:
+                    added += placed
+                    if is_plain:
+                        plain_prop_used_xz[face].update(((x0, z0), (x1, z1)))
+                        break
 
     # 12. 高密度縦トリム・鉛直フルーティング (d >= thresholds["wallTrim"], relief_recess 統合)
     if resolved.enabled("wallTrim"):
@@ -1802,46 +2098,66 @@ def apply_building_density_shader_and_weather(
     resolved_by_building: Mapping[str, ResolvedBuildingDecoration],
     clearances: Sequence[ClearanceReservation],
     physical_shapes: Mapping[str, BlockPhysicalShape],
+    *,
+    palette_shaders_by_building: Mapping[str, MaterialShader] | None = None,
 ) -> None:
-    """``decoration_density`` に基づくテーマ別シェーダ混色と風化を建物単位の局所領域へ適用する。"""
-    if not resolved_by_building:
+    """``palette`` / ``decoration_density`` に基づくシェーダ混色と風化を建物単位の局所領域へ適用する。
+
+    Stage 4 シェーダ優先順位:
+    1. 明示 ``normalized.material_shader``（呼び出し元で適用済み、ここではスキップ）
+    2. ``palette`` 由来の動的 ``ResolvedPalette.to_material_shader()``（``decorationDensity`` 指定時は空間ブレンド連動）
+    3. 既存テーマプリセットシェーダ
+    """
+    pal_shaders = palette_shaders_by_building or {}
+    if not resolved_by_building and not pal_shaders:
         return
 
     presets_raw = load_building_presets()
 
     # 対象棟に属するセルだけを 1 パスで棟別に振り分け、他棟への干渉および全体コピー反復を防ぐ
-    active_building_sids = {
-        b.source_id
-        for b in normalized.buildings
-        if (r := resolved_by_building.get(b.id)) is not None and r.density > 0.0
-    }
+    active_building_sids: set[str] = set()
+    for b in normalized.buildings:
+        r = resolved_by_building.get(b.id)
+        has_density = r is not None and r.density > 0.0
+        has_pal_shader = (
+            normalized.material_shader is None
+            and b.id in pal_shaders
+            and (r is None or (r.density > 0.0 and r.shader_mix > 0.0))
+        )
+        if has_density or has_pal_shader:
+            active_building_sids.add(b.source_id)
     if not active_building_sids:
         return
 
+    sorted_building_sids = tuple(
+        sorted((b.source_id for b in normalized.buildings), key=len, reverse=True)
+    )
     cells_by_building: dict[str, list[Vec3]] = {sid: [] for sid in active_building_sids}
     for pos, _ in volume:
         cell_sid = volume.source_id_at(pos)
         if cell_sid is None:
             continue
-        root_sid = cell_sid.split(".", 1)[0]
-        bucket = cells_by_building.get(root_sid)
-        if bucket is not None and _belongs_to_building(cell_sid, root_sid):
+        owner_sid: str | None = None
+        for b_sid in sorted_building_sids:
+            if _belongs_to_building(cell_sid, b_sid):
+                owner_sid = b_sid
+                break
+        if owner_sid is None:
+            continue
+        bucket = cells_by_building.get(owner_sid)
+        if bucket is not None:
             bucket.append(pos)
 
     for building in normalized.buildings:
+        if building.source_id not in active_building_sids:
+            continue
         resolved = resolved_by_building.get(building.id)
-        if resolved is None or resolved.density <= 0.0:
-            continue
-
-        preset_name = resolved.shader_preset
-        if preset_name not in presets_raw:
-            continue
+        pal_shader = pal_shaders.get(building.id)
         b_cells = cells_by_building.get(building.source_id)
         if not b_cells:
             continue
 
-        preset_entry = presets_raw[preset_name]
-        scaling = preset_entry.get("decorationScaling", {})
+        preset_entry = presets_raw.get(resolved.shader_preset) if resolved is not None else None
         protected = _collect_protected_clearances(building, clearances)
         ground_y = building.base_y
 
@@ -1852,54 +2168,71 @@ def apply_building_density_shader_and_weather(
             if st is not None:
                 local_vol.set(pos, st, volume.attributes(pos), source_id=volume.source_id_at(pos))
 
-        # 1. 空間相関 MaterialShader（shader_mix に応じた単調包含ブレンド、対象棟セルのみ更新）
-        if normalized.material_shader is None and resolved.shader_mix > 0.0:
-            shader, _ = load_building_shader_preset(preset_name)
-            if resolved.shader_mix >= 0.999:
-                apply_material_shader(local_vol, shader, seed=0, ground_height=ground_y)
-                for pos in b_cells:
-                    new_st = local_vol.get(pos)
-                    if new_st is not None and new_st != volume.get(pos):
-                        volume.set(
-                            pos,
-                            new_st,
-                            volume.attributes(pos),
-                            source_id=volume.source_id_at(pos),
+        # 1. 空間相関 MaterialShader（palette 由来シェーダ > テーマプリセット、decorationDensity 指定時は空間ブレンド連動）
+        if normalized.material_shader is None:
+            shader_to_apply: MaterialShader | None = None
+            eff_shader_mix = 0.0
+            if pal_shader is not None:
+                shader_to_apply = pal_shader
+                eff_shader_mix = 1.0 if resolved is None else resolved.shader_mix
+            elif resolved is not None and preset_entry is not None and resolved.shader_mix > 0.0:
+                shader_to_apply, _ = load_building_shader_preset(resolved.shader_preset)
+                eff_shader_mix = resolved.shader_mix
+
+            if shader_to_apply is not None and eff_shader_mix > 0.0:
+                if eff_shader_mix >= 0.999:
+                    apply_material_shader(local_vol, shader_to_apply, seed=0, ground_height=ground_y)
+                    for pos in b_cells:
+                        new_st = local_vol.get(pos)
+                        if new_st is not None and new_st != volume.get(pos):
+                            volume.set(
+                                pos,
+                                new_st,
+                                volume.attributes(pos),
+                                source_id=volume.source_id_at(pos),
+                            )
+                else:
+                    shader_vol = BlockVolume()
+                    for pos in b_cells:
+                        st = local_vol.get(pos)
+                        if st is not None:
+                            shader_vol.set(
+                                pos, st, local_vol.attributes(pos), source_id=local_vol.source_id_at(pos)
+                            )
+                    apply_material_shader(shader_vol, shader_to_apply, seed=0, ground_height=ground_y)
+                    diff_positions = [pos for pos in b_cells if local_vol.get(pos) != shader_vol.get(pos)]
+                    if diff_positions:
+                        xs = np.array([p.x for p in diff_positions], dtype=np.float32)
+                        ys = np.array([p.y for p in diff_positions], dtype=np.float32)
+                        zs = np.array([p.z for p in diff_positions], dtype=np.float32)
+                        blend_u = _spatial_fbm_unit(
+                            xs, ys, zs, seed=0xD3C0, wavelength=9.0, octaves=2
                         )
-            else:
-                shader_vol = BlockVolume()
-                for pos in b_cells:
-                    st = local_vol.get(pos)
-                    if st is not None:
-                        shader_vol.set(pos, st, local_vol.attributes(pos), source_id=local_vol.source_id_at(pos))
-                apply_material_shader(shader_vol, shader, seed=0, ground_height=ground_y)
-                diff_positions = [pos for pos in b_cells if local_vol.get(pos) != shader_vol.get(pos)]
-                if diff_positions:
-                    xs = np.array([p.x for p in diff_positions], dtype=np.float32)
-                    ys = np.array([p.y for p in diff_positions], dtype=np.float32)
-                    zs = np.array([p.z for p in diff_positions], dtype=np.float32)
-                    blend_u = _spatial_fbm_unit(
-                        xs, ys, zs, seed=0xD3C0, wavelength=9.0, octaves=2
-                    )
-                    for pos, u_val in zip(diff_positions, blend_u.tolist(), strict=True):
-                        if u_val < resolved.shader_mix:
-                            new_st = shader_vol.get(pos)
-                            if new_st is not None:
-                                local_vol.set(
-                                    pos,
-                                    new_st,
-                                    local_vol.attributes(pos),
-                                    source_id=local_vol.source_id_at(pos),
-                                )
-                                volume.set(
-                                    pos,
-                                    new_st,
-                                    volume.attributes(pos),
-                                    source_id=volume.source_id_at(pos),
-                                )
+                        for pos, u_val in zip(diff_positions, blend_u.tolist(), strict=True):
+                            if u_val < eff_shader_mix:
+                                new_st = shader_vol.get(pos)
+                                if new_st is not None:
+                                    local_vol.set(
+                                        pos,
+                                        new_st,
+                                        local_vol.attributes(pos),
+                                        source_id=local_vol.source_id_at(pos),
+                                    )
+                                    volume.set(
+                                        pos,
+                                        new_st,
+                                        volume.attributes(pos),
+                                        source_id=volume.source_id_at(pos),
+                                    )
 
         # 2. 空間相関風化（missing_blocks=0.0 固定で外皮気密保証、対象棟のみ適用）
-        if normalized.weathering is None and resolved.weathering_scale > 0.0:
+        if (
+            normalized.weathering is None
+            and resolved is not None
+            and preset_entry is not None
+            and resolved.weathering_scale > 0.0
+        ):
+            scaling = preset_entry.get("decorationScaling", {})
             base_weather = copy.deepcopy(preset_entry.get("weathering", {}))
             w_scale = resolved.weathering_scale
             lock_missing = bool(scaling.get("lockMissingBlocksZero", True))

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from worldforge.blockdata.classification import _material, _shape_and_base
@@ -18,9 +18,11 @@ from worldforge.blockdata.colors import oklab_distance
 from worldforge.blockdata.index import BlockIndex, SearchQuery, representative_block_index
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
+    building_wings,
     make_wall_frame,
     wall_host_span,
 )
+from worldforge.ir.palette_resolver import validate_layer_group_mixing
 from worldforge.ir.parts import resolve_role_block
 from worldforge.ir.schema import (
     ChimneySpec,
@@ -42,14 +44,19 @@ from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
 
 __all__ = [
+    "BuildingFacadeEvaluation",
     "ChimneySpec",
     "CompositionSpec",
+    "FacadeContrastPairReport",
+    "FacadeElevationReport",
     "PlinthSpec",
+    "RoleLayerMixingSummary",
     "SecondaryMassSpec",
     "apply_and_check_proportions",
     "build_layered_exterior_frame",
     "check_material_contrast",
     "compile_building_masses_and_chimneys",
+    "evaluate_building_facades",
     "recommended_roof_overhang",
     "resolve_composition_spec",
 ]
@@ -1119,3 +1126,685 @@ def compile_building_masses_and_chimneys(
         _compile_chimney(volume, building, chimney, stage_filter)
 
     return clearances, notices
+
+
+# ---------------------------------------------------------------------------
+# 段階5: ファサード統合評価 API（開口率・OKLab対比・同一ロール層内混色・ドーマー/破風/小物）
+# ---------------------------------------------------------------------------
+
+_FACADE_AIR_IDS: frozenset[str] = frozenset(
+    {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
+)
+_FACADE_OPENING_SUFFIXES: tuple[str, ...] = ("_pane", "_door")
+_FACADE_OPENING_NAMES: frozenset[str] = frozenset(
+    {"glass", "tinted_glass", "iron_bars"}
+)
+_ROOF_SURFACE_ROLES: frozenset[str] = frozenset(
+    {"roof", "roof_stairs", "roof_hip", "roof_valley", "roof_ridge", "roof_surface_full", "roof_slab"}
+)
+_ROOF_BACKING_ROLES: frozenset[str] = frozenset(
+    {"roof_backing", "roof_backing_full", "roof_valley_backing"}
+)
+_FACADE_CONTRAST_PAIRS: tuple[tuple[str, str], ...] = (
+    *_CONTRAST_PAIRS,
+    ("wall", "roof_stairs"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FacadeElevationReport:
+    """単一立面（north/south/east/west）の開口率・破風・ワンポイント小物整合レポート。"""
+
+    face: str
+    wall_area: int
+    opening_area: int
+    opening_ratio: float
+    opening_ratio_ok: bool
+    has_bargeboard: bool
+    asymmetric_props_ok: bool
+    max_story_opening_ratio: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "face": self.face,
+            "wallArea": self.wall_area,
+            "openingArea": self.opening_area,
+            "openingRatio": round(self.opening_ratio, 4),
+            "maxStoryOpeningRatio": round(self.max_story_opening_ratio, 4),
+            "openingRatioOk": self.opening_ratio_ok,
+            "hasBargeboard": self.has_bargeboard,
+            "asymmetricPropsOk": self.asymmetric_props_ok,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FacadeContrastPairReport:
+    """部位間 OKLab 明度差 |ΔL| / 知覚差 ΔE の対比評価結果。"""
+
+    role_a: str
+    role_b: str
+    block_a: str
+    block_b: str
+    delta_l: float
+    delta_e: float
+    ok: bool
+    story_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "roleA": self.role_a,
+            "roleB": self.role_b,
+            "blockA": self.block_a,
+            "blockB": self.block_b,
+            "deltaL": round(self.delta_l, 4),
+            "deltaE": round(self.delta_e, 4),
+            "ok": self.ok,
+        }
+        if self.story_id is not None:
+            result["storyId"] = self.story_id
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class RoleLayerMixingSummary:
+    """同一ロール・同一混色層内の全ペア混合適性サマリ。"""
+
+    role: str
+    block_ids: tuple[str, ...]
+    compatible: bool
+    min_score: float
+    incompatible_pairs: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "blockIds": list(self.block_ids),
+            "compatible": self.compatible,
+            "minScore": round(self.min_score, 4),
+            "incompatiblePairs": [
+                {"blockA": a, "blockB": b, "reasons": list(reasons)}
+                for a, b, reasons in self.incompatible_pairs
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BuildingFacadeEvaluation:
+    """建物の全立面・複合屋根・ドーマー・破風・同一層混色・非対称小物の統合評価結果。"""
+
+    building_id: str
+    passed: bool
+    elevations: tuple[FacadeElevationReport, ...]
+    contrast_reports: tuple[FacadeContrastPairReport, ...]
+    role_mixing_reports: tuple[RoleLayerMixingSummary, ...]
+    roof_type: str | None
+    dormers_ok: bool
+    bargeboard_detected: bool
+    asymmetric_props_ok: bool
+    notices: tuple[CompileNotice, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "buildingId": self.building_id,
+            "passed": self.passed,
+            "elevations": [e.to_dict() for e in self.elevations],
+            "contrastReports": [c.to_dict() for c in self.contrast_reports],
+            "roleMixingReports": [m.to_dict() for m in self.role_mixing_reports],
+            "roofType": self.roof_type,
+            "dormersOk": self.dormers_ok,
+            "bargeboardDetected": self.bargeboard_detected,
+            "asymmetricPropsOk": self.asymmetric_props_ok,
+            "notices": [n.to_dict() for n in self.notices],
+        }
+
+
+def _resolve_full_layer_block_id(block_id: str, index: BlockIndex) -> str | None:
+    """混色層検査向けにフルブロックまたは階段/スラブの基底フルブロック ID を解決する。"""
+    norm_id = _normalize_id(block_id)
+    rec = index.get(norm_id)
+    if rec is not None:
+        if rec.shape == "full":
+            return norm_id
+        if rec.shape in ("stairs", "slab") and "full" in rec.family_variants:
+            full_id = rec.family_variants["full"]
+            if index.get(full_id) is not None:
+                return full_id
+        return None
+
+    path = norm_id.partition(":")[2]
+    shape, base = _shape_and_base(path)
+    if shape not in ("full", "stairs", "slab"):
+        return None
+    for cand in (
+        f"minecraft:{base}_planks",
+        f"minecraft:{base}s",
+        f"minecraft:{base}_bricks",
+        f"minecraft:{base}_tiles",
+        f"minecraft:{base}",
+    ):
+        cand_rec = index.get(cand)
+        if cand_rec is not None and cand_rec.shape == "full":
+            return cand
+    return None
+
+
+def _is_facade_solid_support(state: BlockState | None) -> bool:
+    if state is None or state.id in _FACADE_AIR_IDS:
+        return False
+    name = state.id.partition(":")[2]
+    return name not in ("water", "lava", "vine", "short_grass", "fern")
+
+
+def _infer_face_for_pos(building: NormalizedBuilding, pos: Vec3) -> str | None:
+    ox, oz = building.origin
+    bw, bd = building.size
+    x_min, x_max = ox, ox + bw - 1
+    z_min, z_max = oz, oz + bd - 1
+    if pos.z > z_max:
+        return "south"
+    if pos.z < z_min:
+        return "north"
+    if pos.x > x_max:
+        return "east"
+    if pos.x < x_min:
+        return "west"
+    return None
+
+
+def _building_straight_wall_columns(
+    building: NormalizedBuilding,
+) -> dict[str, list[tuple[int, int]]]:
+    """``compiler._building_outline`` と同一の翼フットプリント基準で実直線外壁列を算出する。"""
+    from worldforge.ir.compound_roof import wing_footprint
+
+    mask = wing_footprint(building_wings(building))
+    by_face: dict[str, list[tuple[int, int]]] = {f: [] for f in CARDINAL_HOSTS}
+    for x, z in sorted(mask):
+        faces = tuple(
+            face
+            for face, dx, dz in (("north", 0, -1), ("south", 0, 1), ("west", -1, 0), ("east", 1, 0))
+            if (x + dx, z + dz) not in mask
+        )
+        if len(faces) == 1:
+            by_face[faces[0]].append((x, z))
+    return by_face
+
+
+def _is_opening_cell(state: BlockState | None) -> bool:
+    if state is None or state.id in _FACADE_AIR_IDS:
+        return True
+    bname = state.id.partition(":")[2]
+    return bname in _FACADE_OPENING_NAMES or bname.endswith(_FACADE_OPENING_SUFFIXES)
+
+
+def _resolve_dormer_host_wing(
+    wings: tuple[Any, ...],
+    d_face: str,
+    d_center_u: int,
+    d_front_coord: int | None,
+) -> Any:
+    """ドーマー配置位置に対応するホスト wing を特定する。"""
+    if d_face in ("north", "south"):
+        candidates = [w for w in wings if w.x0 <= d_center_u <= w.x1] or list(wings)
+        if d_front_coord is not None:
+            edge = (lambda w: w.z1) if d_face == "south" else (lambda w: w.z0)
+            return min(candidates, key=lambda w: (abs(edge(w) - d_front_coord), w.width))
+        if d_face == "south":
+            return max(candidates, key=lambda w: (w.z1, -w.width))
+        return min(candidates, key=lambda w: (w.z0, w.width))
+
+    candidates = [w for w in wings if w.z0 <= d_center_u <= w.z1] or list(wings)
+    if d_front_coord is not None:
+        edge = (lambda w: w.x1) if d_face == "east" else (lambda w: w.x0)
+        return min(candidates, key=lambda w: (abs(edge(w) - d_front_coord), w.depth))
+    if d_face == "east":
+        return max(candidates, key=lambda w: (w.x1, -w.depth))
+    return min(candidates, key=lambda w: (w.x0, w.depth))
+
+
+def _resolve_wing_roof_rise(wing: Any, roof: Any, default_overhang: int) -> int:
+    from worldforge.ir.compound_roof import eval_roof_rise
+
+    w_axis = wing.resolved_axis(roof.axis)
+    w_span = wing.depth if w_axis == "x" else wing.width
+    oh = wing.overhang if wing.overhang is not None else default_overhang
+    steps = ((w_span - 1) // 2 + oh) if (w_span % 2 == 1) else (w_span // 2 + oh)
+    if steps <= 0:
+        return 1
+    w_pitch = wing.pitch if wing.pitch is not None else roof.pitch
+    y_off, rk = eval_roof_rise(steps - 1, steps, pitch=w_pitch, profile=roof.profile)
+    return max(1, y_off + (1 if rk == "double_step" else 0) + 1)
+
+
+def evaluate_building_facades(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    *,
+    block_index: BlockIndex | None = None,
+) -> BuildingFacadeEvaluation:
+    """建物の各立面・複合屋根・ドーマー・破風・同一層混色・非対称小物を分離評価する。
+
+    - (a) 実開口率: 実外周壁セルから立面全体および階別上限を分離評価
+    - (b) 部位間 OKLab 明度差 ``|ΔL|`` / 知覚差 ``ΔE``: 全階の壁材とトリム/柱/扉/屋根を評価
+    - (c) 同一ロール・同一混色層（階別・部位別）内の ``validate_layer_group_mixing`` 検査
+    - (d) 非対称ワンポイント装飾のクリアランス・支持整合、破風実配置、および過大ドーマー検出
+    """
+    index = block_index if block_index is not None else representative_block_index()
+    spec = (
+        building.composition
+        if (building.composition is not None and building.composition.enabled)
+        else CompositionSpec(enabled=True)
+    )
+    notices: list[CompileNotice] = []
+    b_prefix = f"{building.source_id}."
+    sorted_stories = tuple(sorted(building.stories, key=lambda s: len(s.source_id), reverse=True))
+
+    roof = building.roof
+    gable_faces: tuple[str, ...] = ()
+    bargeboard_part_sids: set[str] = set()
+    dormer_sids: tuple[str, ...] = ()
+    if roof is not None:
+        gable_faces = ("west", "east") if roof.axis == "x" else ("north", "south")
+        bargeboard_part_sids = {
+            rp.source_id for rp in roof.parts if rp.part_type == "eave.backed_bargeboard"
+        }
+        dormer_sids = tuple(
+            f"{roof.source_id}.{d.get('dormerId', f'dormer_{idx}')}"
+            for idx, d in enumerate(roof.dormers, start=1)
+        )
+
+    # --- ボリューム 1 パス走査: 階別・部位別混色層収集 + 破風実配置/小物セル/母屋屋根最高点 ---
+    bargeboard_faces: set[str] = set()
+    blocks_by_layer: dict[str, list[str]] = {}
+    prop_cells: list[tuple[Vec3, BlockState, str]] = []
+    main_roof_peak: int | None = None
+    roof_exact = roof.source_id if roof is not None else None
+    roof_prefix = f"{roof.source_id}." if roof is not None else None
+
+    for pos, state in volume:
+        sid = volume.source_id_at(pos)
+        if sid is None or (sid != building.source_id and not sid.startswith(b_prefix)):
+            continue
+        if state.id in _FACADE_AIR_IDS:
+            continue
+
+        # 破風の実配置セルを確認（IR 宣言のみでは検出済みと扱わない）
+        if ".bargeboard" in sid or sid in bargeboard_part_sids:
+            inferred = _infer_face_for_pos(building, pos)
+            if inferred is not None:
+                bargeboard_faces.add(inferred)
+            elif gable_faces:
+                bargeboard_faces.update(gable_faces)
+
+        # ドーマー自身を除外した母屋屋根の実測最高点
+        if roof_exact is not None and (sid == roof_exact or (roof_prefix is not None and sid.startswith(roof_prefix))):
+            is_dormer_cell = ".dormer" in sid or any(
+                sid == d_sid or sid.startswith(f"{d_sid}.") for d_sid in dormer_sids
+            )
+            if not is_dormer_cell and ".finial" not in sid:
+                if main_roof_peak is None or pos.y > main_roof_peak:
+                    main_roof_peak = pos.y
+
+        if (
+            "wall_lantern" in sid
+            or "planter_box" in sid
+            or state.id in ("minecraft:lantern", "minecraft:soul_lantern")
+        ):
+            prop_cells.append((pos, state, sid))
+
+        attr = volume.attributes(pos)
+        role = attr.role
+        if role is None and ".walls." in sid:
+            role = "wall"
+        if role is None:
+            continue
+
+        # 階別・部位別の混色層キーへ正規化（複合屋根の実ロール群を含む）
+        layer_key: str | None = None
+        if role in _ROOF_SURFACE_ROLES:
+            if (
+                ".ridge" in sid
+                or ".dormer" in sid
+                or ".bargeboard" in sid
+                or ".finial" in sid
+                or ".decor." in sid
+                or state.id.endswith(("_log", "_wood", "_fence", "_wall"))
+            ):
+                continue
+            layer_key = "roof"
+        elif role in _ROOF_BACKING_ROLES:
+            if ".dormer" in sid or ".decor." in sid:
+                continue
+            layer_key = "roof_backing"
+        elif role in ("wall", "floor"):
+            if ".decor." in sid:
+                continue
+            story_id: str | None = None
+            for st in sorted_stories:
+                if sid == st.source_id or sid.startswith(f"{st.source_id}."):
+                    story_id = st.id
+                    break
+            layer_key = f"{story_id}.{role}" if story_id is not None else role
+        elif role in ("gable_wall", "foundation"):
+            if ".decor." in sid:
+                continue
+            layer_key = role
+
+        if layer_key is None:
+            continue
+        full_id = _resolve_full_layer_block_id(state.id, index)
+        if full_id is not None:
+            blocks_by_layer.setdefault(layer_key, []).append(full_id)
+
+    # --- (d-1) 非対称ワンポイント装飾のクリアランス・支持整合 ---
+    from worldforge.model.vec import AABB as _AABB
+
+    protected_boxes: list[_AABB] = []
+    if building.facing in CARDINAL_HOSTS:
+        front = building.entry_anchor + DIRECTIONS[building.facing]
+        protected_boxes.append(_AABB.of(building.entry_anchor, building.entry_anchor + Vec3(0, 1, 0)))
+        protected_boxes.append(_AABB.of(front, front + Vec3(0, 1, 0)))
+    for story in building.stories:
+        for part in story.parts:
+            for cl in part.clearances:
+                protected_boxes.append(cl.bounds)
+    if roof is not None:
+        for rpart in roof.parts:
+            for cl in rpart.clearances:
+                protected_boxes.append(cl.bounds)
+
+    prop_positions: set[Vec3] = {pos for pos, _, _ in prop_cells}
+    asymmetric_ok_by_face: dict[str, bool] = {f: True for f in CARDINAL_HOSTS}
+    asymmetric_props_ok = True
+
+    def _has_non_prop_support(p: Vec3, dirs: tuple[Vec3, ...]) -> bool:
+        for delta in dirs:
+            nbr_pos = p + delta
+            if nbr_pos in prop_positions:
+                continue
+            if _is_facade_solid_support(volume.get(nbr_pos)):
+                return True
+        return False
+
+    for pos, state, sid in prop_cells:
+        face = _infer_face_for_pos(building, pos)
+        # クリアランス侵入チェック
+        if any(box.contains(pos) for box in protected_boxes):
+            asymmetric_props_ok = False
+            if face is not None:
+                asymmetric_ok_by_face[face] = False
+            notices.append(
+                CompileNotice(
+                    code="FACADE_ASYMMETRIC_PROP_INVALID",
+                    source_id=sid,
+                    message=f"小物 {sid} ({pos}) が開口・玄関クリアランスへ侵入しています。",
+                )
+            )
+            continue
+
+        # 支持整合チェック（隣接小物同士の相互支持は不可、壁側/床側/天井側の非小物構造ブロック接触を確認）
+        name = state.id.partition(":")[2]
+        attach_dirs: list[Vec3] = [Vec3(0, -1, 0)]
+        if face in CARDINAL_HOSTS:
+            attach_dirs.append(-DIRECTIONS[face])
+        else:
+            attach_dirs.extend(DIRECTIONS[h] for h in CARDINAL_HOSTS)
+
+        if name in ("lantern", "soul_lantern") and state.get("hanging") == "true":
+            above_pos = pos + Vec3(0, 1, 0)
+            above_st = volume.get(above_pos)
+            if not _is_facade_solid_support(above_st):
+                supported = False
+            elif above_pos in prop_positions:
+                # 直上が小物ブラケットなら、ブラケットが壁側・天井側の非小物構造ブロックに支持されていること
+                supported = _has_non_prop_support(above_pos, (*attach_dirs, Vec3(0, 1, 0)))
+            else:
+                supported = True
+        else:
+            # 同一小物ユニット内の他セルを経由して非小物構造ブロック（壁側/床側）へ到達可能か確認
+            if _has_non_prop_support(pos, tuple(attach_dirs)):
+                supported = True
+            else:
+                unit_cells = [p for p, _, s in prop_cells if s == sid]
+                visited = {pos}
+                queue = [pos]
+                supported = False
+                while queue:
+                    cur = queue.pop()
+                    if _has_non_prop_support(cur, tuple(attach_dirs)):
+                        supported = True
+                        break
+                    for delta in DIRECTIONS.values():
+                        nxt = cur + delta
+                        if nxt not in visited and nxt in unit_cells:
+                            visited.add(nxt)
+                            queue.append(nxt)
+
+        if not supported:
+            asymmetric_props_ok = False
+            if face is not None:
+                asymmetric_ok_by_face[face] = False
+            notices.append(
+                CompileNotice(
+                    code="FACADE_ASYMMETRIC_PROP_INVALID",
+                    source_id=sid,
+                    message=f"小物 {sid} ({pos}) に有効な非小物構造支持がありません。",
+                )
+            )
+
+    # --- (a) 各立面の実開口率（実外周壁セル基準、立面全体と階別上限を分離） ---
+    straight_cols = _building_straight_wall_columns(building)
+    elevations: list[FacadeElevationReport] = []
+    for face in CARDINAL_HOSTS:
+        cols = straight_cols[face]
+        total_wall_area = 0
+        total_opening_area = 0
+        max_story_ratio = 0.0
+        exceeded_story: tuple[str, float] | None = None
+
+        for story in building.stories:
+            wall_h = max(1, story.height - 1)
+            story_wall_area = len(cols) * wall_h
+            if story_wall_area <= 0:
+                continue
+            total_wall_area += story_wall_area
+
+            story_open = 0
+            for x, z in cols:
+                for y in range(story.base_y + 1, story.base_y + story.height):
+                    if _is_opening_cell(volume.get(Vec3(x, y, z))):
+                        story_open += 1
+            total_opening_area += story_open
+            story_ratio = story_open / story_wall_area
+            if story_ratio > max_story_ratio:
+                max_story_ratio = story_ratio
+                if story_ratio > spec.max_opening_ratio + 1e-9:
+                    exceeded_story = (story.id, story_ratio)
+
+        overall_ratio = total_opening_area / max(1, total_wall_area)
+        ratio_ok = (
+            overall_ratio <= spec.max_opening_ratio + 1e-9
+            and max_story_ratio <= spec.max_opening_ratio + 1e-9
+        )
+        if not ratio_ok:
+            detail = (
+                f"全体={overall_ratio:.2f}"
+                if exceeded_story is None
+                else f"全体={overall_ratio:.2f}, {exceeded_story[0]}階={exceeded_story[1]:.2f}"
+            )
+            notices.append(
+                CompileNotice(
+                    code="FACADE_OPENING_RATIO_EXCEEDED",
+                    source_id=f"{building.source_id}.facade.{face}",
+                    message=(
+                        f"{face} 面の実開口率 ({detail}) が上限 {spec.max_opening_ratio:.2f} を超過しています。"
+                    ),
+                )
+            )
+        elevations.append(
+            FacadeElevationReport(
+                face=face,
+                wall_area=total_wall_area,
+                opening_area=total_opening_area,
+                opening_ratio=overall_ratio,
+                opening_ratio_ok=ratio_ok,
+                has_bargeboard=face in bargeboard_faces,
+                asymmetric_props_ok=asymmetric_ok_by_face[face],
+                max_story_opening_ratio=max_story_ratio,
+            )
+        )
+
+    # --- (b) 部位間 OKLab 明度対比 |ΔL| / ΔE（全階の有効 wall roles を評価） ---
+    contrast_reports: list[FacadeContrastPairReport] = []
+    seen_contrast_keys: set[tuple[str | None, str, str]] = set()
+    stories_for_contrast = building.stories if building.stories else ()
+    for s_idx, story in enumerate(stories_for_contrast):
+        story_roles: dict[str, str] = dict(building.roles)
+        story_roles.update(story.roles)
+        story_roof_roles: dict[str, str] = dict(story_roles)
+        if roof is not None:
+            story_roof_roles.update(roof.roles)
+        is_top_story = s_idx == len(stories_for_contrast) - 1
+
+        for role_a, role_b in _FACADE_CONTRAST_PAIRS:
+            if role_a == "gable_wall" and not is_top_story:
+                continue
+            scope_id: str | None = None if role_a == "gable_wall" else story.id
+            dedup_key = (scope_id, role_a, role_b)
+            if dedup_key in seen_contrast_keys:
+                continue
+            seen_contrast_keys.add(dedup_key)
+
+            role_map = story_roof_roles if (role_a == "gable_wall" or role_b == "roof_stairs") else story_roles
+            raw_a = role_map.get(role_a)
+            raw_b = role_map.get(role_b)
+            if not raw_a or not raw_b:
+                continue
+            raw_a = role_map.get(raw_a, raw_a)
+            raw_b = role_map.get(raw_b, raw_b)
+            id_a = _normalize_id(raw_a)
+            id_b = _normalize_id(raw_b)
+            info_a = _resolve_block_oklab_and_shape(id_a, index)
+            info_b = _resolve_block_oklab_and_shape(id_b, index)
+            if info_a is None or info_b is None:
+                continue
+            lab_a, _ = info_a
+            lab_b, _ = info_b
+            dl = abs(lab_a[0] - lab_b[0])
+            de = oklab_distance(lab_a, lab_b)
+            ok = not (dl < spec.min_delta_l and de < spec.min_delta_e)
+            contrast_reports.append(
+                FacadeContrastPairReport(
+                    role_a=role_a,
+                    role_b=role_b,
+                    block_a=id_a,
+                    block_b=id_b,
+                    delta_l=dl,
+                    delta_e=de,
+                    ok=ok,
+                    story_id=scope_id,
+                )
+            )
+            if not ok:
+                scope_label = f"({scope_id}) " if scope_id is not None else ""
+                notices.append(
+                    CompileNotice(
+                        code="FACADE_LOW_CONTRAST",
+                        source_id=(
+                            f"{story.source_id}.roles.{role_b}"
+                            if scope_id is not None
+                            else f"{building.source_id}.roles.{role_b}"
+                        ),
+                        message=(
+                            f"{scope_label}部位 {role_a} ({id_a}) と {role_b} ({id_b}) の明度・知覚対比が不足しています "
+                            f"(|ΔL|={dl:.3f} < {spec.min_delta_l:.2f}, ΔE={de:.3f} < {spec.min_delta_e:.2f})。"
+                        ),
+                    )
+                )
+
+    # --- (c) 同一ロール・同一混色層（階別・部位別）内の validate_layer_group_mixing ---
+    role_mixing_reports: list[RoleLayerMixingSummary] = []
+    for layer_key in sorted(blocks_by_layer):
+        raw_ids = blocks_by_layer[layer_key]
+        if not raw_ids:
+            continue
+        report = validate_layer_group_mixing(raw_ids, index)
+        incompat = tuple(
+            (p.block_a, p.block_b, p.reasons) for p in report.incompatible_pairs
+        )
+        summary = RoleLayerMixingSummary(
+            role=layer_key,
+            block_ids=report.block_ids,
+            compatible=report.compatible,
+            min_score=report.min_score,
+            incompatible_pairs=incompat,
+        )
+        role_mixing_reports.append(summary)
+        if not report.compatible:
+            pair_desc = ", ".join(
+                f"{a}x{b}({'/'.join(reasons)})" for a, b, reasons in incompat
+            )
+            notices.append(
+                CompileNotice(
+                    code="FACADE_LAYER_MIXING_INCOMPATIBLE",
+                    source_id=f"{building.source_id}.layer.{layer_key}",
+                    message=(
+                        f"同一混色層 {layer_key!r} 内に異加工度または不適合ブロックが混在しています: {pair_desc}"
+                    ),
+                )
+            )
+
+    # --- (d-2) 過大ドーマー（ドーマー自身除外の母屋高さ・ホスト wing 幅基準） ---
+    dormers_ok = True
+    if roof is not None and roof.dormers:
+        wings = building_wings(building)
+        default_oh = recommended_roof_overhang(building)
+        actual_main_rise = (
+            max(1, main_roof_peak - roof.base_y + 1) if main_roof_peak is not None else None
+        )
+
+        for idx, d in enumerate(roof.dormers, start=1):
+            d_id = str(d.get("dormerId", f"dormer_{idx}"))
+            d_face = str(d.get("face", "south"))
+            d_center_u = int(d.get("centerU", 0))
+            d_front = int(d["frontCoord"]) if d.get("frontCoord") is not None else None
+            d_width = int(d.get("width", 3))
+            d_win_h = int(d.get("windowHeight", 2))
+
+            host_wing = _resolve_dormer_host_wing(wings, d_face, d_center_u, d_front)
+            face_span = host_wing.width if d_face in ("north", "south") else host_wing.depth
+            wing_rise = _resolve_wing_roof_rise(host_wing, roof, default_oh)
+            eff_rise = min(actual_main_rise, wing_rise) if actual_main_rise is not None else wing_rise
+
+            if d_width > face_span * 0.5 or (d_win_h + 2) > eff_rise:
+                dormers_ok = False
+                notices.append(
+                    CompileNotice(
+                        code="FACADE_DORMER_OVERSIZED",
+                        source_id=f"{roof.source_id}.{d_id}",
+                        message=(
+                            f"ドーマー {d_id}（幅 {d_width}, 窓高 {d_win_h}）が"
+                            f"ホスト屋根（翼幅 {face_span}, 母屋立上り {eff_rise}）に対して過大です。"
+                        ),
+                    )
+                )
+
+    passed = (
+        all(e.opening_ratio_ok for e in elevations)
+        and all(c.ok for c in contrast_reports)
+        and all(m.compatible for m in role_mixing_reports)
+        and dormers_ok
+        and asymmetric_props_ok
+    )
+    return BuildingFacadeEvaluation(
+        building_id=building.id,
+        passed=passed,
+        elevations=tuple(elevations),
+        contrast_reports=tuple(contrast_reports),
+        role_mixing_reports=tuple(role_mixing_reports),
+        roof_type=roof.roof_type if roof is not None else None,
+        dormers_ok=dormers_ok,
+        bargeboard_detected=bool(bargeboard_faces),
+        asymmetric_props_ok=asymmetric_props_ok,
+        notices=tuple(notices),
+    )

@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
+from worldforge.ir.palette_resolver import PaletteIntent
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import Transform
@@ -521,6 +522,7 @@ class NormalizedBuilding:
     decoration_density: float | None = None
     defs: dict[str, dict[str, Any]] = field(default_factory=dict)
     ops: tuple[dict[str, Any], ...] = ()
+    palette: PaletteIntent | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -549,6 +551,8 @@ class NormalizedBuilding:
             result["defs"] = {str(k): copy.deepcopy(v) for k, v in self.defs.items()}
         if self.ops:
             result["ops"] = [copy.deepcopy(op) for op in self.ops]
+        if self.palette is not None:
+            result["palette"] = self.palette.to_dict()
         return result
 
     @classmethod
@@ -564,6 +568,14 @@ class NormalizedBuilding:
             {str(k): copy.deepcopy(dict(v)) for k, v in raw_defs.items()}
             if isinstance(raw_defs, Mapping)
             else {}
+        )
+        raw_palette = data.get("palette")
+        palette = (
+            raw_palette
+            if isinstance(raw_palette, PaletteIntent)
+            else PaletteIntent.from_dict(raw_palette)
+            if isinstance(raw_palette, Mapping)
+            else None
         )
         return cls(
             id=str(data["id"]),
@@ -601,6 +613,7 @@ class NormalizedBuilding:
             decoration_density=float(raw_dd) if raw_dd is not None else None,
             defs=defs,
             ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
+            palette=palette,
         )
 
 
@@ -619,6 +632,7 @@ class NormalizedIR:
     weathering: dict[str, Any] | None = None
     decoration_density: float | None = None
     defs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    palette: PaletteIntent | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -642,6 +656,8 @@ class NormalizedIR:
             result["decorationDensity"] = self.decoration_density
         if self.defs:
             result["defs"] = {str(k): copy.deepcopy(v) for k, v in self.defs.items()}
+        if self.palette is not None:
+            result["palette"] = self.palette.to_dict()
         return result
 
     @classmethod
@@ -663,6 +679,14 @@ class NormalizedIR:
             if isinstance(raw_defs, Mapping)
             else {}
         )
+        raw_palette = data.get("palette")
+        palette = (
+            raw_palette
+            if isinstance(raw_palette, PaletteIntent)
+            else PaletteIntent.from_dict(raw_palette)
+            if isinstance(raw_palette, Mapping)
+            else None
+        )
         return cls(
             ir_version=str(data.get("irVersion", NORMALIZED_IR_VERSION)),
             style=str(data["style"]),
@@ -675,6 +699,7 @@ class NormalizedIR:
             weathering=weathering,
             decoration_density=float(raw_dd) if raw_dd is not None else None,
             defs=defs,
+            palette=palette,
         )
 
 
