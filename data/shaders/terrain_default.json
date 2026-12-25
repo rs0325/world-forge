@@ -1,0 +1,86 @@
+{
+  "name": "terrain_default",
+  "version": 1,
+  "description": "温帯丘陵・岩山・渓谷・海岸向けの傾斜・高度連動地層シェーダ標準プリセット（MC 26.4.1 バニラ専用）",
+  "noise": {
+    "wavelength": 10.0,
+    "octaves": 2,
+    "persistence": 0.5,
+    "lacunarity": 2.0,
+    "strata_wavelength": 12.0,
+    "strata_warp_amplitude": 2.5,
+    "band_thickness": 4.0
+  },
+  "thresholds": {
+    "gentle_slope_max": 0.65,
+    "steep_slope_min": 1.35,
+    "shoreline_margin": 2,
+    "alpine_rock_ratio": 0.62,
+    "snow_line_ratio": 0.78,
+    "subsoil_depth": 3,
+    "deep_strata_height": 6
+  },
+  "materials": {
+    "bedrock": "minecraft:bedrock",
+    "water": "minecraft:water",
+    "gentle_surface": [
+      ["minecraft:grass_block", 1.0]
+    ],
+    "subsoil": [
+      ["minecraft:dirt", 0.82],
+      ["minecraft:coarse_dirt", 0.18]
+    ],
+    "moderate_surface": [
+      ["minecraft:coarse_dirt", 0.34],
+      ["minecraft:stone", 0.28],
+      ["minecraft:andesite", 0.22],
+      ["minecraft:gravel", 0.16]
+    ],
+    "cliff_bands": [
+      [
+        ["minecraft:stone", 0.40],
+        ["minecraft:andesite", 0.26],
+        ["minecraft:tuff", 0.20],
+        ["minecraft:cobblestone", 0.14]
+      ],
+      [
+        ["minecraft:andesite", 0.34],
+        ["minecraft:stone", 0.30],
+        ["minecraft:tuff", 0.22],
+        ["minecraft:cobblestone", 0.14]
+      ],
+      [
+        ["minecraft:tuff", 0.30],
+        ["minecraft:stone", 0.34],
+        ["minecraft:andesite", 0.22],
+        ["minecraft:cobblestone", 0.14]
+      ]
+    ],
+    "deep_strata": [
+      ["minecraft:deepslate", 0.54],
+      ["minecraft:tuff", 0.26],
+      ["minecraft:stone", 0.20]
+    ],
+    "shore_surface": [
+      ["minecraft:sand", 0.44],
+      ["minecraft:gravel", 0.36],
+      ["minecraft:mud", 0.20]
+    ],
+    "underwater_bed": [
+      ["minecraft:gravel", 0.46],
+      ["minecraft:sand", 0.34],
+      ["minecraft:clay", 0.20]
+    ],
+    "alpine_surface": [
+      ["minecraft:stone", 0.38],
+      ["minecraft:andesite", 0.30],
+      ["minecraft:cobblestone", 0.18],
+      ["minecraft:calcite", 0.14]
+    ],
+    "snow_surface": [
+      ["minecraft:snow_block", 0.72],
+      ["minecraft:calcite", 0.16],
+      ["minecraft:stone", 0.12]
+    ]
+  }
+}
