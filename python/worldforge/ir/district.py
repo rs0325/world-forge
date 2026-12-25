@@ -32,7 +32,7 @@ from worldforge.ir.compound_roof import (
     wing_footprint,
 )
 from worldforge.ir.parts import resolve_role_block
-from worldforge.ir.schema import ClearanceReservation
+from worldforge.ir.schema import ClearanceReservation, CompileResult
 from worldforge.ir.vertical_support import supported_climbers
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -565,22 +565,22 @@ def _building_roles_from_palette(
     return {**overrides, **roles} if enforce_palette else {**roles, **overrides}
 
 
-def _compile_authoring_plot(
+def prepare_plot_authoring_ir(
     plot: PlotSpec,
     *,
     base_y: int,
-    prefix: str,
     palette: Mapping[str, str],
     enforce_palette: bool,
-    physical_shapes: Mapping[str, BlockPhysicalShape],
-) -> tuple[BlockVolume, CompiledDistrictBuilding]:
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """区画用 Authoring IR へ座標・向き・共通パレットを注入して正規化前辞書と適用ロールを返す。"""
     spec = plot.building
     assert spec.authoring_ir is not None
     ir_copy = copy.deepcopy(dict(spec.authoring_ir))
     palette_roles = _building_roles_from_palette(palette, spec.role_overrides, enforce_palette)
 
-    # 街区共通パレットを最上位 roles へ注入し、enforce_palette=True なら棟単位にも統制適用
-    existing_top_roles = dict(ir_copy.get("roles", {})) if isinstance(ir_copy.get("roles"), Mapping) else {}
+    existing_top_roles = (
+        dict(ir_copy.get("roles", {})) if isinstance(ir_copy.get("roles"), Mapping) else {}
+    )
     if enforce_palette:
         merged_top = {**existing_top_roles, **palette_roles}
     else:
@@ -605,28 +605,36 @@ def _compile_authoring_plot(
                     for item in (scope, *scope.get("parts", ())):
                         item["roles"] = {**(item.get("roles") or {}), **palette_roles}
 
-    compiled = compile_authoring_ir(
-        ir_copy,
-        physical_shapes=physical_shapes,
-        target_stage=spec.target_stage,
-    )
+    return ir_copy, palette_roles
 
+
+def finalize_compiled_authoring_plot(
+    compiled: CompileResult,
+    plot: PlotSpec,
+    *,
+    base_y: int,
+    prefix: str,
+    applied_roles: Mapping[str, str],
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    fallback_entry_anchor: Vec3 | None = None,
+) -> tuple[BlockVolume, CompiledDistrictBuilding]:
+    """コンパイル済み Authoring IR 棟へ垂直移動・階層 ``sourceId``・メタデータを確定付与する。"""
+    spec = plot.building
     va_targets = _apply_vertical_access(
         compiled.volume,
         spec.vertical_access,
         plot_origin=plot.origin,
         base_y=base_y,
         prefix=prefix,
-        roles=palette_roles,
+        roles=applied_roles,
         physical_shapes=physical_shapes,
     )
 
-    # 全セルへ階層的 sourceId プレフィックスを付与した独立ボリュームを生成
     remapped_vol = BlockVolume()
     occupied: set[Vec3] = set()
     footprint_pts: list[Vec3] = []
     for pos, state in compiled.volume:
-        if state.id == "minecraft:air":
+        if state.id.partition(":")[2] in ("air", "cave_air", "void_air"):
             continue
         orig_sid = compiled.volume.source_id_at(pos)
         new_sid = (
@@ -647,7 +655,7 @@ def _compile_authoring_plot(
     assert envelope_bounds is not None
     footprint_bounds = AABB.from_points(footprint_pts) if footprint_pts else envelope_bounds
 
-    entry_anchor = spec.entry_anchor_override or compiled.entry_anchor
+    entry_anchor = spec.entry_anchor_override or compiled.entry_anchor or fallback_entry_anchor
     if entry_anchor is None:
         entry_anchor = Vec3(
             plot.origin[0] + plot.size[0] // 2,
@@ -655,7 +663,6 @@ def _compile_authoring_plot(
             plot.origin[1] + plot.size[1] - 1,
         )
 
-    # 上階ターゲット（base_y + 1 より上の階床 + vertical_access ターゲット + extra_targets）
     upper_targets: list[Vec3] = [
         t for t in compiled.traversal_targets if t.y > base_y + 1
     ]
@@ -697,9 +704,39 @@ def _compile_authoring_plot(
         all_targets=tuple(all_targets_list),
         structural_source_ids=remapped_structural,
         clearances=remapped_clearances,
-        applied_roles=palette_roles,
+        applied_roles=dict(applied_roles),
     )
     return remapped_vol, meta
+
+
+def _compile_authoring_plot(
+    plot: PlotSpec,
+    *,
+    base_y: int,
+    prefix: str,
+    palette: Mapping[str, str],
+    enforce_palette: bool,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+) -> tuple[BlockVolume, CompiledDistrictBuilding]:
+    ir_copy, palette_roles = prepare_plot_authoring_ir(
+        plot,
+        base_y=base_y,
+        palette=palette,
+        enforce_palette=enforce_palette,
+    )
+    compiled = compile_authoring_ir(
+        ir_copy,
+        physical_shapes=physical_shapes,
+        target_stage=plot.building.target_stage,
+    )
+    return finalize_compiled_authoring_plot(
+        compiled,
+        plot,
+        base_y=base_y,
+        prefix=prefix,
+        applied_roles=palette_roles,
+        physical_shapes=physical_shapes,
+    )
 
 
 def _compile_compound_plot(

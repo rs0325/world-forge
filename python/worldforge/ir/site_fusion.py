@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 
+from worldforge.blockdata.geometry import contact_pixels
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import (
     BlockPhysicalShape,
@@ -88,15 +89,17 @@ _FUSION_CODE_ORDER: dict[str, int] = {
     "ARTIFICIAL_CLIFF_SEAM": 1,
     "RETAINING_WALL_GAP": 2,
     "STILT_PIER_UNGROUNDED": 3,
-    "BUILDING_OVERLAP": 4,
-    "SETBACK_VIOLATION": 5,
-    "FUSION_ROAD_CLEARANCE_INTRUSION": 6,
-    "FUSION_ROAD_UNREACHABLE": 7,
-    "UNGROUNDED_COMPONENT": 8,
-    "EDGE_OR_POINT_ONLY_CONTACT": 9,
-    "CLEARANCE_INTRUSION": 10,
-    "FORBIDDEN_BLOCK_POLICY": 11,
-    "VANILLA_SURVIVAL_VIOLATION": 12,
+    "BRIDGE_PIER_UNGROUNDED": 4,
+    "BUILDING_OVERLAP": 5,
+    "BUILDING_CELL_CORRUPTED": 6,
+    "SETBACK_VIOLATION": 7,
+    "FUSION_ROAD_CLEARANCE_INTRUSION": 8,
+    "FUSION_ROAD_UNREACHABLE": 9,
+    "UNGROUNDED_COMPONENT": 10,
+    "EDGE_OR_POINT_ONLY_CONTACT": 11,
+    "CLEARANCE_INTRUSION": 12,
+    "FORBIDDEN_BLOCK_POLICY": 13,
+    "VANILLA_SURVIVAL_VIOLATION": 14,
 }
 
 
@@ -291,6 +294,7 @@ def compile_terrain_district_fusion(
             stilt_spacing=placement.stilt_spacing,
             enable_vegetation=placement.enable_vegetation,
             seed=spec.seed + idx * 97,
+            protected_positions=all_building_occupied,
         )
         work_vol = grading_res.volume
         current_hmap = grading_res.heightmap.copy()
@@ -464,16 +468,136 @@ def compile_terrain_district_fusion(
     )
 
 
+def _detect_building_cell_integrity(
+    result: SiteFusionResult,
+) -> list[ViolationItem]:
+    """最終統合 ``Volume`` 上に各棟の期待占有セルと所有元 ``sourceId`` が欠損なく残っているか照合する。"""
+    vol = result.volume
+    violations: list[ViolationItem] = []
+    for idx, rec in enumerate(result.buildings, start=1):
+        corrupted: list[Vec3] = []
+        for pos, expected_state in rec.building_volume:
+            if expected_state.id.partition(":")[2] in _AIR_NAMES:
+                continue
+            expected_sid = rec.building_volume.source_id_at(pos)
+            actual_state = vol.get(pos)
+            actual_sid = vol.source_id_at(pos)
+            if (
+                actual_state is None
+                or actual_state.id.partition(":")[2] in _AIR_NAMES
+                or actual_state.id != expected_state.id
+                or actual_sid != expected_sid
+            ):
+                corrupted.append(pos)
+        if corrupted:
+            ordered = tuple(sorted(set(corrupted), key=lambda p: (p.y, p.z, p.x)))
+            bounds = AABB.from_points(ordered)
+            assert bounds is not None
+            violations.append(
+                ViolationItem(
+                    violation_id=f"building_cell_corrupted_{idx}",
+                    badge=f"V{idx}",
+                    code="BUILDING_CELL_CORRUPTED",
+                    severity="error",
+                    source_id=rec.building.source_id_prefix,
+                    bounds=bounds,
+                    cells=ordered,
+                    message=(
+                        f"区画 {rec.plot_id!r} ({rec.building_id}) の期待占有セルのうち "
+                        f"{len(ordered)} 箇所が最終統合 Volume 上で欠損または他要素に上書きされています。"
+                    ),
+                )
+            )
+    return violations
+
+
+def _detect_bridge_pier_ungrounded(
+    result: SiteFusionResult,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
+) -> list[ViolationItem]:
+    """計画済み全橋脚列が河床の堅固な自然地盤まで鉛直連続接地していることを個別検証する。"""
+    rn = result.road_network
+    vol = result.volume
+    surf = result.natural_surface
+
+    columns: list[tuple[int, int, int]] = list(rn.bridge_pier_columns)
+    if not columns and rn.bridge_pier_cells:
+        by_xz: dict[tuple[int, int], int] = {}
+        for p in rn.bridge_pier_cells:
+            by_xz[(p.x, p.z)] = max(by_xz.get((p.x, p.z), p.y), p.y + 1)
+        columns = [(x, z, deck_y) for (x, z), deck_y in sorted(by_xz.items())]
+
+    if not columns:
+        return []
+
+    bad_cells: set[Vec3] = set()
+    for x, z, deck_y in columns:
+        if not surf.contains_xz(x, z):
+            continue
+        nat_y = surf.height_at(x, z)
+        if deck_y - 1 < nat_y:
+            continue
+        # 河床の自然地盤自体が上面堅固であること
+        bed_pos = Vec3(x, nat_y, z)
+        bed_state = vol.get(bed_pos)
+        if not is_structural_solid_block(bed_state, physical_shapes=physical_shapes):
+            bad_cells.add(bed_pos)
+            continue
+        # nat_y .. deck_y - 1 まで鉛直連続に上面堅固かつ面接触していること
+        for y in range(nat_y + 1, deck_y):
+            p = Vec3(x, y, z)
+            cur_st = vol.get(p)
+            below_st = vol.get(Vec3(x, y - 1, z))
+            if (
+                not is_structural_solid_block(cur_st, physical_shapes=physical_shapes)
+                or not is_structural_solid_block(below_st, physical_shapes=physical_shapes)
+                or contact_pixels(shape_cache.get(below_st), "up", shape_cache.get(cur_st)) <= 0
+            ):
+                bad_cells.add(p)
+                break
+
+    if not bad_cells:
+        return []
+
+    ordered = tuple(sorted(bad_cells, key=lambda p: (p.y, p.z, p.x)))
+    bounds = AABB.from_points(ordered)
+    assert bounds is not None
+    bridge_sid = next((s for s in sorted(rn.source_ids) if ".bridge" in s), "site.road.bridge")
+    return [
+        ViolationItem(
+            violation_id="bridge_pier_ungrounded_1",
+            badge="V1",
+            code="BRIDGE_PIER_UNGROUNDED",
+            severity="error",
+            source_id=bridge_sid,
+            bounds=bounds,
+            cells=ordered,
+            message=(
+                f"橋脚列が河床の堅固な自然地盤まで鉛直連続接地していない箇所が "
+                f"{len(ordered)} 箇所検出されました。"
+            ),
+        )
+    ]
+
+
 def _detect_fusion_road_unreachable(
     result: SiteFusionResult,
     *,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     allow_vertical_movement: bool = True,
 ) -> list[ViolationItem]:
-    """街区道路起点から橋・アプローチ階段経由で全棟 entryAnchor および上階ターゲットへの到達性を検証する。"""
+    """街区道路起点から橋・アプローチ階段経由で全棟 entryAnchor および上階ターゲットへの到達性を検証する。
+
+    全体 Volume 到達性に加え、生成した街路・橋・アプローチ階段・各棟接続面上での連続到達も検証し、
+    橋・道路破断時の自然地形迂回によるすり抜けを防止する。
+    """
     target_owner: dict[Vec3, tuple[FusedBuildingRecord, str]] = {}
     ordered_targets: list[Vec3] = []
+    entry_targets: list[Vec3] = []
     for rec in result.buildings:
+        entry_targets.append(rec.building.entry_anchor)
         for tgt in rec.building.all_targets:
             if tgt not in target_owner:
                 role = "entryAnchor" if tgt == rec.building.entry_anchor else "上階/室内ターゲット"
@@ -490,10 +614,13 @@ def _detect_fusion_road_unreachable(
         physical_shapes=physical_shapes,
         allow_vertical_movement=allow_vertical_movement,
     )
+    reported_targets: set[Vec3] = set()
     violations: list[ViolationItem] = []
-    for idx, item in enumerate(raw, start=1):
+    for item in raw:
         tgt = item.cells[0]
+        reported_targets.add(tgt)
         owner = target_owner.get(tgt)
+        idx = len(violations) + 1
         if owner is not None:
             rec, role = owner
             sid = item.source_id or rec.building.source_id_prefix
@@ -516,6 +643,69 @@ def _detect_fusion_road_unreachable(
                 message=msg,
             )
         )
+
+    # 生成した街路・橋・アプローチ階段・各棟接続面のみを抽出した回廊 Volume 上での連続到達検証
+    rn = result.road_network
+    corridor_xz: set[tuple[int, int]] = {
+        (p.x, p.z)
+        for p in (*rn.paving_cells, *rn.stair_cells, *rn.bridge_cells)
+    }
+    for seg in rn.segments:
+        corridor_xz.update((p.x, p.z) for p in seg.curb_cells)
+    corridor_xz.add((result.road_origin.x, result.road_origin.z))
+    for rec in result.buildings:
+        corridor_xz.add(rec.approach_goal_xz)
+        corridor_xz.update((p.x, p.z) for p in rec.building.occupied_cells)
+
+    corridor_vol = BlockVolume()
+    for pos, state in result.volume:
+        if (pos.x, pos.z) in corridor_xz:
+            corridor_vol.set(
+                pos,
+                state,
+                result.volume.attributes(pos),
+                source_id=result.volume.source_id_at(pos),
+            )
+
+    remaining_entries = [t for t in entry_targets if t not in reported_targets]
+    if remaining_entries:
+        corridor_raw = verify_traversal(
+            corridor_vol,
+            entry_anchor=result.road_origin,
+            targets=remaining_entries,
+            physical_shapes=physical_shapes,
+            allow_vertical_movement=allow_vertical_movement,
+        )
+        for item in corridor_raw:
+            tgt = item.cells[0]
+            if tgt in reported_targets:
+                continue
+            reported_targets.add(tgt)
+            owner = target_owner.get(tgt)
+            idx = len(violations) + 1
+            if owner is not None:
+                rec, role = owner
+                sid = item.source_id or rec.building.source_id_prefix
+                msg = (
+                    f"生成された街路・橋・アプローチ階段上のみで起点 {result.road_origin} から"
+                    f"区画 {rec.plot_id!r} ({rec.building_id}) の {role} {tgt} へ連続到達できません。"
+                )
+            else:
+                sid = item.source_id
+                msg = f"生成街路上で目標座標 {tgt} へ連続到達できません。"
+            violations.append(
+                ViolationItem(
+                    violation_id=f"fusion_road_unreachable_{idx}",
+                    badge=f"V{idx}",
+                    code="FUSION_ROAD_UNREACHABLE",
+                    severity="error",
+                    source_id=sid,
+                    bounds=item.bounds,
+                    cells=item.cells,
+                    message=msg,
+                )
+            )
+
     return violations
 
 
@@ -584,6 +774,7 @@ def verify_terrain_district_fusion(
             natural_heightmap=rec.pre_grading_heightmap,
             building_volume=rec.building_volume,
             max_natural_step=max_natural_step,
+            physical_shapes=physical_shapes,
             build_id=f"{fusion_result.fusion_id}:{rec.plot_id}",
             revision=revision,
             minecraft_version=minecraft_version,
@@ -634,10 +825,20 @@ def verify_terrain_district_fusion(
                 )
             )
 
-    # 2. 棟間実占有セル重複・最小セットバック
+    # 2. 棟間実占有セル重複・最小セットバック＆最終統合 Volume の各棟セル/sourceId 照合
     compiled_buildings = tuple(rec.building for rec in fusion_result.buildings)
     raw_violations.extend(
         detect_building_overlap_and_setback(compiled_buildings, min_setback=min_setback)
+    )
+    raw_violations.extend(_detect_building_cell_integrity(fusion_result))
+
+    # 2b. 計画済み全橋脚列の個別河床接地検証
+    raw_violations.extend(
+        _detect_bridge_pier_ungrounded(
+            fusion_result,
+            physical_shapes=physical_shapes,
+            shape_cache=shape_cache,
+        )
     )
 
     # 3. 道路頭上クリアランス侵入検証

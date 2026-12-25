@@ -22,6 +22,7 @@ from mcp.types import CallToolResult
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import ShotSpec as ContractShotSpec, ViolationReport
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
+from worldforge.ir.grading import deserialize_grading_context
 from worldforge.ir.schema import STAGE_INDEX, STAGES, CompileResult, load_parts_catalog
 from worldforge.mcp.image_contract import (
     RenderedShotArtifact,
@@ -96,6 +97,7 @@ class WorldForgeService:
         *,
         build_id: str,
         revision: int,
+        grading_context: Mapping[str, Any] | None = None,
     ) -> ViolationReport:
         ground_y: int | None = None
         if compile_result.normalized_ir.buildings:
@@ -103,6 +105,15 @@ class WorldForgeService:
         clearances = [
             (c.owner_id, c.kind, c.bounds) for c in compile_result.clearances
         ]
+        grading_result = None
+        natural_heightmap = None
+        grading_max_step = 2
+        if isinstance(grading_context, Mapping):
+            grading_result, natural_heightmap, grading_max_step = deserialize_grading_context(
+                grading_context
+            )
+            if ground_y is None:
+                ground_y = grading_result.building_base_y
         return self.verification_engine.verify(
             compile_result.volume,
             build_id=build_id,
@@ -115,6 +126,10 @@ class WorldForgeService:
             structural_source_ids=compile_result.structural_source_ids,
             entry_anchor=compile_result.entry_anchor,
             traversal_targets=compile_result.traversal_targets or None,
+            grading_result=grading_result,
+            natural_heightmap=natural_heightmap,
+            grading_building_volume=compile_result.volume if grading_result is not None else None,
+            grading_max_natural_step=grading_max_step,
         )
 
     def compose_scene(
@@ -124,6 +139,7 @@ class WorldForgeService:
         *,
         target_stage: str | None = None,
         expected_revision: int | None = None,
+        grading_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """簡潔 Authoring IR をコンパイル・検証し、StateStore へ永続化する。
 
@@ -163,12 +179,29 @@ class WorldForgeService:
             catalog=self._catalog,
             existing_ir=existing_ir,
         )
+        effective_grading_ctx: dict[str, Any] | None = None
+        if grading_context is not None:
+            effective_grading_ctx = dict(grading_context)
+        elif current is not None and isinstance(current.metadata.get("gradingContext"), Mapping):
+            effective_grading_ctx = dict(current.metadata["gradingContext"])
+
         report = self._verify_compile_result(
             compile_result,
             build_id=resolved_build_id,
             revision=next_revision,
+            grading_context=effective_grading_ctx,
         )
         notices_json = [n.to_dict() for n in compile_result.notices]
+
+        metadata_out: dict[str, Any] = {
+            "lastReport": report.to_dict(),
+            "changedBounds": None,
+            "notices": notices_json,
+            "stageLocked": False,
+            "finalized": False,
+        }
+        if effective_grading_ctx is not None:
+            metadata_out["gradingContext"] = effective_grading_ctx
 
         new_state = BuildState(
             build_id=resolved_build_id,
@@ -177,13 +210,7 @@ class WorldForgeService:
             ir=compile_result.normalized_ir.to_dict(),
             next_part_seq=dict(compile_result.normalized_ir.next_part_seq),
             inspection=InspectionState(revision=next_revision),
-            metadata={
-                "lastReport": report.to_dict(),
-                "changedBounds": None,
-                "notices": notices_json,
-                "stageLocked": False,
-                "finalized": False,
-            },
+            metadata=metadata_out,
         )
         self.state_store.save(new_state, expected_revision=save_expected_revision)
 
@@ -228,12 +255,28 @@ class WorldForgeService:
 
         next_revision = current.revision + 1
         changed_bounds = _compute_changed_bounds(before_result.volume, after_result.volume)
+        grading_ctx = (
+            dict(current.metadata["gradingContext"])
+            if isinstance(current.metadata.get("gradingContext"), Mapping)
+            else None
+        )
         report = self._verify_compile_result(
             after_result,
             build_id=build_id,
             revision=next_revision,
+            grading_context=grading_ctx,
         )
         notices_json = [n.to_dict() for n in after_result.notices]
+
+        metadata_out: dict[str, Any] = {
+            "lastReport": report.to_dict(),
+            "changedBounds": _aabb_to_list(changed_bounds),
+            "notices": notices_json,
+            "stageLocked": False,
+            "finalized": False,
+        }
+        if grading_ctx is not None:
+            metadata_out["gradingContext"] = grading_ctx
 
         new_state = BuildState(
             build_id=build_id,
@@ -244,13 +287,7 @@ class WorldForgeService:
             ir=after_result.normalized_ir.to_dict(),
             next_part_seq=dict(current.next_part_seq),
             inspection=InspectionState(revision=next_revision),
-            metadata={
-                "lastReport": report.to_dict(),
-                "changedBounds": _aabb_to_list(changed_bounds),
-                "notices": notices_json,
-                "stageLocked": False,
-                "finalized": False,
-            },
+            metadata=metadata_out,
         )
         self.state_store.save(new_state, expected_revision=expected_revision)
 
@@ -515,10 +552,16 @@ class WorldForgeService:
             target_stage=current.stage,
             catalog=self._catalog,
         )
+        grading_ctx = (
+            dict(current.metadata["gradingContext"])
+            if isinstance(current.metadata.get("gradingContext"), Mapping)
+            else None
+        )
         current_report = self._verify_compile_result(
             current_compile,
             build_id=build_id,
             revision=current.revision,
+            grading_context=grading_ctx,
         )
         if current_report.error_count > 0:
             raise WorldForgeError(
@@ -554,12 +597,24 @@ class WorldForgeService:
             next_compile,
             build_id=build_id,
             revision=next_revision,
+            grading_context=grading_ctx,
         )
         if is_finalizing and next_report.error_count > 0:
             raise WorldForgeError(
                 f"最終ステージ確定を拒否しました: 未解決の error 違反が {next_report.error_count} 件あります"
             )
         notices_json = [n.to_dict() for n in next_compile.notices]
+
+        metadata_out: dict[str, Any] = {
+            "lastReport": next_report.to_dict(),
+            "changedBounds": None,
+            "notices": notices_json,
+            "stageLocked": is_finalizing,
+            "finalized": is_finalizing,
+            "previousStage": current.stage,
+        }
+        if grading_ctx is not None:
+            metadata_out["gradingContext"] = grading_ctx
 
         new_state = BuildState(
             build_id=build_id,
@@ -570,14 +625,7 @@ class WorldForgeService:
             ir=next_compile.normalized_ir.to_dict(),
             next_part_seq=dict(current.next_part_seq),
             inspection=InspectionState(revision=next_revision),
-            metadata={
-                "lastReport": next_report.to_dict(),
-                "changedBounds": None,
-                "notices": notices_json,
-                "stageLocked": is_finalizing,
-                "finalized": is_finalizing,
-                "previousStage": current.stage,
-            },
+            metadata=metadata_out,
         )
         self.state_store.save(new_state, expected_revision=expected_revision)
 

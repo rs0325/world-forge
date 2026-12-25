@@ -191,6 +191,8 @@ class SimulatedMinecraftBridge:
         if not supports:
             return True
         name = state.id.rpartition(":")[2]
+        if name in ("water", "lava"):
+            return True
         if name in ("vine", "glow_lichen", "sculk_vein"):
             return any(not is_air(self.get_block(s)) for s in supports)
         if name.endswith("_door") and state.get("half") == "upper":
@@ -243,6 +245,8 @@ class SimulatedMinecraftBridge:
                     continue
                 cat = classify_block(nb_state)
                 if cat == BlockCategory.DEPENDENT:
+                    if nb_state.id.rpartition(":")[2] in ("water", "lava"):
+                        continue
                     deps = support_positions(nb, nb_state)
                     if src in deps:
                         # strict_physics では、先行撤去せず支持体を直接変更・撤去した場合も脱落させる。

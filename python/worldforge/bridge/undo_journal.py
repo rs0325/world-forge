@@ -10,7 +10,7 @@ import copy
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -398,12 +398,39 @@ class LiveSessionManager:
         target_volume: Volume,
         *,
         bounds: AABB | None = None,
+        only_positions: Collection[Vec3] | None = None,
         target_nbt: Mapping[Vec3, dict[str, Any]] | None = None,
         allow_unsafe_block_entity_overwrite: bool = False,
         suppress_updates: bool = True,
     ) -> ApplyResult:
-        """``target_volume`` を3相混在差分で安全適用し、読戻し結果をジャーナルへ記録する。"""
-        target_bounds = bounds or target_volume.bounds()
+        """``target_volume`` を3相混在差分で安全適用し、読戻し結果をジャーナルへ記録する。
+
+        ``only_positions`` を指定した場合は最新ライブスナップショットを基準に、そのセル集合のみを
+        ``target_volume`` で上書きする（同一外接箱内のプレイヤー手修正セルや他部品を保全する）。
+        """
+        pos_filter: frozenset[Vec3] | None = (
+            frozenset(only_positions) if only_positions is not None else None
+        )
+        if pos_filter is not None and not pos_filter:
+            empty_bounds = bounds or target_volume.bounds() or AABB(Vec3(0, 0, 0), Vec3(0, 0, 0))
+            return ApplyResult(
+                tx_id="",
+                bounds=empty_bounds,
+                diff=ThreePhaseDiff(
+                    phase1_remove=(),
+                    phase2_rigid=(),
+                    phase3_place=(),
+                    changed_positions=frozenset(),
+                    evacuated_positions=frozenset(),
+                ),
+                applied_count=0,
+                partial_failures=(),
+                status="no_op",
+            )
+
+        target_bounds = bounds or (
+            AABB.from_points(pos_filter) if pos_filter is not None else target_volume.bounds()
+        )
         if target_bounds is None:
             raise WorldForgeError("空の Volume には明示的な bounds を指定してください")
 
@@ -412,18 +439,34 @@ class LiveSessionManager:
         )
 
         after_volume, after_nbt = _copy_snapshot_as_volume(before_snapshot)
-        # target_bounds 内は target_volume の内容で置き換える（未設定セルは空気）。
-        for pos, _ in list(before_snapshot.volume):
-            if target_bounds.contains(pos):
-                after_volume.set(pos, AIR)
-                after_nbt.pop(pos, None)
-        for pos, state in target_volume:
-            if target_bounds.contains(pos):
-                after_volume.set(pos, state)
-                if target_nbt and pos in target_nbt:
-                    after_nbt[pos] = copy.deepcopy(target_nbt[pos])
-                else:
+        if pos_filter is not None:
+            # 指定セル集合のみ最新スナップショットへ上書きし、対象外セルは一切巻き戻さない。
+            for pos in pos_filter:
+                if not target_bounds.contains(pos):
+                    continue
+                target_state = target_volume.get(pos)
+                if target_state is None or is_air(target_state):
+                    after_volume.set(pos, AIR)
                     after_nbt.pop(pos, None)
+                else:
+                    after_volume.set(pos, target_state)
+                    if target_nbt and pos in target_nbt:
+                        after_nbt[pos] = copy.deepcopy(target_nbt[pos])
+                    else:
+                        after_nbt.pop(pos, None)
+        else:
+            # target_bounds 内は target_volume の内容で置き換える（未設定セルは空気）。
+            for pos, _ in list(before_snapshot.volume):
+                if target_bounds.contains(pos):
+                    after_volume.set(pos, AIR)
+                    after_nbt.pop(pos, None)
+            for pos, state in target_volume:
+                if target_bounds.contains(pos):
+                    after_volume.set(pos, state)
+                    if target_nbt and pos in target_nbt:
+                        after_nbt[pos] = copy.deepcopy(target_nbt[pos])
+                    else:
+                        after_nbt.pop(pos, None)
 
         diff = plan_three_phase_diff(
             before_snapshot.volume,

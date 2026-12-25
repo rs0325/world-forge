@@ -32,6 +32,13 @@ from worldforge.bridge.gdmc_adapter import (
     TARGET_BASELINE_MC_VERSION,
     GdmcHttpBridge,
 )
+from worldforge.bridge.live_workflow import (
+    ExistingTerrainSnapshot,
+    FusionPlan,
+    LiveApplyOutcome,
+    LiveFusionWorkflow,
+    LivePartPatchOutcome,
+)
 from worldforge.bridge.protocol import (
     ApplyPhaseResult,
     BridgeConnectionError,
@@ -60,10 +67,15 @@ __all__ = [
     "CellRecord",
     "DEFAULT_FABRIC_BRIDGE_URL",
     "DEFAULT_TICK_BUDGET_MS",
+    "ExistingTerrainSnapshot",
     "FabricBridgeAdapter",
+    "FusionPlan",
     "GDMC_LATEST_VERIFIED_MC_VERSION",
     "GDMC_LATEST_VERIFIED_RELEASE",
     "GdmcHttpBridge",
+    "LiveApplyOutcome",
+    "LiveFusionWorkflow",
+    "LivePartPatchOutcome",
     "LiveSessionManager",
     "LiveWorldBridge",
     "MixedScene",

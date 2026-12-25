@@ -20,6 +20,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
+from worldforge.contracts.types import FACE_INDEX, BlockPhysicalShape
 from worldforge.ir.compound_roof import RoofWing, wing_footprint
 from worldforge.ir.normalizer import building_wings
 from worldforge.ir.schema import CompileResult, NormalizedBuilding
@@ -67,6 +69,7 @@ _FERN = BlockState.parse("minecraft:fern")
 _OAK_LEAVES_PERSISTENT = BlockState.parse("minecraft:oak_leaves[persistent=true]")
 
 _AIR_NAMES = frozenset({"air", "cave_air", "void_air"})
+_WATER_NAMES = frozenset({"water", "bubble_column"})
 _FLUID_NAMES = frozenset({"water", "lava", "bubble_column"})
 _NON_GROUND_OVERLAY_NAMES = frozenset({
     "short_grass",
@@ -105,8 +108,12 @@ def _block_name(state: BlockState | None) -> str:
     return state.id.partition(":")[2]
 
 
-def is_solid_ground_block(state: BlockState | None) -> bool:
-    """自然地盤・支持固体として扱えるブロックか判定する（空気・液体・草花・葉・幹は除外）。"""
+def is_solid_ground_block(
+    state: BlockState | None,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+) -> bool:
+    """自然地盤・支持固体として扱えるブロックか ``PhysicalShape.sturdy_faces`` ベースで判定する。"""
     if state is None:
         return False
     name = _block_name(state)
@@ -114,19 +121,168 @@ def is_solid_ground_block(state: BlockState | None) -> bool:
         return False
     if name.endswith("_leaves") or name.endswith("_log") or name.endswith("_wood"):
         return False
-    if name.endswith("_slab") and state.get("type") != "double":
-        return False
-    return True
+    shapes = (
+        physical_shapes
+        if physical_shapes is not None
+        else get_default_physical_shape_registry()
+    )
+    phys = physical_shape_for_state(state, runtime_shapes=shapes)
+    return bool(phys.sturdy_faces[FACE_INDEX["up"]])
 
 
-def is_structural_solid_block(state: BlockState | None) -> bool:
-    """建物・擁壁・束柱・地盤を含む構造固体ブロックか判定する（空気・液体・草花は除外）。"""
+def is_structural_solid_block(
+    state: BlockState | None,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+) -> bool:
+    """上面堅固な構造支持ブロックか ``PhysicalShape.sturdy_faces`` ベースで判定する。
+
+    空気・液体・草花・松明・下付きハーフブロック・カーペット等の非堅固ブロックを除外する。
+    """
     if state is None:
         return False
     name = _block_name(state)
     if name in _AIR_NAMES or name in _FLUID_NAMES or name in _NON_GROUND_OVERLAY_NAMES:
         return False
-    return True
+    shapes = (
+        physical_shapes
+        if physical_shapes is not None
+        else get_default_physical_shape_registry()
+    )
+    phys = physical_shape_for_state(state, runtime_shapes=shapes)
+    return bool(phys.sturdy_faces[FACE_INDEX["up"]])
+
+
+def _compute_actual_water_mask(
+    volume: Volume,
+    *,
+    graded_h: np.ndarray,
+    origin_x: int,
+    origin_z: int,
+) -> np.ndarray:
+    """造成後 ``Volume`` の実水セル（``water`` / ``bubble_column`` のみ、溶岩除外）から水面マスクを構築する。"""
+    sz, sx = graded_h.shape
+    mask = np.zeros((sz, sx), dtype=bool)
+    for pos, state in volume:
+        lx = pos.x - origin_x
+        lz = pos.z - origin_z
+        if not (0 <= lx < sx and 0 <= lz < sz):
+            continue
+        if _block_name(state) in _WATER_NAMES and pos.y > int(graded_h[lz, lx]):
+            mask[lz, lx] = True
+    return mask
+
+
+def serialize_grading_context(
+    grading_result: GradingResult,
+    natural_heightmap: np.ndarray | SurfaceHeightmap,
+    *,
+    max_natural_step: int = 2,
+) -> dict[str, Any]:
+    """Stage 0 造成ゲート検証コンテキストを JSON シリアライズ可能な辞書へ変換する。"""
+    nat_h = (
+        natural_heightmap.heights
+        if isinstance(natural_heightmap, SurfaceHeightmap)
+        else np.asarray(natural_heightmap, dtype=np.int32)
+    )
+    vol_cells = [
+        [
+            pos.x,
+            pos.y,
+            pos.z,
+            state.to_string(),
+            grading_result.volume.source_id_at(pos),
+        ]
+        for pos, state in grading_result.volume
+        if _block_name(state) not in _AIR_NAMES
+    ]
+    return {
+        "origin": [grading_result.origin_x, grading_result.min_y, grading_result.origin_z],
+        "naturalHeightmap": nat_h.astype(int).tolist(),
+        "gradedHeightmap": grading_result.heightmap.astype(int).tolist(),
+        "waterMask": grading_result.water_mask.astype(bool).tolist(),
+        "strategy": grading_result.strategy,
+        "padY": int(grading_result.pad_y),
+        "footprintCells": [[x, z] for x, z in sorted(grading_result.footprint_cells)],
+        "padCells": [[x, z] for x, z in sorted(grading_result.pad_cells)],
+        "foundationContactCells": [
+            p.to_list()
+            for p in sorted(grading_result.foundation_contact_cells, key=lambda p: (p.y, p.z, p.x))
+        ],
+        "retainingWallCells": [
+            p.to_list()
+            for p in sorted(grading_result.retaining_wall_cells, key=lambda p: (p.y, p.z, p.x))
+        ],
+        "stiltCells": [
+            p.to_list()
+            for p in sorted(grading_result.stilt_cells, key=lambda p: (p.y, p.z, p.x))
+        ],
+        "vegetationCells": [
+            p.to_list()
+            for p in sorted(grading_result.vegetation_cells, key=lambda p: (p.y, p.z, p.x))
+        ],
+        "modifiedBounds": (
+            [
+                grading_result.modified_bounds.min.to_list(),
+                grading_result.modified_bounds.max.to_list(),
+            ]
+            if grading_result.modified_bounds is not None
+            else None
+        ),
+        "sourceIds": sorted(grading_result.source_ids),
+        "cutVolume": int(grading_result.cut_volume),
+        "fillVolume": int(grading_result.fill_volume),
+        "buildingOffsetY": int(grading_result.building_offset_y),
+        "volumeCells": vol_cells,
+        "maxNaturalStep": int(max_natural_step),
+    }
+
+
+def deserialize_grading_context(
+    raw: Mapping[str, Any],
+) -> tuple[GradingResult, np.ndarray, int]:
+    """保存済み ``gradingContext`` 辞書から ``(GradingResult, natural_heightmap, max_natural_step)`` を復元する。"""
+    ox, min_y, oz = (int(v) for v in raw["origin"])
+    nat_h = np.asarray(raw["naturalHeightmap"], dtype=np.int32)
+    graded_h = np.asarray(raw["gradedHeightmap"], dtype=np.int32)
+    wmask = np.asarray(raw["waterMask"], dtype=bool)
+    vol = BlockVolume()
+    for entry in raw.get("volumeCells", ()):
+        x, y, z, state_str, sid = entry
+        vol.set(Vec3(int(x), int(y), int(z)), BlockState.parse(str(state_str)), source_id=sid)
+
+    mod_raw = raw.get("modifiedBounds")
+    mod_bounds = (
+        AABB(Vec3.from_seq(mod_raw[0]), Vec3.from_seq(mod_raw[1]))
+        if mod_raw is not None
+        else None
+    )
+    result = GradingResult(
+        volume=vol,
+        heightmap=graded_h,
+        origin_x=ox,
+        origin_z=oz,
+        min_y=min_y,
+        water_mask=wmask,
+        strategy=raw["strategy"],
+        pad_y=int(raw["padY"]),
+        footprint_cells=frozenset((int(x), int(z)) for x, z in raw.get("footprintCells", ())),
+        pad_cells=frozenset((int(x), int(z)) for x, z in raw.get("padCells", ())),
+        foundation_contact_cells=frozenset(
+            Vec3.from_seq(p) for p in raw.get("foundationContactCells", ())
+        ),
+        retaining_wall_cells=frozenset(
+            Vec3.from_seq(p) for p in raw.get("retainingWallCells", ())
+        ),
+        stilt_cells=frozenset(Vec3.from_seq(p) for p in raw.get("stiltCells", ())),
+        vegetation_cells=frozenset(Vec3.from_seq(p) for p in raw.get("vegetationCells", ())),
+        modified_bounds=mod_bounds,
+        source_ids=frozenset(str(s) for s in raw.get("sourceIds", ())),
+        cut_volume=int(raw.get("cutVolume", 0)),
+        fill_volume=int(raw.get("fillVolume", 0)),
+        building_offset_y=int(raw.get("buildingOffsetY", 0)),
+    )
+    return result, nat_h, int(raw.get("maxNaturalStep", 2))
 
 
 def _hash3(seed: int, x: int, y: int, z: int) -> int:
@@ -243,7 +399,7 @@ def extract_surface_heightmap(
         lx = pos.x - ox
         lz = pos.z - oz
         name = _block_name(state)
-        if name in _FLUID_NAMES:
+        if name in _WATER_NAMES:
             if pos.y > water_top[lz, lx]:
                 water_top[lz, lx] = pos.y
         elif is_solid_ground_block(state):
@@ -512,6 +668,13 @@ def _clone_volume(volume: Volume) -> BlockVolume:
     return out
 
 
+def _ensure_not_protected(pos: Vec3, protected_positions: frozenset[Vec3]) -> None:
+    if pos in protected_positions:
+        raise WorldForgeError(
+            f"造成処理が先行配置済みの保護セル {pos} と干渉したため拒否しました"
+        )
+
+
 def _clear_column_above(
     volume: BlockVolume,
     x: int,
@@ -522,6 +685,7 @@ def _clear_column_above(
     water_y: int,
     source_id: str,
     modified_cells: list[Vec3],
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> int:
     """列 (x, z) の y_from..y_to を空気（または水面以下なら水）で撤去し、撤去セル数を返す。"""
     cut_count = 0
@@ -530,10 +694,12 @@ def _clear_column_above(
         cur = volume.get(pos)
         if cur is None or _block_name(cur) in _AIR_NAMES:
             if y <= water_y:
+                _ensure_not_protected(pos, protected_positions)
                 volume.set(pos, _WATER, source_id=source_id)
                 modified_cells.append(pos)
             continue
-        if y <= water_y:
+        _ensure_not_protected(pos, protected_positions)
+        if y <= water_y and _block_name(cur) != "lava":
             if cur != _WATER:
                 volume.set(pos, _WATER, source_id=source_id)
                 modified_cells.append(pos)
@@ -557,11 +723,13 @@ def _fill_column(
     seed: int,
     source_id: str,
     modified_cells: list[Vec3],
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> int:
     """列 (x, z) の y_from..y_to を下層・表層ブロックで隙間なく充填する。"""
     fill_count = 0
     for y in range(y_from, y_to + 1):
         pos = Vec3(x, y, z)
+        _ensure_not_protected(pos, protected_positions)
         hval = _hash3(seed, x, y, z) % 100
         if y == y_to:
             if is_wet:
@@ -598,6 +766,7 @@ def _place_slope_vegetation(
     seed: int,
     building_clearances: Sequence[AABB],
     modified_cells: list[Vec3],
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> frozenset[Vec3]:
     """造成法面（パッド外・建物クリアランス非侵入・非水没）へ草・シダ・持続低木葉を配置する。"""
     sz, sx = graded_h.shape
@@ -633,6 +802,8 @@ def _place_slope_vegetation(
             if surf_state not in (_GRASS_BLOCK, _DIRT, _COARSE_DIRT):
                 continue
             pos = Vec3(wx, y_surf + 1, wz)
+            if pos in protected_positions:
+                continue
             existing = volume.get(pos)
             if existing is not None and _block_name(existing) not in _AIR_NAMES:
                 continue
@@ -674,6 +845,7 @@ def _grade_cut_and_fill(
     enable_vegetation: bool,
     seed: int,
     building_clearances: Sequence[AABB],
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> GradingResult:
     """切盛土＋最大勾配 1:1 法面整形＋法面植生を実行する。"""
     sz, sx = natural_h.shape
@@ -706,6 +878,7 @@ def _grade_cut_and_fill(
                     water_y=wy,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
                 # 切土後の表層を再配置
                 _fill_column(
@@ -719,6 +892,7 @@ def _grade_cut_and_fill(
                     seed=seed,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
             elif new_h > old_h:
                 # 下層から新地表まで隙間なく盛土充填（水没領域も含めて確実に固体化）
@@ -734,6 +908,7 @@ def _grade_cut_and_fill(
                     seed=seed,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
                 # 盛土上の旧植生・旧オーバーレイをクリア
                 _clear_column_above(
@@ -745,6 +920,7 @@ def _grade_cut_and_fill(
                     water_y=wy,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
             elif is_pad:
                 # 標高不変のパッド内でも上部オーバーレイ（草・ハーフ・雪・木）を除去し表層を均す
@@ -757,6 +933,7 @@ def _grade_cut_and_fill(
                     water_y=min_y - 1,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
                 _fill_column(
                     volume,
@@ -769,10 +946,13 @@ def _grade_cut_and_fill(
                     seed=seed,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
 
     # 緩やかな法面の一部へハーフ段差補間を適用（直下がフルブロックかつ非パッド・非水没）
-    new_water_mask = water_level > graded_h
+    new_water_mask = _compute_actual_water_mask(
+        volume, graded_h=graded_h, origin_x=origin_x, origin_z=origin_z
+    )
     for lz in range(1, sz - 1):
         wz = origin_z + lz
         for lx in range(1, sx - 1):
@@ -790,6 +970,8 @@ def _grade_cut_and_fill(
                 continue
             if _hash3(seed ^ 0xA24BAED4, wx, h_cur, wz) % 100 < 18:
                 pos = Vec3(wx, h_cur + 1, wz)
+                if pos in protected_positions:
+                    continue
                 if not any(box.contains(pos) for box in building_clearances):
                     cur_above = volume.get(pos)
                     if cur_above is None or _block_name(cur_above) in _AIR_NAMES:
@@ -810,6 +992,7 @@ def _grade_cut_and_fill(
             seed=seed,
             building_clearances=building_clearances,
             modified_cells=modified_cells,
+            protected_positions=protected_positions,
         )
 
     foundation_contact = frozenset(Vec3(x, pad_y, z) for x, z in footprint_cells)
@@ -869,6 +1052,7 @@ def _grade_retaining_wall(
     enable_vegetation: bool,
     seed: int,
     building_clearances: Sequence[AABB],
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> GradingResult:
     """石垣擁壁・段丘擁壁（自然地盤へ 1〜2 マス根入れ・笠木・控え壁・裏込め・裾野すり付け）を実行する。"""
     sz, sx = natural_h.shape
@@ -953,6 +1137,7 @@ def _grade_retaining_wall(
                 water_y=min_y - 1,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
             _fill_column(
                 volume,
@@ -965,6 +1150,7 @@ def _grade_retaining_wall(
                 seed=seed,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
         elif pad_y > old_h:
             fill_vol += _fill_column(
@@ -978,6 +1164,7 @@ def _grade_retaining_wall(
                 seed=seed,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
             _clear_column_above(
                 volume,
@@ -988,6 +1175,7 @@ def _grade_retaining_wall(
                 water_y=min_y - 1,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
         else:
             cut_vol += _clear_column_above(
@@ -999,6 +1187,7 @@ def _grade_retaining_wall(
                 water_y=min_y - 1,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
             _fill_column(
                 volume,
@@ -1011,6 +1200,7 @@ def _grade_retaining_wall(
                 seed=seed,
                 source_id=SOURCE_ID_CUT_FILL,
                 modified_cells=modified_cells,
+                protected_positions=protected_positions,
             )
 
     # 2. 擁壁以外の法面すり付け反映
@@ -1034,6 +1224,7 @@ def _grade_retaining_wall(
                     water_y=wy,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
                 _fill_column(
                     volume,
@@ -1046,6 +1237,7 @@ def _grade_retaining_wall(
                     seed=seed,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
             elif new_h > old_h:
                 fill_vol += _fill_column(
@@ -1059,6 +1251,7 @@ def _grade_retaining_wall(
                     seed=seed,
                     source_id=SOURCE_ID_CUT_FILL,
                     modified_cells=modified_cells,
+                    protected_positions=protected_positions,
                 )
 
     # 3. 石垣擁壁の構築（自然地盤へ 2 マス根入れ・笠木・控え壁・水抜き風ディテール）
@@ -1088,6 +1281,7 @@ def _grade_retaining_wall(
             water_y=min_y - 1,
             source_id=SOURCE_ID_RETAINING_WALL,
             modified_cells=modified_cells,
+            protected_positions=protected_positions,
         )
 
         height_span = y_top - nat
@@ -1095,6 +1289,7 @@ def _grade_retaining_wall(
 
         for y in range(y_bot, y_top + 1):
             pos = Vec3(x, y, z)
+            _ensure_not_protected(pos, protected_positions)
             is_drain = (y == drain_y) and ((x + z) % 3 == 0)
             blk = _choose_retaining_stone(seed, x, y, z, is_drain=is_drain)
             volume.set(pos, blk, source_id=SOURCE_ID_RETAINING_WALL)
@@ -1105,6 +1300,7 @@ def _grade_retaining_wall(
         # 笠木（コープ）
         cope_pos = Vec3(x, y_top + 1, z)
         if not any(box.contains(cope_pos) for box in building_clearances):
+            _ensure_not_protected(cope_pos, protected_positions)
             volume.set(cope_pos, _STONE_BRICK_SLAB_BOTTOM, source_id=SOURCE_ID_RETAINING_WALL)
             retaining_wall_cells.add(cope_pos)
             modified_cells.append(cope_pos)
@@ -1130,6 +1326,7 @@ def _grade_retaining_wall(
                 b_top = pad_y - 1
                 for by in range(b_bot, b_top):
                     bpos = Vec3(ox_b, by, oz_b)
+                    _ensure_not_protected(bpos, protected_positions)
                     volume.set(
                         bpos,
                         _choose_retaining_stone(seed, ox_b, by, oz_b),
@@ -1146,13 +1343,16 @@ def _grade_retaining_wall(
                     shape="straight",
                 )
                 top_pos = Vec3(ox_b, b_top, oz_b)
+                _ensure_not_protected(top_pos, protected_positions)
                 volume.set(top_pos, stair, source_id=SOURCE_ID_RETAINING_WALL)
                 retaining_wall_cells.add(top_pos)
                 modified_cells.append(top_pos)
                 buttress_xz.add((ox_b, oz_b))
                 break
 
-    new_water_mask = water_level > graded_h
+    new_water_mask = _compute_actual_water_mask(
+        volume, graded_h=graded_h, origin_x=origin_x, origin_z=origin_z
+    )
     veg_cells: frozenset[Vec3] = frozenset()
     if enable_vegetation:
         veg_cells = _place_slope_vegetation(
@@ -1167,6 +1367,7 @@ def _grade_retaining_wall(
             seed=seed,
             building_clearances=building_clearances,
             modified_cells=modified_cells,
+            protected_positions=protected_positions,
         )
 
     foundation_contact = frozenset(Vec3(x, pad_y, z) for x, z in footprint_cells)
@@ -1288,6 +1489,7 @@ def _grade_stilts(
     max_slope_ratio: int,
     stilt_spacing: int,
     seed: int,
+    protected_positions: frozenset[Vec3] = frozenset(),
 ) -> GradingResult:
     """高床基礎・束石・束柱・水平貫梁・方杖を構築する。自然地形は極力温存する。"""
     sz, sx = natural_h.shape
@@ -1323,6 +1525,7 @@ def _grade_stilts(
                         water_y=wy,
                         source_id=SOURCE_ID_CUT_FILL,
                         modified_cells=modified_cells,
+                        protected_positions=protected_positions,
                     )
                     _fill_column(
                         volume,
@@ -1335,6 +1538,7 @@ def _grade_stilts(
                         seed=seed,
                         source_id=SOURCE_ID_CUT_FILL,
                         modified_cells=modified_cells,
+                        protected_positions=protected_positions,
                     )
 
     # フットプリント上空（pad_y + 1 以上）にある既存植生・障害物をクリア
@@ -1348,6 +1552,7 @@ def _grade_stilts(
             water_y=min_y - 1,
             source_id=SOURCE_ID_STILTS,
             modified_cells=modified_cells,
+            protected_positions=protected_positions,
         )
 
     stilt_columns = _select_stilt_columns(footprint_cells, stilt_spacing=stilt_spacing)
@@ -1364,6 +1569,7 @@ def _grade_stilts(
 
         for y in range(footing_bot, pad_y + 1):
             pos = Vec3(x, y, z)
+            _ensure_not_protected(pos, protected_positions)
             if y <= footing_top:
                 blk = _STONE_BRICKS if y > nat else _COBBLESTONE
             else:
@@ -1386,6 +1592,7 @@ def _grade_stilts(
         if is_perimeter or (x in col_xs) or (z in col_zs):
             girder_xz.add((x, z))
             pos = Vec3(x, pad_y, z)
+            _ensure_not_protected(pos, protected_positions)
             # 外周や貫梁方向に応じて軸を選択
             if z in col_zs and not (x in col_xs):
                 blk = _OAK_LOG_X
@@ -1420,6 +1627,7 @@ def _grade_stilts(
             bpos = Vec3(nx, by, nz)
             if bpos in stilt_cells:
                 continue
+            _ensure_not_protected(bpos, protected_positions)
             stair = BlockState.of(
                 "minecraft:oak_stairs",
                 facing=brace_facing[(dx, dz)],
@@ -1435,13 +1643,16 @@ def _grade_stilts(
     if cut_vol > 0:
         used_sources.add(SOURCE_ID_CUT_FILL)
 
+    new_water_mask = _compute_actual_water_mask(
+        volume, graded_h=graded_h, origin_x=origin_x, origin_z=origin_z
+    )
     return GradingResult(
         volume=volume,
         heightmap=graded_h,
         origin_x=origin_x,
         origin_z=origin_z,
         min_y=min_y,
-        water_mask=water_level > graded_h,
+        water_mask=new_water_mask,
         strategy="stilts",
         pad_y=pad_y,
         footprint_cells=footprint_cells,
@@ -1480,6 +1691,7 @@ def grade_site(
     enable_vegetation: bool = True,
     seed: int = 0,
     building_clearances: Sequence[AABB] = (),
+    protected_positions: Collection[Vec3] | None = None,
 ) -> GradingResult:
     """既存地形 ``Volume`` または 2D 標高マップへ建築用敷地造成を実行する。
 
@@ -1608,6 +1820,8 @@ def grade_site(
         max_z=oz + sz - 1,
     )
 
+    protected_set = frozenset(protected_positions) if protected_positions else frozenset()
+
     if resolved_strategy == "cut_and_fill":
         return _grade_cut_and_fill(
             work_vol,
@@ -1625,6 +1839,7 @@ def grade_site(
             enable_vegetation=enable_vegetation,
             seed=seed,
             building_clearances=building_clearances,
+            protected_positions=protected_set,
         )
     if resolved_strategy == "retaining_wall":
         return _grade_retaining_wall(
@@ -1643,6 +1858,7 @@ def grade_site(
             enable_vegetation=enable_vegetation,
             seed=seed,
             building_clearances=building_clearances,
+            protected_positions=protected_set,
         )
     return _grade_stilts(
         work_vol,
@@ -1659,6 +1875,7 @@ def grade_site(
         max_slope_ratio=max_slope_ratio,
         stilt_spacing=stilt_spacing,
         seed=seed,
+        protected_positions=protected_set,
     )
 
 

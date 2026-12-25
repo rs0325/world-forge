@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping, Sequence
+from typing import TYPE_CHECKING
+
+import numpy as np
 
 from worldforge.blockdata.geometry import (
     extract_visual_shape_from_elements,
@@ -50,16 +53,23 @@ from worldforge.verify.semantic import (
 )
 from worldforge.verify.traversal import detect_traversal_unreachable
 
+if TYPE_CHECKING:
+    from worldforge.ir.grading import GradingResult, SurfaceHeightmap
+
 _CODE_ORDER: dict[str, int] = {
-    "UNGROUNDED_COMPONENT": 0,
-    "EDGE_OR_POINT_ONLY_CONTACT": 1,
-    "ENVELOPE_GAP": 2,
-    "CLEARANCE_INTRUSION": 3,
-    "FORBIDDEN_BLOCK_POLICY": 4,
-    "UNSUPPORTED_COLUMN": 5,
-    "CANTILEVER_OVERLIMIT": 6,
-    "TRAVERSAL_UNREACHABLE": 7,
-    "VANILLA_SURVIVAL_VIOLATION": 8,
+    "UNGROUNDED_FOUNDATION": 0,
+    "ARTIFICIAL_CLIFF_SEAM": 1,
+    "RETAINING_WALL_GAP": 2,
+    "STILT_PIER_UNGROUNDED": 3,
+    "UNGROUNDED_COMPONENT": 4,
+    "EDGE_OR_POINT_ONLY_CONTACT": 5,
+    "ENVELOPE_GAP": 6,
+    "CLEARANCE_INTRUSION": 7,
+    "FORBIDDEN_BLOCK_POLICY": 8,
+    "UNSUPPORTED_COLUMN": 9,
+    "CANTILEVER_OVERLIMIT": 10,
+    "TRAVERSAL_UNREACHABLE": 11,
+    "VANILLA_SURVIVAL_VIOLATION": 12,
 }
 
 # 自動カメラ候補方向（手前斜め俯瞰 → 四方斜め → 仰角の順で決定論的に優先）
@@ -214,8 +224,17 @@ class VerificationEngine:
         traversal_targets: Sequence[Vec3] | None = None,
         exclude_tags: Collection[str] | None = None,
         allow_vertical_movement: bool = False,
+        grading_result: GradingResult | None = None,
+        natural_heightmap: np.ndarray | SurfaceHeightmap | None = None,
+        grading_building_volume: Volume | None = None,
+        grading_max_natural_step: int = 2,
     ) -> ViolationReport:
-        """累積 Stage 0〜4 ゲートまたは全検証を実行し、決定論的バッジ ``V1..`` 付きレポートを返す。"""
+        """累積 Stage 0〜4 ゲートまたは全検証を実行し、決定論的バッジ ``V1..`` 付きレポートを返す。
+
+        ``grading_result`` と ``natural_heightmap`` を指定すると Stage 0 造成ゲート
+        （WF-31 ``verify_grading``）が有効化され、Stage 0〜4 のすべての累積検証で実行される。
+        未指定時は M1/M2 平坦仮想地盤モードと 100% 後方互換で動作する。
+        """
         if stage is not None and stage not in STAGE_INDEX:
             raise WorldForgeError(f"未対応の stage です: {stage!r}")
 
@@ -241,7 +260,7 @@ class VerificationEngine:
 
         raw_violations: list[ViolationItem] = []
 
-        # Stage 0: contextPolicy 検証
+        # Stage 0: contextPolicy 検証 + 任意で WF-31 造成ゲート
         if run_stage0:
             raw_violations.extend(
                 detect_forbidden_blocks(
@@ -250,6 +269,29 @@ class VerificationEngine:
                     normalized_ir=normalized_ir,
                 )
             )
+            if grading_result is not None:
+                if natural_heightmap is None:
+                    raise WorldForgeError(
+                        "grading_result を指定する場合は natural_heightmap も指定してください"
+                    )
+                from worldforge.verify.grading_verify import verify_grading
+
+                effective_building_vol = (
+                    grading_building_volume
+                    if grading_building_volume is not None
+                    else (None if volume is grading_result.volume else volume)
+                )
+                grading_report = verify_grading(
+                    grading_result,
+                    natural_heightmap=natural_heightmap,
+                    building_volume=effective_building_vol,
+                    max_natural_step=grading_max_natural_step,
+                    physical_shapes=physical_shapes,
+                    build_id=build_id,
+                    revision=revision,
+                    minecraft_version=self._minecraft_version,
+                )
+                raw_violations.extend(grading_report.violations)
 
         # Stage 1+: 面接触・擬似浮遊・接地連結性・柱直下支持 (Stage 2+ で片持ち上限も累積実行)
         if run_stage1:

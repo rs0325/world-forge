@@ -67,3 +67,8 @@ caps = adapter.get_capabilities()
 待機中は切断検出のため JSON の先頭に空白を送信します。切断検出時または 60 秒経過時に未着手の操作を取り消します。
 応答開始後のエラーは HTTP 200 の本文に {"error": "..."} として返るため、適用件数も確認してください。
 Python 側の既定の通信タイムアウトは 65 秒です。結果不確定時は後続送信を中止し、再送前に実ワールドを再読取してください。
+
+## テスト範囲と実機サーバー確認の区別
+
+- 自動化されている Java 25 クロス言語 E2E（`WORLDFORGE_RUN_JAVA_BRIDGE_E2E=1`）は、Java 側 `BridgeTestServerMain`（`InMemoryWorldBridgeBackend`）を起動して Python `FabricBridgeAdapter` との **クロス言語 HTTP / Bearer 認証 / BlockEntity NBT 往復 / 3 相適用 / 安全 Undo 契約 E2E** を検証するものです。
+- 実 Minecraft `26.4.1` サーバープロセス上での流体更新挙動、実チャンク上 BlockEntity の NBT 復元、および実ティック負荷下での `15 ms/tick` 予算制御は `InMemoryWorldBridgeBackend` では検証されないため、別途実機 Minecraft `26.4.1` サーバーでの確認が必要です。

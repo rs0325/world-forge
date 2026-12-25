@@ -190,6 +190,7 @@ class BuiltRoadSegment:
     cleared_cells: frozenset[Vec3]
     clearances: tuple[ClearanceReservation, ...]
     source_ids: frozenset[str]
+    bridge_pier_columns: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +214,7 @@ class TerrainRoadNetworkResult:
     clearances: tuple[ClearanceReservation, ...]
     source_ids: frozenset[str]
     auto_state_result: AutoStateResult | None = None
+    bridge_pier_columns: tuple[tuple[int, int, int], ...] = ()
 
 
 def _normalize_blocked_mask(
@@ -1003,6 +1005,7 @@ def build_terrain_road_network(
     all_stairs: set[Vec3] = set()
     all_bridge: set[Vec3] = set()
     all_piers: set[Vec3] = set()
+    all_pier_columns: set[tuple[int, int, int]] = set()
     all_railings: set[Vec3] = set()
     all_cleared: set[Vec3] = set()
     all_clearances: list[ClearanceReservation] = []
@@ -1021,6 +1024,7 @@ def build_terrain_road_network(
         seg_stairs: set[Vec3] = set()
         seg_bridge: set[Vec3] = set()
         seg_piers: set[Vec3] = set()
+        seg_pier_columns: set[tuple[int, int, int]] = set()
         seg_railings: set[Vec3] = set()
         seg_curbs: set[Vec3] = set()
         seg_cleared: set[Vec3] = set()
@@ -1200,6 +1204,7 @@ def build_terrain_road_network(
                         nat_y = int(hmap[plz, plx])
                         # 河床の 1 マス下まで根入れして浮遊橋ゼロを保証
                         root_y = max(min_y + 1, nat_y - 1)
+                        pier_placed = False
                         for py in range(ey - 1, root_y - 1, -1):
                             ppos = Vec3(px, py, pz)
                             if ppos in protected_cells:
@@ -1214,6 +1219,9 @@ def build_terrain_road_network(
                             )
                             seg_piers.add(ppos)
                             seg_bridge.add(ppos)
+                            pier_placed = True
+                        if pier_placed:
+                            seg_pier_columns.add((px, pz, ey))
                     seg_sids.add(sid_bridge)
 
                     # アーチハンチ（逆さ階段）を橋脚上端の両隣（水面より上）へ配置
@@ -1267,6 +1275,7 @@ def build_terrain_road_network(
                     if k in pier_indices:
                         nat_y = int(hmap[rlz, rlx])
                         root_y = max(min_y + 1, nat_y - 1)
+                        outer_pier_placed = False
                         for py in range(ey - 1, root_y - 1, -1):
                             ppos = Vec3(rx, py, rz)
                             if ppos in protected_cells:
@@ -1279,6 +1288,9 @@ def build_terrain_road_network(
                             )
                             seg_piers.add(ppos)
                             seg_bridge.add(ppos)
+                            outer_pier_placed = True
+                        if outer_pier_placed:
+                            seg_pier_columns.add((rx, rz, ey))
                     work_vol.set(
                         rail_pos,
                         bridge_railing_block,
@@ -1386,6 +1398,7 @@ def build_terrain_road_network(
         all_stairs |= seg_stairs
         all_bridge |= seg_bridge
         all_piers |= seg_piers
+        all_pier_columns |= seg_pier_columns
         all_railings |= seg_railings
         all_cleared |= seg_cleared
         all_clearances.extend(seg_clearances)
@@ -1404,6 +1417,7 @@ def build_terrain_road_network(
                 cleared_cells=frozenset(seg_cleared),
                 clearances=tuple(seg_clearances),
                 source_ids=frozenset(seg_sids),
+                bridge_pier_columns=tuple(sorted(seg_pier_columns)),
             )
         )
 
@@ -1451,4 +1465,5 @@ def build_terrain_road_network(
         clearances=tuple(all_clearances),
         source_ids=all_sids,
         auto_state_result=auto_res,
+        bridge_pier_columns=tuple(sorted(all_pier_columns)),
     )

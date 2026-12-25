@@ -42,6 +42,7 @@ from worldforge.verify.district_verify import (
     verify_district,
 )
 from worldforge.verify.engine import VerificationEngine, suggest_camera_for_violation
+from worldforge.verify.grading_verify import verify_grading
 from worldforge.verify.pinhole import PinholeCandidate, detect_envelope_pinholes
 from worldforge.verify.semantic import (
     detect_forbidden_blocks,
@@ -103,5 +104,6 @@ __all__ = [
     "story_targets",
     "suggest_camera_for_violation",
     "verify_district",
+    "verify_grading",
     "verify_traversal",
 ]

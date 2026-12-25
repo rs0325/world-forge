@@ -12,11 +12,14 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Mapping
 
 import numpy as np
 
-from worldforge.contracts.types import ViolationItem, ViolationReport
+from worldforge.blockdata.geometry import contact_pixels
+from worldforge.blockdata.physical import get_default_physical_shape_registry
+from worldforge.contracts.types import BlockPhysicalShape, ViolationItem, ViolationReport
 from worldforge.ir.grading import (
     SOURCE_ID_CUT_FILL,
     SOURCE_ID_RETAINING_WALL,
@@ -26,12 +29,14 @@ from worldforge.ir.grading import (
     is_solid_ground_block,
     is_structural_solid_block,
 )
+from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.storage.volume import Volume
-from worldforge.verify.engine import suggest_camera_for_violation
+from worldforge.verify.contact import VisualShapeCache, is_air_state
+from worldforge.verify.engine import _default_visual_shape_resolver, suggest_camera_for_violation
 
 _GRADING_CODE_ORDER: dict[str, int] = {
     "UNGROUNDED_FOUNDATION": 0,
@@ -64,17 +69,120 @@ def _resolve_natural_heightmap(
 
 def _is_non_air_cell(volume: Volume, pos: Vec3) -> bool:
     state = volume.get(pos)
-    if state is None:
+    return not is_air_state(state)
+
+
+def _has_face_contact(
+    state_a: BlockState | None,
+    face: str,
+    state_b: BlockState | None,
+    shape_cache: VisualShapeCache,
+) -> bool:
+    """隣接 2 セル間の ``VisualShape`` 面接触画素数が 0 より大きいか判定する。"""
+    if state_a is None or state_b is None or is_air_state(state_a) or is_air_state(state_b):
         return False
-    return state.id.partition(":")[2] not in ("air", "cave_air", "void_air")
+    return contact_pixels(shape_cache.get(state_a), face, shape_cache.get(state_b)) > 0
+
+
+def _has_vertical_sturdy_support(
+    volume: Volume,
+    pos: Vec3,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
+) -> bool:
+    """``pos`` の直下セルが上面堅固（``PhysicalShape.sturdy_faces``）かつ面接触（``contact_pixels > 0``）しているか判定する。"""
+    cur_state = volume.get(pos)
+    below_state = volume.get(Vec3(pos.x, pos.y - 1, pos.z))
+    if not is_structural_solid_block(below_state, physical_shapes=physical_shapes):
+        return False
+    return _has_face_contact(below_state, "up", cur_state, shape_cache)
+
+
+def _grounded_stilt_girder_cells(
+    result: GradingResult,
+    natural_h: np.ndarray,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
+) -> set[Vec3]:
+    """自然固体地盤へ鉛直面接触接地した束柱から、面接触連結で到達可能な ``pad_y`` 梁/束柱セル集合を返す。"""
+    vol = result.volume
+    ox, oz, min_y = result.origin_x, result.origin_z, result.min_y
+    sz, sx = natural_h.shape
+    pad_y = result.pad_y
+
+    # 1. 自然地盤へ連続面接触接地している束柱トップ (y = pad_y) を抽出
+    pier_cols: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for p in result.stilt_cells:
+        if p.y >= pad_y:
+            continue
+        st = vol.get(p)
+        if st is not None and st.id.partition(":")[2].endswith("_stairs"):
+            continue
+        pier_cols[(p.x, p.z)].append(p.y)
+
+    grounded_seeds: set[Vec3] = set()
+    for (x, z), ys in pier_cols.items():
+        lx, lz = x - ox, z - oz
+        if not (0 <= lx < sx and 0 <= lz < sz):
+            continue
+        nat = int(natural_h[lz, lx])
+        y_bot = min(ys)
+        if y_bot > nat + 1:
+            continue
+        if y_bot > min_y and not _has_vertical_sturdy_support(
+            vol,
+            Vec3(x, y_bot, z),
+            physical_shapes=physical_shapes,
+            shape_cache=shape_cache,
+        ):
+            continue
+        ok = True
+        for y in range(y_bot, pad_y + 1):
+            p = Vec3(x, y, z)
+            if not is_structural_solid_block(vol.get(p), physical_shapes=physical_shapes):
+                ok = False
+                break
+            if y > y_bot and not _has_vertical_sturdy_support(
+                vol, p, physical_shapes=physical_shapes, shape_cache=shape_cache
+            ):
+                ok = False
+                break
+        if ok:
+            grounded_seeds.add(Vec3(x, pad_y, z))
+
+    # 2. pad_y の基礎接触梁セル間を水平面接触（contact_pixels > 0）で BFS 連結
+    valid_girders = {
+        p
+        for p in result.foundation_contact_cells
+        if is_structural_solid_block(vol.get(p), physical_shapes=physical_shapes)
+    }
+    connected: set[Vec3] = set(grounded_seeds & valid_girders)
+    queue: deque[Vec3] = deque(sorted(connected, key=lambda p: (p.x, p.z)))
+    horiz_faces = (("east", Vec3(1, 0, 0)), ("west", Vec3(-1, 0, 0)), ("south", Vec3(0, 0, 1)), ("north", Vec3(0, 0, -1)))
+    while queue:
+        cur = queue.popleft()
+        cur_state = vol.get(cur)
+        for face, delta in horiz_faces:
+            nb = cur + delta
+            if nb in connected or nb not in valid_girders:
+                continue
+            if _has_face_contact(cur_state, face, vol.get(nb), shape_cache):
+                connected.add(nb)
+                queue.append(nb)
+    return connected
 
 
 def _detect_ungrounded_foundation(
     result: GradingResult,
     natural_h: np.ndarray,
     building_volume: Volume | None,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
 ) -> list[ViolationItem]:
-    """建物床・基礎・擁壁底面の自然固体地盤への 100% 接地を検証する。"""
+    """建物床・基礎・擁壁底面の自然固体地盤への 100% 接地を PhysicalShape/面接触で検証する。"""
     vol = result.volume
     ox, oz, min_y = result.origin_x, result.origin_z, result.min_y
     pad_y = result.pad_y
@@ -87,20 +195,31 @@ def _detect_ungrounded_foundation(
             lx, lz = x - ox, z - oz
             nat = int(natural_h[lz, lx])
             top_pos = Vec3(x, pad_y, z)
-            if not is_structural_solid_block(vol.get(top_pos)):
+            if not is_structural_solid_block(vol.get(top_pos), physical_shapes=physical_shapes):
                 bad_foundation.append(top_pos)
                 continue
-            # 自然地盤（および少なくとも pad_y - 1）から pad_y までの鉛直連続性
+            # 自然地盤（および少なくとも pad_y - 1）から pad_y までの鉛直堅固面接触連続性
             check_bot = max(min_y, min(nat, pad_y - 1))
             for y in range(check_bot, pad_y + 1):
                 p = Vec3(x, y, z)
-                if not is_structural_solid_block(vol.get(p)):
+                if not is_structural_solid_block(vol.get(p), physical_shapes=physical_shapes):
+                    bad_foundation.append(p)
+                    break
+                if y > check_bot and not _has_vertical_sturdy_support(
+                    vol, p, physical_shapes=physical_shapes, shape_cache=shape_cache
+                ):
                     bad_foundation.append(p)
                     break
     else:
-        # stilts: foundation_contact_cells 自体が固体で存在すること
+        # stilts: foundation_contact_cells が上面堅固かつ接地束柱へ面接触連結されていること
+        connected_girders = _grounded_stilt_girder_cells(
+            result,
+            natural_h,
+            physical_shapes=physical_shapes,
+            shape_cache=shape_cache,
+        )
         for pos in sorted(result.foundation_contact_cells, key=lambda p: (p.y, p.z, p.x)):
-            if not is_structural_solid_block(vol.get(pos)):
+            if pos not in connected_girders:
                 bad_foundation.append(pos)
 
     if bad_foundation:
@@ -128,29 +247,66 @@ def _detect_ungrounded_foundation(
         b_bounds = building_volume.bounds()
         if b_bounds is not None:
             b_min_y = b_bounds.min.y
-            bad_bldg: list[Vec3] = []
-            stilt_girders_xz = {
-                (p.x, p.z)
-                for p in result.foundation_contact_cells
-                if is_structural_solid_block(vol.get(p))
+            base_cells: dict[Vec3, BlockState] = {
+                pos: state
+                for pos, state in building_volume
+                if pos.y == b_min_y and not is_air_state(state)
             }
-            for pos, state in building_volume:
-                if not is_structural_solid_block(state):
-                    continue
-                if pos.y != b_min_y:
-                    continue
-                below = Vec3(pos.x, pos.y - 1, pos.z)
-                if is_structural_solid_block(vol.get(below)):
-                    continue
-                if result.strategy == "stilts" and pos.y == pad_y + 1:
-                    # 高床床スパンは最寄り貫梁/束柱から水平距離 2 以内なら支持済み
-                    if stilt_girders_xz:
-                        min_d = min(
-                            abs(pos.x - gx) + abs(pos.z - gz) for gx, gz in stilt_girders_xz
-                        )
-                        if min_d <= 2:
+            bad_bldg: list[Vec3] = []
+            if result.strategy == "stilts" and b_min_y == pad_y + 1:
+                connected_girders = _grounded_stilt_girder_cells(
+                    result,
+                    natural_h,
+                    physical_shapes=physical_shapes,
+                    shape_cache=shape_cache,
+                )
+                # 直接接地（直下梁/地盤と上面堅固＋面接触）セルから水平面接触で最大 2 マス到達可を判定
+                supported_dist: dict[Vec3, int] = {}
+                queue_b: deque[Vec3] = deque()
+                for pos, state in sorted(base_cells.items(), key=lambda kv: (kv[0].z, kv[0].x)):
+                    below = Vec3(pos.x, pos.y - 1, pos.z)
+                    below_state = vol.get(below)
+                    direct_ok = (
+                        (below in connected_girders or below not in result.foundation_contact_cells)
+                        and is_structural_solid_block(below_state, physical_shapes=physical_shapes)
+                        and _has_face_contact(below_state, "up", state, shape_cache)
+                    )
+                    if direct_ok:
+                        supported_dist[pos] = 0
+                        queue_b.append(pos)
+
+                horiz_faces = (
+                    ("east", Vec3(1, 0, 0)),
+                    ("west", Vec3(-1, 0, 0)),
+                    ("south", Vec3(0, 0, 1)),
+                    ("north", Vec3(0, 0, -1)),
+                )
+                while queue_b:
+                    cur = queue_b.popleft()
+                    d = supported_dist[cur]
+                    if d >= 2:
+                        continue
+                    cur_state = base_cells[cur]
+                    for face, delta in horiz_faces:
+                        nb = cur + delta
+                        if nb not in base_cells or nb in supported_dist:
                             continue
-                bad_bldg.append(pos)
+                        if _has_face_contact(cur_state, face, base_cells[nb], shape_cache):
+                            supported_dist[nb] = d + 1
+                            queue_b.append(nb)
+
+                for pos in sorted(base_cells, key=lambda p: (p.z, p.x)):
+                    if pos not in supported_dist:
+                        bad_bldg.append(pos)
+            else:
+                for pos, state in sorted(base_cells.items(), key=lambda kv: (kv[0].z, kv[0].x)):
+                    below = Vec3(pos.x, pos.y - 1, pos.z)
+                    below_state = vol.get(below)
+                    if is_structural_solid_block(
+                        below_state, physical_shapes=physical_shapes
+                    ) and _has_face_contact(below_state, "up", state, shape_cache):
+                        continue
+                    bad_bldg.append(pos)
 
             if bad_bldg:
                 ordered = tuple(sorted(set(bad_bldg), key=lambda p: (p.y, p.z, p.x)))
@@ -184,16 +340,25 @@ def _detect_ungrounded_foundation(
             if not (0 <= lx < natural_h.shape[1] and 0 <= lz < natural_h.shape[0]):
                 continue
             nat = int(natural_h[lz, lx])
-            # 実際に存在する最下セルを確認
-            present_ys = [y for y in sorted(ys) if is_structural_solid_block(vol.get(Vec3(x, y, z)))]
+            # 実際に存在する最下セルを確認（底面は上面堅固ブロックであること）
+            present_ys = [
+                y
+                for y in sorted(ys)
+                if is_structural_solid_block(vol.get(Vec3(x, y, z)), physical_shapes=physical_shapes)
+            ]
             if not present_ys:
                 bad_wall_base.append(Vec3(x, min(ys), z))
                 continue
             y_bot = present_ys[0]
-            # 自然地盤より上に浮いている、または直下に自然固体がない場合
+            # 自然地盤より上に浮いている、または直下に堅固面接触の自然固体がない場合
             if y_bot > nat + 1:
                 bad_wall_base.append(Vec3(x, y_bot, z))
-            elif y_bot > min_y and not is_structural_solid_block(vol.get(Vec3(x, y_bot - 1, z))):
+            elif y_bot > min_y and not _has_vertical_sturdy_support(
+                vol,
+                Vec3(x, y_bot, z),
+                physical_shapes=physical_shapes,
+                shape_cache=shape_cache,
+            ):
                 bad_wall_base.append(Vec3(x, y_bot, z))
 
         if bad_wall_base:
@@ -328,6 +493,9 @@ def _detect_artificial_cliff_seam(
 def _detect_retaining_wall_gap(
     result: GradingResult,
     natural_h: np.ndarray,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
 ) -> list[ViolationItem]:
     """擁壁背面の裏込め欠落および擁壁自体の鉛直途切れ・孤立を検出する。"""
     if not result.retaining_wall_cells:
@@ -348,13 +516,24 @@ def _detect_retaining_wall_gap(
     for (x, z), ys in sorted(wall_cols.items()):
         y_min, y_max = min(ys), max(ys)
 
-        # 1. 擁壁列自体の鉛直連続性チェック（底面〜頂面に空気ギャップがないこと）
+        # 1. 擁壁列自体の鉛直連続性チェック（最上部の笠木/控え壁頂部階段以外は上面堅固、最上部も面接触必須）
         for y in range(y_min, y_max + 1):
             p = Vec3(x, y, z)
-            if not is_structural_solid_block(vol.get(p)):
+            st = vol.get(p)
+            if y < y_max:
+                if not is_structural_solid_block(st, physical_shapes=physical_shapes):
+                    gap_cells.add(p)
+                    continue
+            else:
+                if st is None or is_air_state(st):
+                    gap_cells.add(p)
+                    continue
+            if y > y_min and not _has_vertical_sturdy_support(
+                vol, p, physical_shapes=physical_shapes, shape_cache=shape_cache
+            ):
                 gap_cells.add(p)
 
-        # 2. 擁壁背面の裏込め充填チェック（隣接するパッド側セルの空洞を検出）
+        # 2. 擁壁背面の裏込め充填チェック（隣接するパッド側セルの空洞・非堅固を検出）
         for dx, dz in _CARDINAL_4:
             px, pz = x + dx, z + dz
             if (px, pz) not in pad_cells:
@@ -367,17 +546,20 @@ def _detect_retaining_wall_gap(
             fill_bot = max(result.min_y + 1, min(p_nat, fill_top))
             for y in range(fill_bot, fill_top + 1):
                 back_pos = Vec3(px, y, pz)
-                if not is_structural_solid_block(vol.get(back_pos)):
+                if not is_structural_solid_block(
+                    vol.get(back_pos), physical_shapes=physical_shapes
+                ):
                     gap_cells.add(back_pos)
 
-        # 3. 擁壁セルの孤立チェック（6近傍に1つも固体がないセル）
+        # 3. 擁壁セルの孤立チェック（6近傍に面接触する隣接セルが1つもないセル）
         for y in ys:
             p = Vec3(x, y, z)
-            if not is_structural_solid_block(vol.get(p)):
+            cur_st = vol.get(p)
+            if cur_st is None or is_air_state(cur_st):
                 continue
             has_adj = any(
-                is_structural_solid_block(vol.get(p + delta))
-                for delta in DIRECTIONS.values()
+                _has_face_contact(cur_st, face, vol.get(p + delta), shape_cache)
+                for face, delta in DIRECTIONS.items()
             )
             if not has_adj:
                 gap_cells.add(p)
@@ -408,6 +590,9 @@ def _detect_retaining_wall_gap(
 def _detect_stilt_pier_ungrounded(
     result: GradingResult,
     natural_h: np.ndarray,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    shape_cache: VisualShapeCache,
 ) -> list[ViolationItem]:
     """高床束柱が自然固体地盤（水中含む）へ到達せず空中/水中で浮いている欠陥を検出する。"""
     if not result.stilt_cells and result.strategy != "stilts":
@@ -447,29 +632,39 @@ def _detect_stilt_pier_ungrounded(
             continue
         nat = int(natural_h[lz, lx])
 
-        # pad_y から下方向へ連続して存在する束柱セルを走査
+        # pad_y から下方向へ連続して存在する上面堅固な束柱セルを走査
         present_ys = [
             y
             for y in range(min(planned_ys), pad_y + 1)
-            if is_structural_solid_block(vol.get(Vec3(x, y, z)))
+            if is_structural_solid_block(vol.get(Vec3(x, y, z)), physical_shapes=physical_shapes)
         ]
         if not present_ys:
             ungrounded_piers.add(Vec3(x, min(planned_ys), z))
             continue
 
         y_bot = present_ys[0]
-        # 1. 最下セルが自然固体地盤へ到達しているか（空中・水中浮遊を検出）
+        # 1. 最下セルが自然固体地盤へ堅固面接触到達しているか（空中・水中浮遊を検出）
         if y_bot > nat + 1:
             ungrounded_piers.add(Vec3(x, y_bot, z))
             continue
-        if y_bot > min_y and not is_structural_solid_block(vol.get(Vec3(x, y_bot - 1, z))):
+        if y_bot > min_y and not _has_vertical_sturdy_support(
+            vol,
+            Vec3(x, y_bot, z),
+            physical_shapes=physical_shapes,
+            shape_cache=shape_cache,
+        ):
             ungrounded_piers.add(Vec3(x, y_bot, z))
             continue
 
-        # 2. y_bot .. pad_y の間に途切れ（空中/水中の欠損）がないか
+        # 2. y_bot .. pad_y の間に途切れ・非堅固・非面接触がないか
         for y in range(y_bot, pad_y + 1):
             p = Vec3(x, y, z)
-            if not is_structural_solid_block(vol.get(p)):
+            if not is_structural_solid_block(vol.get(p), physical_shapes=physical_shapes):
+                ungrounded_piers.add(p)
+                break
+            if y > y_bot and not _has_vertical_sturdy_support(
+                vol, p, physical_shapes=physical_shapes, shape_cache=shape_cache
+            ):
                 ungrounded_piers.add(p)
                 break
 
@@ -502,6 +697,7 @@ def verify_grading(
     natural_heightmap: np.ndarray | SurfaceHeightmap,
     building_volume: Volume | None = None,
     max_natural_step: int = 2,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
     build_id: str = "site_grading",
     revision: int = 1,
     minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
@@ -510,19 +706,47 @@ def verify_grading(
     if max_natural_step < 1:
         raise WorldForgeError(f"max_natural_step は 1 以上である必要があります: {max_natural_step}")
 
+    shapes = (
+        physical_shapes
+        if physical_shapes is not None
+        else get_default_physical_shape_registry()
+    )
+    shape_cache = VisualShapeCache(
+        lambda state: _default_visual_shape_resolver(state, shapes)
+    )
     natural_h = _resolve_natural_heightmap(natural_heightmap, grading_result)
 
     raw_violations: list[ViolationItem] = []
     raw_violations.extend(
-        _detect_ungrounded_foundation(grading_result, natural_h, building_volume)
+        _detect_ungrounded_foundation(
+            grading_result,
+            natural_h,
+            building_volume,
+            physical_shapes=shapes,
+            shape_cache=shape_cache,
+        )
     )
     raw_violations.extend(
         _detect_artificial_cliff_seam(
             grading_result, natural_h, max_natural_step=max_natural_step
         )
     )
-    raw_violations.extend(_detect_retaining_wall_gap(grading_result, natural_h))
-    raw_violations.extend(_detect_stilt_pier_ungrounded(grading_result, natural_h))
+    raw_violations.extend(
+        _detect_retaining_wall_gap(
+            grading_result,
+            natural_h,
+            physical_shapes=shapes,
+            shape_cache=shape_cache,
+        )
+    )
+    raw_violations.extend(
+        _detect_stilt_pier_ungrounded(
+            grading_result,
+            natural_h,
+            physical_shapes=shapes,
+            shape_cache=shape_cache,
+        )
+    )
 
     raw_violations.sort(
         key=lambda item: (
