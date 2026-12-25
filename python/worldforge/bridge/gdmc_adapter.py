@@ -5,20 +5,11 @@
   ``v1.8.4``（``1.8.4-1.21.11``、公開日 2026-05-29、対応版 Minecraft ``1.21.11`` Fabric/NeoForge）。
 - 基準版 Minecraft **``26.4.1``（DataVersion 5141）向け公式 GDMC-HTTP 配布は未確認・未提供**。
 
-``26.4.1`` 非対応時に ``tools/fabric-bridge`` へ差し替える際の ``LiveWorldBridge`` 境界と
-Java 側必須エンドポイント仕様:
-- Python 側は ``LiveWorldBridge`` Protocol（``get_capabilities`` / ``read_region`` /
-  ``apply_phase_ops``）のみに依存し、``diff.py`` と ``undo_journal.py`` を無変更で再利用する。
-- Java 側（``tools/fabric-bridge``、loopback 限定 HTTP + Bearer トークン認証）の必須契約:
-  1. ``GET /v1/capabilities``:
-     ``{adapterName, mcVersion, dataVersion, supportsBlockEntityRead, supportsBlockEntityWrite,
-       supportsSuppressUpdates, maxTickBudgetMs}`` を返却。
-  2. ``GET /v1/region?x&y&z&dx&dy&dz&includeNbt=true``:
-     ``ServerWorld`` メインスレッドで矩形領域のブロック状態＋完全 BlockEntity NBT（SNBT/JSON）を一括取得。
-  3. ``POST /v1/apply-phase``:
-     ``{suppressUpdates, spawnDrops, ops: [{x, y, z, id, state, nbt}]}`` を受理し、
-     ``MinecraftServer`` メインスレッド上で ``<= 15 ms/tick`` のティック分割適用を順序厳守で実行。
-     成否・部分失敗座標一覧を返却し、``setBlockState`` フラグで近傍更新・ドロップを抑止する。
+``26.4.1`` 向けライブ連携の正経路は純 Python バニラプロトコル直接接続（``VanillaProtocolBridge`` /
+``mc_protocol_26_4_1.py``、protocol 779、ローカル公式 ``server-26.4.1.jar``・Mod ゼロ）である。
+Python 側は ``LiveWorldBridge`` Protocol（``get_capabilities`` / ``read_region`` /
+``apply_phase_ops``）のみに依存し、``diff.py`` と ``undo_journal.py`` を無変更で再利用する。
+本モジュール（``GdmcHttpBridge``）は MC ``1.21.11`` 互換経路として維持する。
 """
 
 from __future__ import annotations

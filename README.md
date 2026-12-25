@@ -12,9 +12,16 @@ world-forge/
 ├── pyproject.toml                # Python >= 3.12 パッケージ定義
 ├── python/worldforge/
 │   ├── model/                    # 3D 整数座標・AABB・BlockState・直交変換
-│   └── storage/                  # Volume / RegionSpool / .schem / .litematic / StateStore / OutputLock
+│   ├── storage/                  # Volume / RegionSpool / .schem / .litematic / StateStore / OutputLock
+│   ├── blockdata/                # BlockData v3（VisualShape / PhysicalShape / OKLab 色）
+│   ├── ir/                       # Authoring IR・建築部品・屋根・地形・造成・街区融合コンパイラ
+│   ├── verify/                   # 二重形状検証エンジン（接触・ピンホール・片持ち・通行・造成）
+│   ├── render/                   # ヘッドレス撮影・カメラプランナ
+│   ├── bridge/                   # 3相混在差分・安全Undo・純Python MC 26.4.1 バニラプロトコルブリッジ
+│   └── mcp/                      # FastMCP サーバー・CLI
 └── tests/
-    └── unit/                     # 単体テスト
+    ├── unit/                     # 単体テスト
+    └── integration/              # 統合・実バニラ server-26.4.1.jar ライブ E2E テスト
 ```
 
 ## セットアップ（Python 3.12）

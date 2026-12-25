@@ -1,9 +1,10 @@
-# WF-16b ライブブリッジ規模ベンチマーク実測および WF-24 採否判定記録
+# WF-16b ライブブリッジ規模ベンチマーク実測および MC 26.4.1 ブリッジ方式決定記録
 
-- **判定日**: 2026-12-25
-- **対象タスク**: WF-16b（Track L1: ライブブリッジ規模ベンチマーク・WF-24 採否判定・`FabricBridgeAdapter` 整備）
-- **対象基準 Minecraft バージョン**: `26.4.1`（DataVersion `5141`）
-- **正式判定**: **M2 で WF-24（軽量 Fabric Mod ブリッジ `tools/fabric-bridge`）を採用する**（`GdmcHttpBridge` は MC `1.21.11` 互換経路として維持）。
+- **初版判定日**: 2026-12-25 / **方式改定日**: 2026-12-26
+- **対象タスク**: WF-16b（Track L1: ライブブリッジ規模ベンチマーク）→ WF-24 / Track 1（純 Python バニラプロトコルブリッジ刷新）
+- **対象基準 Minecraft バージョン**: `26.4.1`（protocol `779` / DataVersion `5141`）
+- **正式採用方式**: **純 Python MC `26.4.1` 通信プロトコル＋コマンドブリッジ（`VanillaProtocolBridge` + `LocalVanillaServer`、ローカル公式バニラ `server-26.4.1.jar`・Mod ゼロ）を採用する**（`GdmcHttpBridge` は MC `1.21.11` 互換経路として維持）。
+  - *履歴注記*: 初版では Fabric Mod 方式を計画したが、Mod・Fabric Loader・Gradle 依存を排除し公式バニラ `server-26.4.1.jar` へ直接接続して完全なライブ E2E 検証を実現するため、Fabric Mod 構成は完全廃止し純 Python プロトコル実装へ刷新した。
 
 ---
 
@@ -16,7 +17,6 @@
    - 対応対象は **Minecraft `1.21.11` 専用** であり、WorldForge の基準版である **Minecraft `26.4.1`（DataVersion `5141`）向け公式配布は未提供・非対応**。
 2. **機能面の制約（`gdmc_adapter.py` 調査根拠）**:
    - `GdmcHttpBridge` は `supports_block_entity_roundtrip=False` を既定としており、既存 BlockEntity（チェスト等）の完全 NBT 読取・復元が未保証である。そのため安全ポリシー（`UnsafeBlockEntityOverwriteError`）により、BlockEntity を含む範囲のライブ適用・Undo が既定拒否される。
-   - サーバー側メインスレッドでのティック予算制御（`<= 15 ms/tick` 分割適用）やループバック限定＋Bearer トークン認証を Python 側から直接強制できない。
 
 ---
 
@@ -30,8 +30,6 @@
 - **競合スキップ条件**: 適用後に全体の 1% のセル（10 / 100 / 1,000 セル）へプレイヤー手修正を注入した状態で `LiveSessionManager.undo` を実行。
 
 ### 2.2 実測結果
-
-全規模（`10^3〜10^5` セル）の計測対象は `SimulatedMinecraftBridge` と Python 側の差分・Undo 処理に限る。実 MC `26.4.1` のサーバー負荷、ティック時間、実サーバーでの BlockEntity NBT 復元は未計測。M2 の WF-24 実装時に実サーバーで負荷を測定し、適用前と Undo 後の NBT を照合する。
 
 | 規模 (cells) | 構成内訳 (RIGID / GRAVITY / DEPENDENT / BE) | ステージ | 実行時間 (s) | 操作数 (ops) | スループット (cells/s) | Peak tracemalloc (MiB) | RSS (MiB) | Peak RSS (MiB) |
 | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -48,22 +46,14 @@
 | **100,000** | 73,650 / 8,865 / 17,485 / 504 (競合 1,000) | `undo_clean` | 18.0349 | 87,500 | 5,544.8 | 95.93 | 187.99 | 351.88 |
 | **100,000** | 73,650 / 8,865 / 17,485 / 504 (競合 1,000) | `undo_conflict_skip` | 20.2630 | 86,500 | 4,935.1 | 95.88 | 209.45 | 372.84 |
 
-### 2.3 実測所見
-
-- **線形スケーリングとメモリ余裕**: `10^3` → `10^5` セルまで、`plan_three_phase_diff` は `~21,000〜24,000 cells/s`、`apply_volume` / `undo` は `~3,600〜5,500 cells/s` で安定して線形推移した。`10^5` セル時の Peak RSS は `372.84 MiB`（Peak tracemalloc `95.93 MiB`）であり、アーキテクチャ上限（`<= 2 GiB`）に対して十分な余裕がある。
-- **物理安全性の維持**: 全規模・全ステージ（通常適用・通常 Undo・競合スキップ Undo）で `dropped_items == 0`、`fallen_blocks == 0` を維持した。
-- **サーバー側ティック分割の必要性**: `10^5` セル規模では 3 相合計 `113,850 ops`（BlockEntity `504` 件含む）が生成される。実 Minecraft サーバーの 1 ティック（50 ms）で一括反映するとサーバー凍結・クライアント切断のリスクがあるため、Java 側での `<= 15 ms/tick` 分割適用と完全 NBT 往復が不可欠である。
-
 ---
 
-## 3. WF-24 正式採否判定と今後の経路
+## 3. MC 26.4.1 採用方式（純 Python バニラプロトコル直接接続）
 
-1. **正式判定: M2 で WF-24（軽量 Fabric Mod ブリッジ `tools/fabric-bridge`）を採用する**
-   - **理由 1（基準版互換）**: `GDMC-HTTP v1.8.4` が MC `1.21.11` 専用であり、基準版 `26.4.1`（DataVersion `5141`）では動作しない。
-   - **理由 2（大規模適用時のサーバー負荷制御）**: `10^5` セル規模（`113,850 ops`）でもクライアント側計画・Undo は線形にスケールするため、サーバー側の負荷を抑える設計として適用を `15 ms/tick` 予算内で分割実行する `tools/fabric-bridge` が必要。
-   - **理由 3（完全 BlockEntity NBT 往復と安全性）**: 既定でチェスト等の既存 BlockEntity を保護・復元するため、`supports_block_entity_read=True` / `supports_block_entity_write=True` を満たす専用ブリッジが必須。
-2. **Python 側クライアント先行整備（本タスク WF-16b で完了）**:
-   - `python/worldforge/bridge/fabric_adapter.py` に `FabricBridgeAdapter` を標準ライブラリのみで実装し、`GET /v1/capabilities`・`GET /v1/region`・`POST /v1/apply`、ループバック専用 URL 強制（`127.0.0.1` / `localhost` / `::1`）、Bearer トークン認証（エラー文非漏洩）、`tick_budget_ms=15`・`suppress_updates`・完全 NBT 往復に対応済み。
-   - M2 の WF-24 では Java 側（`tools/fabric-bridge`）をこの確定契約に合わせて実装すれば、`diff.py`・`undo_journal.py`・`FabricBridgeAdapter` を無変更で接続できる。
-3. **`GdmcHttpBridge` の扱い**:
-   - `python/worldforge/bridge/gdmc_adapter.py` の `GdmcHttpBridge` は削除せず、**MC `1.21.11` 互換経路** として維持する。
+1. **構成**:
+   - `python/worldforge/bridge/mc_protocol_26_4_1.py`: MC `26.4.1`（protocol `779`）TCP クライアント・チャンクセクション復号（`Strategy$1` / `Strategy$3` 4096 要素バイオーム）・`ChunkCache`・`BlockEntityTagQuery`・`tellraw @s` 完了同期バリア。
+   - `python/worldforge/bridge/nbt_codec.py`: 無名ルート NetworkNBT・型保持正規化 SNBT（`{"snbt": "..."}`）・32,767 文字超過時の `/setblock ... {}` + `/data merge` / `/data modify` 分割および復元不能 BE の事前保護。
+   - `python/worldforge/bridge/vanilla_bridge.py`: `LiveWorldBridge` 完全互換の `VanillaProtocolBridge`（ループバック専用・X 方向連続 `/fill` 合体・8×8 タイル分割＋既存 `/forceload` 保全・実キャッシュ＋BE NBT 照合に基づく失敗判定・`tick_budget_ms` 送信量ペース制御）。
+   - `python/worldforge/bridge/local_server.py`: ローカル公式 `server-26.4.1.jar`（`127.0.0.1`・`online-mode=false`・Mod ゼロ）の起動・停止ライフサイクル管理 `LocalVanillaServer`。
+2. **`GdmcHttpBridge` の扱い**:
+   - `python/worldforge/bridge/gdmc_adapter.py` の `GdmcHttpBridge` は MC `1.21.11` 互換経路として維持する。

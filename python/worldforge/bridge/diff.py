@@ -201,6 +201,9 @@ _BLOCK_ENTITY_EXACT = frozenset(
         "suspicious_sand",
         "suspicious_gravel",
         "creaking_heart",
+        "copper_golem_statue",
+        "moving_piston",
+        "potent_sulfur",
         "end_gateway",
         "end_portal",
         "test_block",
@@ -215,10 +218,12 @@ _BLOCK_ENTITY_SUFFIXES = (
     "_chest",
     "_shelf",
     "_banner",
-    "_bed",
     "_skull",
     "_head",
+    "_copper_golem_statue",
 )
+
+_BLOCK_ENTITY_EXCLUDE = frozenset({"piston_head"})
 
 _FACING_VECTORS: dict[str, Vec3] = {
     "north": Vec3(0, 0, -1),
@@ -285,10 +290,12 @@ def is_air(state: BlockState | None) -> bool:
 
 
 def is_block_entity(state: BlockState | None) -> bool:
-    """NBT を保持しうる BlockEntity ブロックかを判定する。"""
+    """NBT を保持しうる BlockEntity ブロックかを判定する（MC 26.4.1 BlockEntityTypes 準拠）。"""
     if is_air(state):
         return False
     name = _short_name(state)
+    if name in _BLOCK_ENTITY_EXCLUDE:
+        return False
     if name in _BLOCK_ENTITY_EXACT:
         return True
     return name.endswith(_BLOCK_ENTITY_SUFFIXES)

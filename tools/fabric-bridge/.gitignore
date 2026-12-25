@@ -1,7 +1,0 @@
-# Gradle outputs & caches (never commit build outputs or JARs)
-.gradle/
-build/
-run/
-out/
-*.jar
-*.class

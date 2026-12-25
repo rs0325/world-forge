@@ -68,6 +68,7 @@ class TransactionRecord:
     partial_failures: tuple[tuple[Vec3, str], ...]
     timestamp: str
     status: str = "applied"
+    uncertain_cells: frozenset[Vec3] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,18 @@ def _deserialize_failures(raw: str) -> tuple[tuple[Vec3, str], ...]:
     return tuple((Vec3.from_seq(item["pos"]), str(item["error"])) for item in data)
 
 
+def _serialize_positions(positions: Iterable[Vec3]) -> str:
+    ordered = sorted(set(positions), key=lambda p: (p.y, p.z, p.x))
+    return json.dumps([pos.to_list() for pos in ordered], ensure_ascii=False)
+
+
+def _deserialize_positions(raw: str | None) -> frozenset[Vec3]:
+    if not raw:
+        return frozenset()
+    data = json.loads(raw)
+    return frozenset(Vec3.from_seq(item) for item in data)
+
+
 class UndoJournal:
     """SQLite ベースの永続トランザクションジャーナル。"""
 
@@ -162,10 +175,19 @@ class UndoJournal:
                 applied_cells TEXT NOT NULL,
                 partial_failures TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
-                status TEXT NOT NULL
+                status TEXT NOT NULL,
+                uncertain_cells TEXT NOT NULL DEFAULT '[]'
             )
             """
         )
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if "uncertain_cells" not in cols:
+            self._conn.execute(
+                "ALTER TABLE transactions ADD COLUMN uncertain_cells TEXT NOT NULL DEFAULT '[]'"
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -183,8 +205,8 @@ class UndoJournal:
                 """
                 INSERT INTO transactions (
                     tx_id, build_id, bounds, before_cells, applied_cells,
-                    partial_failures, timestamp, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    partial_failures, timestamp, status, uncertain_cells
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.tx_id,
@@ -195,6 +217,7 @@ class UndoJournal:
                     _serialize_failures(record.partial_failures),
                     record.timestamp,
                     record.status,
+                    _serialize_positions(record.uncertain_cells),
                 ),
             )
 
@@ -202,7 +225,7 @@ class UndoJournal:
         row = self._conn.execute(
             """
             SELECT tx_id, build_id, bounds, before_cells, applied_cells,
-                   partial_failures, timestamp, status
+                   partial_failures, timestamp, status, uncertain_cells
             FROM transactions
             WHERE tx_id = ?
             """,
@@ -219,6 +242,7 @@ class UndoJournal:
             partial_failures=_deserialize_failures(row[5]),
             timestamp=row[6],
             status=row[7],
+            uncertain_cells=_deserialize_positions(row[8]),
         )
 
     def list_transactions(self, build_id: str | None = None) -> list[TransactionRecord]:
@@ -226,7 +250,7 @@ class UndoJournal:
             rows = self._conn.execute(
                 """
                 SELECT tx_id, build_id, bounds, before_cells, applied_cells,
-                       partial_failures, timestamp, status
+                       partial_failures, timestamp, status, uncertain_cells
                 FROM transactions
                 ORDER BY timestamp ASC, tx_id ASC
                 """
@@ -235,7 +259,7 @@ class UndoJournal:
             rows = self._conn.execute(
                 """
                 SELECT tx_id, build_id, bounds, before_cells, applied_cells,
-                       partial_failures, timestamp, status
+                       partial_failures, timestamp, status, uncertain_cells
                 FROM transactions
                 WHERE build_id = ?
                 ORDER BY timestamp ASC, tx_id ASC
@@ -252,6 +276,7 @@ class UndoJournal:
                 partial_failures=_deserialize_failures(row[5]),
                 timestamp=row[6],
                 status=row[7],
+                uncertain_cells=_deserialize_positions(row[8]),
             )
             for row in rows
         ]
@@ -382,16 +407,22 @@ class LiveSessionManager:
         allow_unsafe_block_entity_overwrite: bool,
     ) -> None:
         """NBT 復元未確認の既存 BlockEntity を変更・撤去対象に含む場合は拒否する。"""
-        caps = self.bridge.get_capabilities()
-        if allow_unsafe_block_entity_overwrite or caps.can_safely_roundtrip_block_entities:
+        if allow_unsafe_block_entity_overwrite:
             return
-        unsafe: dict[Vec3, str] = {}
-        for pos in diff.touched_positions:
-            state = snapshot.state_at(pos)
-            if is_block_entity(state):
-                unsafe[pos] = state.id
-        if unsafe:
-            raise UnsafeBlockEntityOverwriteError(unsafe.keys(), unsafe)
+        caps = self.bridge.get_capabilities()
+        if not caps.can_safely_roundtrip_block_entities:
+            unsafe: dict[Vec3, str] = {}
+            for pos in diff.touched_positions:
+                state = snapshot.state_at(pos)
+                if is_block_entity(state):
+                    unsafe[pos] = state.id
+            if unsafe:
+                raise UnsafeBlockEntityOverwriteError(unsafe.keys(), unsafe)
+            return
+
+        validator = getattr(self.bridge, "validate_safe_block_entity_overwrites", None)
+        if callable(validator):
+            validator(snapshot, diff.touched_positions)
 
     def apply_volume(
         self,
@@ -438,6 +469,7 @@ class LiveSessionManager:
             self.bridge, target_bounds
         )
 
+        canonicalize = getattr(self.bridge, "canonicalize_state", None)
         after_volume, after_nbt = _copy_snapshot_as_volume(before_snapshot)
         if pos_filter is not None:
             # 指定セル集合のみ最新スナップショットへ上書きし、対象外セルは一切巻き戻さない。
@@ -449,7 +481,8 @@ class LiveSessionManager:
                     after_volume.set(pos, AIR)
                     after_nbt.pop(pos, None)
                 else:
-                    after_volume.set(pos, target_state)
+                    norm_state = canonicalize(target_state) if callable(canonicalize) else target_state
+                    after_volume.set(pos, norm_state)
                     if target_nbt and pos in target_nbt:
                         after_nbt[pos] = copy.deepcopy(target_nbt[pos])
                     else:
@@ -462,7 +495,8 @@ class LiveSessionManager:
                     after_nbt.pop(pos, None)
             for pos, state in target_volume:
                 if target_bounds.contains(pos):
-                    after_volume.set(pos, state)
+                    norm_state = canonicalize(state) if callable(canonicalize) else state
+                    after_volume.set(pos, norm_state)
                     if target_nbt and pos in target_nbt:
                         after_nbt[pos] = copy.deepcopy(target_nbt[pos])
                     else:
@@ -483,36 +517,124 @@ class LiveSessionManager:
 
         applied_count = 0
         failures: list[tuple[Vec3, str]] = []
-        for phase_ops in (diff.phase1_remove, diff.phase2_rigid, diff.phase3_place):
+        failed_pos_set: set[Vec3] = set()
+        uncertain_exec_pos_set: set[Vec3] = set()
+        confirmed_ops: dict[Vec3, Any] = {}
+        phases = (diff.phase1_remove, diff.phase2_rigid, diff.phase3_place)
+
+        for phase_idx, phase_ops in enumerate(phases):
             if not phase_ops:
                 continue
-            res = self.bridge.apply_phase_ops(phase_ops, suppress_updates=suppress_updates)
+            try:
+                res = self.bridge.apply_phase_ops(phase_ops, suppress_updates=suppress_updates)
+            except Exception as exc:
+                for op in phase_ops:
+                    failures.append((op.pos, f"phase {phase_idx + 1} error: {exc}"))
+                    failed_pos_set.add(op.pos)
+                    uncertain_exec_pos_set.add(op.pos)
+                    confirmed_ops.pop(op.pos, None)
+                for rem_ops in phases[phase_idx + 1 :]:
+                    for op in rem_ops:
+                        failures.append((op.pos, f"aborted after phase {phase_idx + 1} error: {exc}"))
+                        failed_pos_set.add(op.pos)
+                break
+
             applied_count += res.applied_count
+            phase_failed = {pos for pos, _ in res.failed_ops}
+            for op in phase_ops:
+                if op.pos not in phase_failed:
+                    confirmed_ops[op.pos] = op
+                else:
+                    uncertain_exec_pos_set.add(op.pos)
+                    confirmed_ops.pop(op.pos, None)
+
             if res.failed_ops:
                 failures.extend(res.failed_ops)
+                failed_pos_set.update(phase_failed)
+                # フェーズ途中失敗時は後続フェーズを中止し、前段確認済みセルは保全する
+                for rem_ops in phases[phase_idx + 1 :]:
+                    for op in rem_ops:
+                        failures.append((op.pos, f"aborted after phase {phase_idx + 1} failure"))
+                        failed_pos_set.add(op.pos)
+                break
 
-        # 適用後読戻し（Readback）で実適用結果を確定記録する。
-        readback_snapshot = self.bridge.read_region(read_bounds)
-        failed_pos_set = {pos for pos, _ in failures}
+        # 適用後読戻し（Readback）。通信断で読戻しに失敗しても途中変更済み分の Undo 記録は必ず保存する。
+        readback_snapshot: WorldSnapshot | None = None
+        try:
+            readback_snapshot = self.bridge.read_region(read_bounds)
+        except Exception as exc:
+            readback_err = f"readback failed: {exc}"
+            for pos in sorted(diff.touched_positions, key=lambda p: (p.y, p.z, p.x)):
+                if pos not in failed_pos_set and pos not in confirmed_ops:
+                    failures.append((pos, readback_err))
+                    failed_pos_set.add(pos)
+            if not failures:
+                failures.append((target_bounds.min, readback_err))
+
+        caps = self.bridge.get_capabilities()
+        nbt_matcher = getattr(self.bridge, "nbt_matches", None)
+
+        def _nbt_eq(actual: dict[str, Any] | None, expected: dict[str, Any] | None) -> bool:
+            if callable(nbt_matcher):
+                return bool(nbt_matcher(actual, expected))
+            return actual == expected
 
         before_cells: dict[Vec3, CellRecord] = {}
         applied_cells: dict[Vec3, CellRecord] = {}
+        uncertain_cells: set[Vec3] = set()
         for pos in sorted(diff.touched_positions, key=lambda p: (p.y, p.z, p.x)):
             b_state = before_snapshot.state_at(pos)
             b_nbt = before_snapshot.nbt_at(pos)
-            r_state = readback_snapshot.state_at(pos)
-            r_nbt = readback_snapshot.nbt_at(pos)
             before_cells[pos] = CellRecord(state=b_state, nbt=b_nbt)
-            applied_cells[pos] = CellRecord(state=r_state, nbt=r_nbt)
-
             expected_state = after_volume.get(pos) or AIR
-            if r_state != expected_state and pos not in failed_pos_set:
-                failures.append(
-                    (
-                        pos,
-                        f"readback mismatch: expected {expected_state}, actual {r_state}",
+            expected_nbt = after_nbt.get(pos)
+
+            if readback_snapshot is not None:
+                r_state = readback_snapshot.state_at(pos)
+                r_nbt = readback_snapshot.nbt_at(pos)
+                if pos in uncertain_exec_pos_set:
+                    # 実行失敗セルが変更前状態と完全一致（未変更）の場合のみ記録し、
+                    # 変更前と異なる場合（部分書込・第三者変更の可能性）は結果不明として通常 Undo から除外する
+                    if r_state == b_state and (
+                        not caps.supports_block_entity_read or _nbt_eq(r_nbt, b_nbt)
+                    ):
+                        applied_cells[pos] = CellRecord(state=r_state, nbt=r_nbt)
+                    else:
+                        uncertain_cells.add(pos)
+                else:
+                    applied_cells[pos] = CellRecord(state=r_state, nbt=r_nbt)
+                    if pos not in failed_pos_set:
+                        if r_state != expected_state:
+                            failures.append(
+                                (
+                                    pos,
+                                    f"readback mismatch: expected {expected_state}, actual {r_state}",
+                                )
+                            )
+                        elif (
+                            caps.can_safely_roundtrip_block_entities
+                            and is_block_entity(expected_state)
+                            and not _nbt_eq(r_nbt, expected_nbt)
+                        ):
+                            failures.append(
+                                (
+                                    pos,
+                                    f"readback nbt mismatch: expected {expected_nbt}, actual {r_nbt}",
+                                )
+                            )
+            else:
+                # 読戻し不能（通信断）: 実行失敗/未確認セルは通常 Undo から除外し、
+                # 前段フェーズで確認済みのセルのみ最終確認済み状態を記録する
+                if pos in uncertain_exec_pos_set:
+                    uncertain_cells.add(pos)
+                elif pos in confirmed_ops:
+                    conf_op = confirmed_ops[pos]
+                    applied_cells[pos] = CellRecord(
+                        state=conf_op.state,
+                        nbt=copy.deepcopy(conf_op.nbt) if conf_op.nbt is not None else None,
                     )
-                )
+                else:
+                    uncertain_cells.add(pos)
 
         tx_id = uuid.uuid4().hex
         status = "partial_failure" if failures else "applied"
@@ -525,6 +647,7 @@ class LiveSessionManager:
             partial_failures=tuple(failures),
             timestamp=datetime.now(timezone.utc).isoformat(),
             status=status,
+            uncertain_cells=frozenset(uncertain_cells),
         )
         self.journal.record_transaction(record)
 
@@ -569,15 +692,21 @@ class LiveSessionManager:
             self.bridge, base_bounds
         )
         caps = self.bridge.get_capabilities()
+        nbt_matcher = getattr(self.bridge, "nbt_matches", None)
 
-        # 競合検知: 適用後読戻し状態（applied_cells）と現在のワールド状態を照合する。
+        def _nbt_eq(actual: dict[str, Any] | None, expected: dict[str, Any] | None) -> bool:
+            if callable(nbt_matcher):
+                return bool(nbt_matcher(actual, expected))
+            return actual == expected
+
+        # 競合検知: 適用確認済み状態（applied_cells）と現在のワールド状態を照合する。
         conflicts: list[Vec3] = []
         conflict_set: set[Vec3] = set()
         for pos, applied_rec in record.applied_cells.items():
             cur_state = current_snapshot.state_at(pos)
             cur_nbt = current_snapshot.nbt_at(pos)
             state_changed = cur_state != applied_rec.state
-            nbt_changed = caps.supports_block_entity_read and (cur_nbt != applied_rec.nbt)
+            nbt_changed = caps.supports_block_entity_read and (not _nbt_eq(cur_nbt, applied_rec.nbt))
             if state_changed or nbt_changed:
                 conflicts.append(pos)
                 conflict_set.add(pos)
@@ -585,9 +714,14 @@ class LiveSessionManager:
         conflicts.sort(key=lambda p: (p.y, p.z, p.x))
 
         # 逆差分ターゲット（current -> before）を構築。
-        # 既定では競合セルと、逆差分の退避処理で競合セルに触れる支持体も不動点まで保留・除外する。
-        excluded_set: set[Vec3] = set() if force_overwrite_conflicts else set(conflict_set)
-        deferred_set: set[Vec3] = set()
+        # 既定では競合セル・結果不明/失敗セル（uncertain_cells）・およびそれらに退避で触れる支持体を
+        # 不動点まで保留・除外し、第三者変更の上書きを防ぐ。
+        excluded_set: set[Vec3] = (
+            set() if force_overwrite_conflicts else (set(conflict_set) | set(record.uncertain_cells))
+        )
+        deferred_set: set[Vec3] = (
+            set() if force_overwrite_conflicts else set(record.uncertain_cells)
+        )
 
         while True:
             target_volume, target_nbt = _copy_snapshot_as_volume(current_snapshot)
@@ -646,16 +780,29 @@ class LiveSessionManager:
         )
 
         failures: list[tuple[Vec3, str]] = []
-        for phase_ops in (
+        undo_phases = (
             reverse_diff.phase1_remove,
             reverse_diff.phase2_rigid,
             reverse_diff.phase3_place,
-        ):
+        )
+        for phase_idx, phase_ops in enumerate(undo_phases):
             if not phase_ops:
                 continue
-            res = self.bridge.apply_phase_ops(phase_ops, suppress_updates=suppress_updates)
+            try:
+                res = self.bridge.apply_phase_ops(phase_ops, suppress_updates=suppress_updates)
+            except Exception as exc:
+                for op in phase_ops:
+                    failures.append((op.pos, f"undo phase {phase_idx + 1} error: {exc}"))
+                for rem_ops in undo_phases[phase_idx + 1 :]:
+                    for op in rem_ops:
+                        failures.append((op.pos, f"undo aborted after phase {phase_idx + 1} error: {exc}"))
+                break
             if res.failed_ops:
                 failures.extend(res.failed_ops)
+                for rem_ops in undo_phases[phase_idx + 1 :]:
+                    for op in rem_ops:
+                        failures.append((op.pos, f"undo aborted after phase {phase_idx + 1} failure"))
+                break
 
         # 最終読戻し照合
         final_snapshot = self.bridge.read_region(read_bounds)
@@ -665,7 +812,7 @@ class LiveSessionManager:
             expected_rec = record.before_cells[pos]
             actual_state = final_snapshot.state_at(pos)
             actual_nbt = final_snapshot.nbt_at(pos)
-            nbt_ok = (not caps.supports_block_entity_read) or (actual_nbt == expected_rec.nbt)
+            nbt_ok = (not caps.supports_block_entity_read) or _nbt_eq(actual_nbt, expected_rec.nbt)
             if actual_state == expected_rec.state and nbt_ok:
                 restored_count += 1
             elif pos not in failed_pos_set:
