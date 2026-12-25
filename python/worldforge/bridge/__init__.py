@@ -1,5 +1,14 @@
 """WorldForge ライブワールド連携・3相混在差分・安全 Undo パッケージ。"""
 
+from worldforge.bridge.benchmark import (
+    MixedScene,
+    ScaleBenchmarkResult,
+    StageMetrics,
+    format_markdown_table,
+    generate_mixed_scene,
+    run_benchmark_suite,
+    run_scale_benchmark,
+)
 from worldforge.bridge.diff import (
     AIR,
     BlockCategory,
@@ -11,6 +20,11 @@ from worldforge.bridge.diff import (
     is_block_entity,
     plan_three_phase_diff,
     support_positions,
+)
+from worldforge.bridge.fabric_adapter import (
+    DEFAULT_FABRIC_BRIDGE_URL,
+    DEFAULT_TICK_BUDGET_MS,
+    FabricBridgeAdapter,
 )
 from worldforge.bridge.gdmc_adapter import (
     GDMC_LATEST_VERIFIED_MC_VERSION,
@@ -44,12 +58,18 @@ __all__ = [
     "BlockOp",
     "BridgeConnectionError",
     "CellRecord",
+    "DEFAULT_FABRIC_BRIDGE_URL",
+    "DEFAULT_TICK_BUDGET_MS",
+    "FabricBridgeAdapter",
     "GDMC_LATEST_VERIFIED_MC_VERSION",
     "GDMC_LATEST_VERIFIED_RELEASE",
     "GdmcHttpBridge",
     "LiveSessionManager",
     "LiveWorldBridge",
+    "MixedScene",
+    "ScaleBenchmarkResult",
     "SimulatedMinecraftBridge",
+    "StageMetrics",
     "TARGET_BASELINE_MC_VERSION",
     "TargetCapabilities",
     "ThreePhaseDiff",
@@ -60,8 +80,12 @@ __all__ = [
     "WorldSnapshot",
     "classify_block",
     "coupled_positions",
+    "format_markdown_table",
+    "generate_mixed_scene",
     "is_air",
     "is_block_entity",
     "plan_three_phase_diff",
+    "run_benchmark_suite",
+    "run_scale_benchmark",
     "support_positions",
 ]
