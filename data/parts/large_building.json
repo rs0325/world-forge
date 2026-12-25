@@ -1,0 +1,434 @@
+{
+  "catalogVersion": "worldforge.parts.v1",
+  "styles": {
+    "stone_keep": {
+      "description": "石造円筒塔・城砦建築の既定材質役割プリセット",
+      "roles": {
+        "foundation": "minecraft:deepslate_bricks",
+        "floor": "minecraft:stone_bricks",
+        "pillar": "minecraft:stone_bricks",
+        "beam": "minecraft:dark_oak_log",
+        "wall": "minecraft:stone_bricks",
+        "gable_wall": "minecraft:stone_bricks",
+        "arch_stone": "minecraft:stone_bricks",
+        "column_base": "minecraft:polished_andesite",
+        "brace_stairs": "minecraft:stone_brick_stairs",
+        "belt_stairs": "minecraft:stone_brick_stairs",
+        "rafter_slab": "minecraft:dark_oak_slab",
+        "portico_slab": "minecraft:stone_brick_slab",
+        "roof_stairs": "minecraft:deepslate_tile_stairs",
+        "roof_backing": "minecraft:deepslate_tile_stairs",
+        "roof_ridge_beam": "minecraft:deepslate_bricks",
+        "roof_ridge_cap": "minecraft:deepslate_tile_slab",
+        "door": "minecraft:dark_oak_door",
+        "door_step": "minecraft:stone_brick_slab",
+        "trim_stairs": "minecraft:stone_brick_stairs",
+        "corbel_stairs": "minecraft:stone_brick_stairs",
+        "capital_stairs": "minecraft:stone_brick_stairs",
+        "glazing": "minecraft:iron_bars",
+        "shutter": "minecraft:dark_oak_trapdoor",
+        "lantern": "minecraft:lantern",
+        "lantern_bracket": "minecraft:dark_oak_fence",
+        "chandelier_chain": "minecraft:iron_bars",
+        "chandelier_arm": "minecraft:dark_oak_fence",
+        "bookshelf": "minecraft:bookshelf",
+        "table_top": "minecraft:dark_oak_slab",
+        "table_leg": "minecraft:dark_oak_fence",
+        "chair_stairs": "minecraft:dark_oak_stairs",
+        "planter_soil": "minecraft:dirt",
+        "planter_trim": "minecraft:dark_oak_trapdoor",
+        "planter_plant": "minecraft:oak_leaves",
+        "hearth_base": "minecraft:cobblestone",
+        "hearth_trim": "minecraft:stone_brick_stairs",
+        "hearth_slab": "minecraft:stone_brick_slab",
+        "hearth_fire": "minecraft:campfire"
+      },
+      "defaultRoof": {
+        "type": "gable",
+        "axis": "x",
+        "overhang": 1,
+        "backing": true
+      }
+    },
+    "grand_hall": {
+      "description": "大型石木混造ホール・講堂の既定材質役割プリセット",
+      "roles": {
+        "foundation": "minecraft:stone_bricks",
+        "floor": "minecraft:spruce_planks",
+        "pillar": "minecraft:spruce_log",
+        "beam": "minecraft:spruce_log",
+        "wall": "minecraft:stone_bricks",
+        "gable_wall": "minecraft:white_terracotta",
+        "arch_stone": "minecraft:stone_bricks",
+        "column_base": "minecraft:polished_andesite",
+        "brace_stairs": "minecraft:spruce_stairs",
+        "belt_stairs": "minecraft:stone_brick_stairs",
+        "rafter_slab": "minecraft:spruce_slab",
+        "portico_slab": "minecraft:stone_brick_slab",
+        "roof_stairs": "minecraft:spruce_stairs",
+        "roof_backing": "minecraft:spruce_stairs",
+        "roof_ridge_beam": "minecraft:spruce_log",
+        "roof_ridge_cap": "minecraft:spruce_slab",
+        "door": "minecraft:spruce_door",
+        "door_step": "minecraft:stone_brick_slab",
+        "trim_stairs": "minecraft:spruce_stairs",
+        "corbel_stairs": "minecraft:spruce_stairs",
+        "capital_stairs": "minecraft:stone_brick_stairs",
+        "glazing": "minecraft:glass_pane",
+        "shutter": "minecraft:spruce_trapdoor",
+        "lantern": "minecraft:lantern",
+        "lantern_bracket": "minecraft:spruce_fence",
+        "chandelier_chain": "minecraft:iron_bars",
+        "chandelier_arm": "minecraft:spruce_fence",
+        "bookshelf": "minecraft:bookshelf",
+        "table_top": "minecraft:spruce_slab",
+        "table_leg": "minecraft:spruce_fence",
+        "chair_stairs": "minecraft:oak_stairs",
+        "planter_soil": "minecraft:dirt",
+        "planter_trim": "minecraft:spruce_trapdoor",
+        "planter_plant": "minecraft:oak_leaves",
+        "hearth_base": "minecraft:stone_bricks",
+        "hearth_trim": "minecraft:stone_brick_stairs",
+        "hearth_slab": "minecraft:stone_brick_slab",
+        "hearth_fire": "minecraft:campfire"
+      },
+      "defaultRoof": {
+        "type": "gable",
+        "axis": "x",
+        "overhang": 1,
+        "backing": true
+      }
+    },
+    "japanese_hall": {
+      "description": "和風建築・書院造ホールの既定材質役割プリセット",
+      "roles": {
+        "foundation": "minecraft:andesite",
+        "floor": "minecraft:birch_planks",
+        "pillar": "minecraft:dark_oak_log",
+        "beam": "minecraft:dark_oak_log",
+        "wall": "minecraft:white_concrete",
+        "gable_wall": "minecraft:white_concrete",
+        "arch_stone": "minecraft:polished_andesite",
+        "column_base": "minecraft:polished_andesite",
+        "brace_stairs": "minecraft:dark_oak_stairs",
+        "belt_stairs": "minecraft:dark_oak_stairs",
+        "rafter_slab": "minecraft:dark_oak_slab",
+        "portico_slab": "minecraft:dark_oak_slab",
+        "engawa_deck": "minecraft:spruce_planks",
+        "engawa_rail": "minecraft:dark_oak_fence",
+        "shoji": "minecraft:white_stained_glass_pane",
+        "roof_stairs": "minecraft:deepslate_tile_stairs",
+        "roof_backing": "minecraft:dark_oak_stairs",
+        "roof_ridge_beam": "minecraft:deepslate_bricks",
+        "roof_ridge_cap": "minecraft:deepslate_tile_slab",
+        "door": "minecraft:dark_oak_door",
+        "door_step": "minecraft:andesite_slab",
+        "trim_stairs": "minecraft:dark_oak_stairs",
+        "corbel_stairs": "minecraft:dark_oak_stairs",
+        "capital_stairs": "minecraft:dark_oak_stairs",
+        "glazing": "minecraft:white_stained_glass_pane",
+        "shutter": "minecraft:dark_oak_trapdoor",
+        "lantern": "minecraft:lantern",
+        "lantern_bracket": "minecraft:dark_oak_fence",
+        "chandelier_chain": "minecraft:iron_bars",
+        "chandelier_arm": "minecraft:dark_oak_fence",
+        "bookshelf": "minecraft:bookshelf",
+        "table_top": "minecraft:dark_oak_slab",
+        "table_leg": "minecraft:dark_oak_fence",
+        "chair_stairs": "minecraft:birch_stairs",
+        "planter_soil": "minecraft:dirt",
+        "planter_trim": "minecraft:dark_oak_trapdoor",
+        "planter_plant": "minecraft:oak_leaves",
+        "hearth_base": "minecraft:andesite",
+        "hearth_trim": "minecraft:stone_brick_stairs",
+        "hearth_slab": "minecraft:stone_brick_slab",
+        "hearth_fire": "minecraft:campfire"
+      },
+      "defaultRoof": {
+        "type": "gable",
+        "axis": "x",
+        "overhang": 2,
+        "backing": true
+      }
+    }
+  },
+  "parts": {
+    "opening.arch_window": {
+      "shortType": "arch_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 3],
+      "defaultSize": [3, 4],
+      "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
+      "generator": "recessed_window",
+      "primitiveGenerator": "arch_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 1, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "arch_stone": "arch_stone",
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs"
+      }
+    },
+    "opening.portico_entry": {
+      "shortType": "portico_entry",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 3],
+      "defaultSize": [3, 4],
+      "fallbackChain": ["opening.framed_door"],
+      "generator": "framed_door",
+      "primitiveGenerator": "portico_entry",
+      "clearances": [
+        { "kind": "door_exterior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [1, 1] },
+        { "kind": "door_interior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [-1, -1] }
+      ],
+      "defaultRoles": {
+        "door": "door",
+        "pillar": "pillar",
+        "portico_slab": "portico_slab",
+        "trim_stairs": "trim_stairs",
+        "door_step": "door_step"
+      }
+    },
+    "opening.engawa_bay": {
+      "shortType": "engawa_bay",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 3],
+      "defaultSize": [5, 3],
+      "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
+      "generator": "recessed_window",
+      "primitiveGenerator": "engawa_bay",
+      "clearances": [
+        { "kind": "engawa_walkway", "uInset": 0, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "engawa_deck": "engawa_deck",
+        "engawa_rail": "engawa_rail",
+        "shoji": "shoji",
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs"
+      }
+    },
+    "opening.framed_door": {
+      "shortType": "framed_door",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 3],
+      "defaultSize": [1, 3],
+      "fallbackChain": [],
+      "generator": "framed_door",
+      "clearances": [
+        { "kind": "door_exterior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [1, 1] },
+        { "kind": "door_interior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [-1, -1] }
+      ],
+      "defaultRoles": {
+        "door": "door",
+        "trim_stairs": "trim_stairs",
+        "door_step": "door_step"
+      }
+    },
+    "opening.recessed_window": {
+      "shortType": "recessed_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [2, 2],
+      "defaultSize": [2, 2],
+      "fallbackChain": ["opening.slit_window"],
+      "generator": "recessed_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 0, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs"
+      }
+    },
+    "opening.slit_window": {
+      "shortType": "slit_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 2],
+      "defaultSize": [1, 2],
+      "fallbackChain": [],
+      "generator": "slit_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 0, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing"
+      }
+    },
+    "joint.column_base": {
+      "shortType": "column_base",
+      "category": "joint",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "column_capital",
+      "primitiveGenerator": "column_base",
+      "clearances": [],
+      "defaultRoles": {
+        "column_base": "column_base",
+        "capital_stairs": "capital_stairs"
+      }
+    },
+    "joint.knee_brace": {
+      "shortType": "knee_brace",
+      "category": "joint",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west", "eaves"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "beam_corbel",
+      "primitiveGenerator": "knee_brace",
+      "clearances": [],
+      "defaultRoles": {
+        "brace_stairs": "brace_stairs",
+        "corbel_stairs": "corbel_stairs"
+      }
+    },
+    "eave.rafter_tails": {
+      "shortType": "rafter_tails",
+      "category": "eave",
+      "stage": "envelope_roof",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west", "eaves"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 1],
+      "fallbackChain": [],
+      "generator": "backed_bargeboard",
+      "primitiveGenerator": "rafter_tails",
+      "clearances": [],
+      "defaultRoles": {
+        "rafter_slab": "rafter_slab",
+        "roof_backing": "roof_backing"
+      }
+    },
+    "trim.belt_course_mitered": {
+      "shortType": "belt_course_mitered",
+      "category": "trim",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 1],
+      "fallbackChain": [],
+      "generator": "beam_corbel",
+      "primitiveGenerator": "belt_course_mitered",
+      "clearances": [],
+      "defaultRoles": {
+        "belt_stairs": "belt_stairs",
+        "corbel_stairs": "corbel_stairs"
+      }
+    },
+    "prop.bookshelf_wall": {
+      "shortType": "bookshelf_wall",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west", "floor"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 2],
+      "fallbackChain": [],
+      "generator": "hearth_assembly",
+      "primitiveGenerator": "bookshelf_wall",
+      "clearances": [],
+      "defaultRoles": {
+        "bookshelf": "bookshelf",
+        "hearth_base": "bookshelf"
+      }
+    },
+    "prop.dining_table_set": {
+      "shortType": "dining_table_set",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["floor"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 2],
+      "fallbackChain": [],
+      "generator": "hearth_assembly",
+      "primitiveGenerator": "dining_table_set",
+      "clearances": [],
+      "defaultRoles": {
+        "table_top": "table_top",
+        "table_leg": "table_leg",
+        "chair_stairs": "chair_stairs"
+      }
+    },
+    "prop.wall_lantern": {
+      "shortType": "wall_lantern",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 2],
+      "fallbackChain": [],
+      "generator": "hanging_lantern",
+      "primitiveGenerator": "wall_lantern",
+      "clearances": [],
+      "defaultRoles": {
+        "lantern_bracket": "lantern_bracket",
+        "lantern": "lantern"
+      }
+    },
+    "prop.planter_box": {
+      "shortType": "planter_box",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [2, 2],
+      "fallbackChain": [],
+      "generator": "beam_corbel",
+      "primitiveGenerator": "planter_box",
+      "clearances": [],
+      "defaultRoles": {
+        "planter_soil": "planter_soil",
+        "planter_trim": "planter_trim",
+        "planter_plant": "planter_plant",
+        "corbel_stairs": "corbel_stairs"
+      }
+    },
+    "prop.lantern_chandelier": {
+      "shortType": "lantern_chandelier",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["ceiling"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 1],
+      "fallbackChain": [],
+      "generator": "hanging_lantern",
+      "primitiveGenerator": "lantern_chandelier",
+      "clearances": [],
+      "defaultRoles": {
+        "chandelier_chain": "chandelier_chain",
+        "chandelier_arm": "chandelier_arm",
+        "lantern": "lantern"
+      }
+    }
+  }
+}
