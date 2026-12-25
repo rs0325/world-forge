@@ -1243,6 +1243,149 @@ def test_critical2_normal_response_and_readback_detect_be_nbt_mismatch(tmp_path:
     journal.close()
 
 
+def test_empty_server_default_be_nbt_matching_allows_defaults_and_rejects_residuals() -> None:
+    """Issue #8: MC 26.4.1 の空 BE 既定フィールドのみ許容し、非空・非ゼロ残留データは厳格に拒否する。"""
+    from worldforge.bridge.vanilla_bridge import _be_nbt_matches_expected
+
+    empty_defaults = [
+        # campfire / soul_campfire
+        Compound(
+            {
+                "CookingTimes": IntArray([0, 0, 0, 0]),
+                "CookingTotalTimes": IntArray([0, 0, 0, 0]),
+                "Items": List[Compound]([]),
+                "components": Compound({}),
+            }
+        ),
+        # furnace / smoker / blast_furnace
+        Compound(
+            {
+                "Items": List[Compound]([]),
+                "RecipesUsed": Compound({}),
+                "components": Compound({}),
+                "cooking_time_spent": Int(0),
+                "cooking_total_time": Int(0),
+                "lit_time_remaining": Int(0),
+                "lit_total_time": Int(0),
+                "speed_multiplier": Float(1.0),
+            }
+        ),
+        # hopper
+        Compound({"Items": List[Compound]([]), "TransferCooldown": Int(0), "components": Compound({})}),
+        # brewing_stand
+        Compound(
+            {
+                "BrewTime": Int(0),
+                "Fuel": Int(0),
+                "Items": List[Compound]([]),
+                "components": Compound({}),
+                "speed_multiplier": Float(1.0),
+                "total_brew_time": Int(400),
+                "total_fuel": Int(20),
+            }
+        ),
+        # chiseled_bookshelf
+        Compound({"Items": List[Compound]([]), "last_interacted_slot": Int(-1), "components": Compound({})}),
+        # beacon
+        Compound({"Levels": Int(0), "components": Compound({})}),
+        # crafter
+        Compound(
+            {
+                "Items": List[Compound]([]),
+                "components": Compound({}),
+                "crafting_ticks_remaining": Int(0),
+                "disabled_slots": IntArray([]),
+                "triggered": Int(0),
+            }
+        ),
+        # oak_shelf / beehive / comparator / sculk_sensor / oak_sign
+        Compound({"Items": List[Compound]([]), "align_items_to_bottom": Byte(0), "components": Compound({})}),
+        Compound({"bees": List[Compound]([]), "components": Compound({})}),
+        Compound({"OutputSignal": Int(0), "components": Compound({})}),
+        Compound(
+            {
+                "components": Compound({}),
+                "last_vibration_frequency": Int(0),
+                "listener": Compound({"event_delay": Int(0), "selector": Compound({"tick": Long(-1)})}),
+            }
+        ),
+        Compound(
+            {
+                "back_text": Compound(
+                    {"color": String("black"), "has_glowing_text": Byte(0), "messages": List[String]([String("")] * 4)}
+                ),
+                "front_text": Compound(
+                    {"color": String("black"), "has_glowing_text": Byte(0), "messages": List[String]([String("")] * 4)}
+                ),
+                "is_waxed": Byte(0),
+                "components": Compound({}),
+            }
+        ),
+    ]
+    for actual in empty_defaults:
+        norm = normalize_be_nbt(actual, strip_metadata=True)
+        assert _be_nbt_matches_expected(norm, None) is True, f"既定 NBT が拒否されました: {norm}"
+        # 空 IntArray 等を含むサーバー既定 NBT の自己比較（Undo 競合判定）も一致すること
+        assert _be_nbt_matches_expected(norm, norm) is True, f"既定 NBT の自己一致に失敗しました: {norm}"
+
+    # 数字を含む公式ブロック状態プロパティ（chiseled_bookshelf / brewing_stand 等）のパース往復
+    for spec in (
+        "minecraft:chiseled_bookshelf[facing=north,slot_0_occupied=false,slot_5_occupied=true]",
+        "minecraft:brewing_stand[has_bottle_0=false,has_bottle_1=true,has_bottle_2=false]",
+    ):
+        assert BlockState.parse(spec).to_string() == spec
+
+    # 非空・非ゼロ・カスタム残留データはすべて False で拒否すること
+    non_empty_residuals = [
+        # 非空 Items
+        Compound({"Items": List[Compound]([Compound({"Slot": Byte(0), "id": String("minecraft:beef"), "count": Int(1)})])}),
+        # 非ゼロ CookingTimes / CookingTotalTimes
+        Compound({"CookingTimes": IntArray([15, 0, 0, 0]), "CookingTotalTimes": IntArray([0, 0, 0, 0])}),
+        Compound({"CookingTimes": IntArray([0, 0, 0, 0]), "CookingTotalTimes": IntArray([600, 0, 0, 0])}),
+        # 非ゼロ BurnTime / lit_time_remaining / cooking_time_spent / speed_multiplier
+        Compound({"BurnTime": Short(200)}),
+        Compound({"lit_time_remaining": Int(120)}),
+        Compound({"cooking_time_spent": Int(10)}),
+        Compound({"speed_multiplier": Float(2.0)}),
+        # 非空 RecipesUsed
+        Compound({"RecipesUsed": Compound({"minecraft:iron_ingot": Int(3)})}),
+        # カスタム components
+        Compound({"components": Compound({"minecraft:custom_name": String("Hearth")})}),
+        # 非既定の hopper / brewing_stand / chiseled_bookshelf / beacon / crafter
+        Compound({"TransferCooldown": Int(8)}),
+        Compound({"BrewTime": Int(100)}),
+        Compound({"Fuel": Int(5)}),
+        Compound({"total_brew_time": Int(200)}),
+        Compound({"last_interacted_slot": Int(2)}),
+        Compound({"Levels": Int(1)}),
+        Compound({"disabled_slots": IntArray([0, 1])}),
+        Compound({"crafting_ticks_remaining": Int(4)}),
+        # 非空テキスト・着色・発光・ロウ引き看板
+        Compound(
+            {
+                "front_text": Compound(
+                    {
+                        "color": String("black"),
+                        "has_glowing_text": Byte(0),
+                        "messages": List[String]([String("Hello"), String(""), String(""), String("")]),
+                    }
+                )
+            }
+        ),
+        Compound(
+            {
+                "front_text": Compound(
+                    {"color": String("red"), "has_glowing_text": Byte(0), "messages": List[String]([String("")] * 4)}
+                )
+            }
+        ),
+        Compound({"is_waxed": Byte(1)}),
+    ]
+    for residual in non_empty_residuals:
+        norm = normalize_be_nbt(residual, strip_metadata=True)
+        assert _be_nbt_matches_expected(norm, None) is False, f"残留データが誤許容されました: {norm}"
+
+
 def test_high4_forceload_query_missing_response_and_exception_cleanup() -> None:
     """High 4: forceload query 応答欠落を明示エラーで中止し、forceload add 後の例外時にも
     今回一時追加した分のみを確実に解放する（既存 forceload は絶対に解除しない）。
