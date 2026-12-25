@@ -20,6 +20,14 @@
   - `python/worldforge/storage/state_store.py` (from `src/mcblueprint/v2/state_store.py` and `src/mcblueprint/viewer_input.py`)
   - `python/worldforge/storage/output_lock.py` (from `src/mcblueprint/output_lock.py`)
 
+### mc-blueprint-blockdata (MIT License)
+- Source: `mc-blueprint-blockdata` (`develop` @ `a1ca21c`)
+- Copyright (c) 2026 mc-blueprint
+- License text: `third_party/LICENSES/mc-blueprint-blockdata.MIT`
+- Ported / adapted modules in WorldForge:
+  - `python/worldforge/blockdata/jars.py` (from `src/mcblockdata/jars.py`)
+  - `python/worldforge/blockdata/reports.py` (from `src/mcblockdata/reports.py`)
+
 ### Runtime Dependencies
 - `numpy`: BSD-3-Clause License
 - `nbtlib`: MIT License

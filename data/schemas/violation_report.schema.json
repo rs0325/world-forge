@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://worldforge.local/schemas/violation_report.schema.json",
+  "title": "WorldForge ViolationReport",
+  "type": "object",
+  "required": ["schemaVersion", "buildId", "revision", "minecraftVersion", "violations"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "worldforge.violation_report.v1"
+    },
+    "buildId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "minecraftVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "summary": {
+      "type": "object",
+      "required": ["passed", "errorCount", "warningCount", "noticeCount"],
+      "additionalProperties": false,
+      "properties": {
+        "passed": { "type": "boolean" },
+        "errorCount": { "type": "integer", "minimum": 0 },
+        "warningCount": { "type": "integer", "minimum": 0 },
+        "noticeCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "violations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ViolationItem" }
+    }
+  },
+  "$defs": {
+    "IntVec3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer" },
+        { "type": "integer" },
+        { "type": "integer" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "FloatVec3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "InclusiveBounds": {
+      "type": "array",
+      "prefixItems": [
+        { "$ref": "#/$defs/IntVec3" },
+        { "$ref": "#/$defs/IntVec3" }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "SuggestedCamera": {
+      "type": "object",
+      "required": ["target", "position"],
+      "additionalProperties": false,
+      "properties": {
+        "target": { "$ref": "#/$defs/FloatVec3" },
+        "position": { "$ref": "#/$defs/FloatVec3" },
+        "clipBox": { "$ref": "#/$defs/InclusiveBounds" }
+      }
+    },
+    "ViolationItem": {
+      "type": "object",
+      "required": [
+        "violationId",
+        "badge",
+        "code",
+        "severity",
+        "sourceId",
+        "bounds",
+        "cells",
+        "message",
+        "suggestedCamera"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "violationId": { "type": "string", "minLength": 1 },
+        "badge": { "type": "string", "pattern": "^V[1-9][0-9]*$" },
+        "code": { "type": "string", "minLength": 1 },
+        "severity": { "enum": ["error", "warning", "notice"] },
+        "sourceId": { "type": ["string", "null"] },
+        "bounds": { "$ref": "#/$defs/InclusiveBounds" },
+        "cells": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IntVec3" }
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "suggestedCamera": {
+          "oneOf": [
+            { "$ref": "#/$defs/SuggestedCamera" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

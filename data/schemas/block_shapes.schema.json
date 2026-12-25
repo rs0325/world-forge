@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://worldforge.local/schemas/block_shapes.schema.json",
+  "title": "WorldForge BlockVisualShape & BlockPhysicalShape",
+  "$defs": {
+    "FaceOrder": {
+      "const": ["down", "up", "north", "south", "west", "east"]
+    },
+    "Box16": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0, "maximum": 16 },
+        { "type": "number", "minimum": 0, "maximum": 16 },
+        { "type": "number", "minimum": 0, "maximum": 16 },
+        { "type": "number", "minimum": 0, "maximum": 16 },
+        { "type": "number", "minimum": 0, "maximum": 16 },
+        { "type": "number", "minimum": 0, "maximum": 16 }
+      ],
+      "minItems": 6,
+      "maxItems": 6
+    },
+    "Box24": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": 0, "maximum": 24 },
+        { "type": "integer", "minimum": 0, "maximum": 24 },
+        { "type": "integer", "minimum": 0, "maximum": 24 },
+        { "type": "integer", "minimum": 0, "maximum": 24 },
+        { "type": "integer", "minimum": 0, "maximum": 24 },
+        { "type": "integer", "minimum": 0, "maximum": 24 }
+      ],
+      "minItems": 6,
+      "maxItems": 6
+    },
+    "FaceMaskWords": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{16}$"
+      }
+    },
+    "BlockVisualShape": {
+      "type": "object",
+      "required": ["stateKey", "faceOrder", "visFace16", "visBoxes16"],
+      "additionalProperties": false,
+      "properties": {
+        "stateKey": { "type": "string", "minLength": 1 },
+        "faceOrder": { "$ref": "#/$defs/FaceOrder" },
+        "visFace16": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": { "$ref": "#/$defs/FaceMaskWords" }
+        },
+        "visBoxes16": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Box16" }
+        }
+      }
+    },
+    "BlockPhysicalShape": {
+      "type": "object",
+      "required": ["stateKey", "faceOrder", "sturdyFaces", "collisionBoxes24", "supportTags"],
+      "additionalProperties": false,
+      "properties": {
+        "stateKey": { "type": "string", "minLength": 1 },
+        "faceOrder": { "$ref": "#/$defs/FaceOrder" },
+        "sturdyFaces": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": { "type": "boolean" }
+        },
+        "collisionBoxes24": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Box24" }
+        },
+        "openCollisionBoxes24": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Box24" }
+        },
+        "supportTags": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

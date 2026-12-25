@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://worldforge.local/schemas/viewer_shot.schema.json",
+  "title": "WorldForge Viewer ShotSpec & OverlayLegend",
+  "$defs": {
+    "IntVec3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer" },
+        { "type": "integer" },
+        { "type": "integer" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "FloatVec3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "InclusiveBounds": {
+      "type": "array",
+      "prefixItems": [
+        { "$ref": "#/$defs/IntVec3" },
+        { "$ref": "#/$defs/IntVec3" }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "SuggestedCamera": {
+      "type": "object",
+      "required": ["target", "position"],
+      "additionalProperties": false,
+      "properties": {
+        "target": { "$ref": "#/$defs/FloatVec3" },
+        "position": { "$ref": "#/$defs/FloatVec3" },
+        "clipBox": { "$ref": "#/$defs/InclusiveBounds" }
+      }
+    },
+    "OverlayRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "showViolationBadges": { "type": "boolean" },
+        "showSourceLabels": { "type": "boolean" },
+        "violationIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sourceIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "ShotSpec": {
+      "type": "object",
+      "required": ["shotId", "kind", "preset", "width", "height"],
+      "additionalProperties": false,
+      "properties": {
+        "shotId": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": [
+            "orbit",
+            "elevation",
+            "eave_upward",
+            "section",
+            "violation_closeup",
+            "top"
+          ]
+        },
+        "preset": {
+          "enum": ["vanilla", "soft", "cinematic", "inspection_edge"]
+        },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "camera": { "$ref": "#/$defs/SuggestedCamera" },
+        "clipBox": { "$ref": "#/$defs/InclusiveBounds" },
+        "overlays": { "$ref": "#/$defs/OverlayRequest" }
+      }
+    },
+    "OverlayBadge": {
+      "type": "object",
+      "required": ["badge", "violationId", "code", "severity", "position", "sourceId"],
+      "additionalProperties": false,
+      "properties": {
+        "badge": { "type": "string", "minLength": 1 },
+        "violationId": { "type": "string", "minLength": 1 },
+        "code": { "type": "string", "minLength": 1 },
+        "severity": { "enum": ["error", "warning", "notice"] },
+        "position": { "$ref": "#/$defs/FloatVec3" },
+        "sourceId": { "type": ["string", "null"] }
+      }
+    },
+    "OverlaySourceLabel": {
+      "type": "object",
+      "required": ["label", "sourceId"],
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "bounds": { "$ref": "#/$defs/InclusiveBounds" }
+      }
+    },
+    "OverlayLegend": {
+      "type": "object",
+      "required": ["shotId", "revision", "pendingChunkCount", "badges", "sourceLabels"],
+      "additionalProperties": false,
+      "properties": {
+        "shotId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "pendingChunkCount": { "type": "integer", "minimum": 0 },
+        "badges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OverlayBadge" }
+        },
+        "sourceLabels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OverlaySourceLabel" }
+        }
+      }
+    }
+  }
+}
