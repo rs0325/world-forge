@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 
 from worldforge.blockdata.geometry import contact_pixels
+from worldforge.blockdata.index import BlockIndex, representative_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import (
     BlockPhysicalShape,
@@ -39,6 +41,7 @@ from worldforge.ir.district import (
     _compile_compound_plot,
     _find_exterior_entry_xz,
     _sync_door_pairs,
+    _variation_seed,
 )
 from worldforge.ir.grading import (
     GradingResult,
@@ -48,6 +51,14 @@ from worldforge.ir.grading import (
     grade_site,
     is_structural_solid_block,
     resolve_footprint_mask,
+)
+from worldforge.ir.palette_resolver import (
+    MaterialPaletteResolver,
+    PaletteIntent,
+    ResolvedPalette,
+    ResolvedSlot,
+    SlotIntent,
+    validate_layer_group_mixing,
 )
 from worldforge.ir.schema import ClearanceReservation
 from worldforge.ir.terrain_roads import (
@@ -70,7 +81,11 @@ from worldforge.verify.contact import (
     detect_edge_or_point_only_contacts,
     extract_non_air_cells,
 )
-from worldforge.verify.district_verify import detect_building_overlap_and_setback
+from worldforge.verify.district_verify import (
+    detect_building_overlap_and_setback,
+    detect_district_hierarchy,
+    detect_environment_disharmony,
+)
 from worldforge.verify.engine import (
     _default_visual_shape_resolver,
     suggest_camera_for_violation,
@@ -101,6 +116,145 @@ _FUSION_CODE_ORDER: dict[str, int] = {
     "FORBIDDEN_BLOCK_POLICY": 13,
     "VANILLA_SURVIVAL_VIOLATION": 14,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class TerrainEnvironmentProfile:
+    """造成前の陸域地質・地表色と、全有効列中の水面率・陸域中の積雪氷率。"""
+
+    dominant_geology: str
+    surface_oklab: tuple[float, float, float] | None
+    water_ratio: float
+    cold_ratio: float
+
+    @property
+    def local_masonry(self) -> str:
+        return {
+            "deepslate": "minecraft:deepslate_bricks",
+            "blackstone": "minecraft:polished_blackstone_bricks",
+            "sandstone": "minecraft:sandstone",
+            "red_sandstone": "minecraft:red_sandstone",
+        }.get(self.dominant_geology, "minecraft:stone_bricks")
+
+
+def extract_terrain_environment_profile(
+    terrain_volume: Volume,
+    surface_heightmap: SurfaceHeightmap,
+    *,
+    bounds: AABB | None = None,
+    block_index: BlockIndex | None = None,
+) -> TerrainEnvironmentProfile:
+    """水底を除く表層3段で岩種を集計し、地表の上面色が得られる列から中央値を求める。"""
+    index = block_index if block_index is not None else representative_block_index()
+    surface = surface_heightmap
+    rocks: Counter[str] = Counter()
+    colors = []
+    land = water = cold = 0
+    for iz, ix in np.ndindex(surface.heights.shape):
+        x, z = surface.origin_x + ix, surface.origin_z + iz
+        h = surface.height_at(x, z)
+        wet = surface.is_water_at(x, z)
+        top = surface.water_level_at(x, z) if wet else h
+        if top < surface.min_y or (bounds and not bounds.contains(Vec3(x, top, z))):
+            continue
+        if wet:
+            water += 1
+            continue
+        land += 1
+        above = Vec3(x, h + 1, z)
+        cover = terrain_volume.get(above) if bounds is None or bounds.contains(above) else None
+        snowy = cover is not None and cover.id == "minecraft:snow"
+        for y in range(h, h - 3, -1):
+            if y < surface.min_y or (bounds and y < bounds.min.y):
+                break
+            state = terrain_volume.get(Vec3(x, y, z))
+            if state is None:
+                continue
+            name = state.id.partition(":")[2]
+            rec = index.get(state.id)
+            if "deepslate" in name:
+                rocks["deepslate"] += 1
+                rec = rec or index.get("minecraft:cobbled_deepslate")
+            elif "blackstone" in name or name == "basalt":
+                rocks["blackstone"] += 1
+            elif name.endswith("sandstone"):
+                rocks["red_sandstone" if name.endswith("red_sandstone") else "sandstone"] += 1
+            elif name in ("stone", "andesite", "granite", "diorite", "tuff", "cobblestone"):
+                rocks["stone"] += 1
+            if y == h:
+                snowy |= name in ("snow_block", "powder_snow", "ice", "packed_ice", "blue_ice")
+                if rec and (color := rec.face_oklab.get("top")) is not None:
+                    colors.append(color)
+        cold += snowy
+    median = tuple(map(float, np.median(colors, axis=0))) if colors else None
+    return TerrainEnvironmentProfile(
+        rocks.most_common(1)[0][0] if rocks else "stone",
+        median, water / max(1, land + water), cold / max(1, land),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HarmonizedDistrictPalette:
+    """棟別 IR へ渡す意図、混色検査用の解決結果、道路を含む適用ロール。"""
+
+    intent: PaletteIntent
+    resolved: ResolvedPalette
+    roles: Mapping[str, str]
+
+
+def resolve_harmonized_district_palette(
+    env_profile: TerrainEnvironmentProfile,
+    *,
+    theme: str | None = None,
+    seed: int = 0,
+    overrides: Mapping[str, str] | None = None,
+) -> HarmonizedDistrictPalette:
+    """現地の石積みに明るい木壁と暗い屋根を合わせる。明示ロールを最後に優先する。"""
+    overrides = overrides or {}
+    light = env_profile.surface_oklab[0] if env_profile.surface_oklab else 0.6
+    wall = "birch_planks" if light < 0.55 or env_profile.cold_ratio > 0.25 else "oak_planks"
+    masonry = overrides.get("foundation", env_profile.local_masonry)
+    sandstone = masonry in ("minecraft:sandstone", "minecraft:red_sandstone")
+    intent = PaletteIntent(
+        theme=theme or "medieval",
+        seed_offset=seed,
+        weathering=0.2 + 0.5 * env_profile.water_ratio,
+        foundation=(
+            SlotIntent(material="stone", sub_material=masonry.partition(":")[2])
+            if sandstone else SlotIntent(fixed_block=masonry)
+        ),
+        wall=SlotIntent(fixed_block=overrides.get("wall", f"minecraft:{wall}")),
+        roof=SlotIntent(fixed_block=overrides.get("roof", "minecraft:polished_blackstone_bricks")),
+        decor=SlotIntent(fixed_block=overrides.get("trim", "minecraft:stone_bricks")),
+    )
+    resolved = MaterialPaletteResolver().resolve(intent)
+    if sandstone:
+        # 代表索引に砂岩がないため、再解決可能な材質指定と施工用の単材層を分ける。
+        slab = f"{masonry}_slab"
+        foundation = ResolvedSlot(
+            slot="foundation", primary=masonry, variations=(), damp_layers=(), top_layers=(),
+            family_variants={"full": masonry, "slab": slab, "stairs": f"{masonry}_stairs"},
+            mixing_report=validate_layer_group_mixing((masonry,)),
+        )
+        resolved = replace(
+            resolved, foundation=foundation,
+            roles={**resolved.roles, "foundation": masonry, "door_step": slab},
+        )
+    roles = {
+        **resolved.roles,
+        # 代表索引に深層岩レンガのハーフがない場合も、玄関の段差は半ブロックに保つ。
+        "door_step": (
+            "minecraft:deepslate_brick_slab"
+            if resolved.foundation.primary == "minecraft:deepslate_bricks" else resolved.roles["door_step"]
+        ),
+        "street_curb": resolved.foundation.primary,
+        "road_curb": resolved.foundation.primary,
+        "roof_backing_full": resolved.roof.primary,
+        "roof_valley_backing": resolved.roof.primary,
+        "dormer_wall": resolved.wall.primary,
+        **overrides,
+    }
+    return HarmonizedDistrictPalette(intent, resolved, roles)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +289,8 @@ class SiteFusionSpec:
     lantern_spacing: int = 8
     seed: int = 0
     bounds: AABB | None = None
+    harmonize_palette: bool = False
+    theme: str | None = None
 
     def __post_init__(self) -> None:
         if not self.fusion_id:
@@ -177,6 +333,10 @@ class SiteFusionResult:
     building_clearances: tuple[ClearanceReservation, ...]
     source_ids: frozenset[str]
     auto_state_result: AutoStateResult
+    locked_stairs_by_plot: Mapping[str, frozenset[Vec3]] = field(default_factory=dict)
+    environment: TerrainEnvironmentProfile | None = None
+    harmonized_palette: HarmonizedDistrictPalette | None = None
+    road_palette: Mapping[str, str] = field(default_factory=dict)
 
 
 def _clone_volume(volume: Volume) -> BlockVolume:
@@ -261,6 +421,15 @@ def compile_terrain_district_fusion(
 
     palette = {**DEFAULT_DISTRICT_PALETTE, **dict(spec.palette)}
     road_palette = {**DEFAULT_TERRAIN_ROAD_PALETTE, **dict(spec.road_palette)}
+    environment = harmony = None
+    if spec.harmonize_palette:
+        environment = extract_terrain_environment_profile(spec.terrain_volume, natural_surface, bounds=spec.bounds)
+        harmony = resolve_harmonized_district_palette(
+            environment, theme=spec.theme, seed=spec.seed, overrides=spec.palette,
+        )
+        palette.update(harmony.roles)
+        if "road_curb" not in spec.road_palette:
+            road_palette["road_curb"] = harmony.roles["road_curb"]
 
     building_records: list[FusedBuildingRecord] = []
     all_building_occupied: set[Vec3] = set()
@@ -270,6 +439,8 @@ def compile_terrain_district_fusion(
     # 1. 各棟を WF-31 grade_site で局所勾配に応じた最適方式により造成し、pad_y + 1 へ融合配置
     for idx, placement in enumerate(spec.placements):
         plot = placement.plot
+        if plot.hierarchy_role != "standard" and plot.variation_seed is None:
+            plot = replace(plot, variation_seed=spec.seed + _variation_seed(plot))
         fp_cells = _plot_footprint_cells(plot)
         pre_hmap = current_hmap.copy()
 
@@ -305,6 +476,7 @@ def compile_terrain_district_fusion(
         if plot.building.kind == "authoring_ir":
             b_vol, meta = _compile_authoring_plot(
                 plot,
+                palette_intent=harmony.intent if harmony else None,
                 base_y=base_y,
                 prefix=prefix,
                 palette=palette,
@@ -341,6 +513,12 @@ def compile_terrain_district_fusion(
 
         all_building_occupied.update(meta.occupied_cells)
         all_building_footprint_xz.update(fp_cells)
+        if spec.harmonize_palette or plot.hierarchy_role != "standard":
+            # 台輪・持送りなど、建物本体から道路の頭上空間へ張り出す部分を避ける。
+            clearance = max(spec.road_clearance_height, placement.road_clearance_height)
+            all_building_footprint_xz.update(
+                (p.x, p.z) for p in meta.occupied_cells if p.y <= base_y + clearance
+            )
         all_building_clearances.extend(meta.clearances)
 
         building_records.append(
@@ -411,7 +589,10 @@ def compile_terrain_district_fusion(
 
     # 3. 全出力へ扉整合＋AutoStateLinker を一括適用（sourceId・CellAttributes 完全保持）
     _sync_door_pairs(final_vol)
-    auto_state_result = AutoStateLinker(runtime_shapes=physical_shapes).apply(final_vol)
+    locks = {r.plot_id: r.building.locked_stair_positions for r in building_records}
+    auto_state_result = AutoStateLinker(runtime_shapes=physical_shapes).apply(
+        final_vol, locked_positions=frozenset().union(*locks.values())
+    )
 
     # 最終ボリューム参照を持つ FusedBuildingRecord へ更新
     finalized_records = tuple(
@@ -465,6 +646,10 @@ def compile_terrain_district_fusion(
         building_clearances=tuple(all_building_clearances),
         source_ids=all_sids,
         auto_state_result=auto_state_result,
+        locked_stairs_by_plot=locks,
+        environment=environment,
+        harmonized_palette=harmony,
+        road_palette=road_palette,
     )
 
 
@@ -827,6 +1012,9 @@ def verify_terrain_district_fusion(
 
     # 2. 棟間実占有セル重複・最小セットバック＆最終統合 Volume の各棟セル/sourceId 照合
     compiled_buildings = tuple(rec.building for rec in fusion_result.buildings)
+    raw_violations.extend(detect_district_hierarchy(compiled_buildings))
+    if fusion_result.environment is not None:
+        raw_violations.extend(detect_environment_disharmony(fusion_result))
     raw_violations.extend(
         detect_building_overlap_and_setback(compiled_buildings, min_setback=min_setback)
     )
