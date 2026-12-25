@@ -7,13 +7,20 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
+
+RoofPitch = Literal["standard", "steep", "shallow"]
+RoofProfile = Literal["linear", "curved"]
+RidgeStyle = Literal["auto", "beam_and_cap", "compact_slab"]
+CardinalFace = Literal["north", "south", "east", "west"]
+SecondaryMassKind = Literal["lean_to", "porch", "bay_projection"]
+ChimneyFace = Literal["north", "south", "east", "west", "interior"]
 
 AUTHORING_IR_VERSION = "worldforge.authoring.v1"
 NORMALIZED_IR_VERSION = "worldforge.normalized.v1"
@@ -246,6 +253,158 @@ class NormalizedStory:
 
 
 @dataclass(frozen=True, slots=True)
+class CompositionSpec:
+    """建築コンポジション層の設定仕様。"""
+
+    enabled: bool = False
+    depth_layering: bool = False
+    bay_spacing: int = 4
+    auto_size_openings: bool = False
+    auto_align_openings: bool = False
+    min_delta_l: float = 0.08
+    min_delta_e: float = 0.10
+    max_opening_ratio: float = 0.45
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "depthLayering": self.depth_layering,
+            "baySpacing": self.bay_spacing,
+            "autoSizeOpenings": self.auto_size_openings,
+            "autoAlignOpenings": self.auto_align_openings,
+            "minDeltaL": self.min_delta_l,
+            "minDeltaE": self.min_delta_e,
+            "maxOpeningRatio": self.max_opening_ratio,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CompositionSpec:
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            depth_layering=bool(
+                data.get("depthLayering", data.get("depth_layering", False))
+            ),
+            bay_spacing=int(data.get("baySpacing", data.get("bay_spacing", 4))),
+            auto_size_openings=bool(
+                data.get("autoSizeOpenings", data.get("auto_size_openings", False))
+            ),
+            auto_align_openings=bool(
+                data.get("autoAlignOpenings", data.get("auto_align_openings", False))
+            ),
+            min_delta_l=float(data.get("minDeltaL", data.get("min_delta_l", 0.08))),
+            min_delta_e=float(data.get("minDeltaE", data.get("min_delta_e", 0.10))),
+            max_opening_ratio=float(
+                data.get("maxOpeningRatio", data.get("max_opening_ratio", 0.45))
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PlinthSpec:
+    """建物の基壇・水切り仕様。"""
+
+    height: int = 1
+    water_table: bool = True
+    role: str = "foundation"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "height": self.height,
+            "waterTable": self.water_table,
+            "role": self.role,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PlinthSpec:
+        return cls(
+            height=int(data.get("height", 1)),
+            water_table=bool(data.get("waterTable", data.get("water_table", True))),
+            role=str(data.get("role", "foundation")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SecondaryMassSpec:
+    """主棟に付随する副ボリューム（下屋・ポーチ・出窓ベイ）仕様。"""
+
+    id: str
+    kind: SecondaryMassKind
+    attach_face: CardinalFace
+    width: int
+    depth: int = 2
+    u_offset: int | None = None
+    height: int | None = None
+    roof_pitch: RoofPitch = "shallow"
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "attachFace": self.attach_face,
+            "width": self.width,
+            "depth": self.depth,
+            "roofPitch": self.roof_pitch,
+        }
+        if self.u_offset is not None:
+            result["uOffset"] = self.u_offset
+        if self.height is not None:
+            result["height"] = self.height
+        return result
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SecondaryMassSpec:
+        raw_attach = data["attachFace"] if "attachFace" in data else data["attach_face"]
+        raw_u_offset = data.get("uOffset", data.get("u_offset"))
+        raw_height = data.get("height")
+        return cls(
+            id=str(data["id"]),
+            kind=data["kind"],
+            attach_face=raw_attach,
+            width=int(data["width"]),
+            depth=int(data.get("depth", 2)),
+            u_offset=int(raw_u_offset) if raw_u_offset is not None else None,
+            height=int(raw_height) if raw_height is not None else None,
+            roof_pitch=data.get("roofPitch", data.get("roof_pitch", "shallow")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ChimneySpec:
+    """屋根貫通煙突の仕様。"""
+
+    id: str
+    face: ChimneyFace = "north"
+    u: int | None = None
+    width: int = 1
+    top_offset: int = 2
+    role: str = "foundation"
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": self.id,
+            "face": self.face,
+            "width": self.width,
+            "topOffset": self.top_offset,
+            "role": self.role,
+        }
+        if self.u is not None:
+            result["u"] = self.u
+        return result
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ChimneySpec:
+        raw_u = data.get("u")
+        return cls(
+            id=str(data["id"]),
+            face=data.get("face", "north"),
+            u=int(raw_u) if raw_u is not None else None,
+            width=int(data.get("width", 1)),
+            top_offset=int(data.get("topOffset", data.get("top_offset", 2))),
+            role=str(data.get("role", "foundation")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class NormalizedRoof:
     """正規化済みの屋根ノード。"""
 
@@ -260,6 +419,9 @@ class NormalizedRoof:
     irimoya_hip_height: int | None = None
     wings: tuple[dict[str, Any], ...] = ()
     dormers: tuple[dict[str, Any], ...] = ()
+    pitch: str = "standard"
+    profile: str = "linear"
+    ridge_style: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -278,11 +440,18 @@ class NormalizedRoof:
             result["wings"] = [dict(w) for w in self.wings]
         if self.dormers:
             result["dormers"] = [dict(d) for d in self.dormers]
+        if self.pitch != "standard":
+            result["pitch"] = self.pitch
+        if self.profile != "linear":
+            result["profile"] = self.profile
+        if self.ridge_style != "auto":
+            result["ridgeStyle"] = self.ridge_style
         return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedRoof:
         raw_hip_h = data.get("irimoyaHipHeight", data.get("irimoya_hip_height"))
+        raw_ridge_style = data.get("ridgeStyle", data.get("ridge_style", "auto"))
         return cls(
             source_id=str(data["sourceId"]),
             roof_type=str(data["type"]),
@@ -295,6 +464,9 @@ class NormalizedRoof:
             irimoya_hip_height=int(raw_hip_h) if raw_hip_h is not None else None,
             wings=tuple(dict(w) for w in data.get("wings", ())),
             dormers=tuple(dict(d) for d in data.get("dormers", ())),
+            pitch=str(data.get("pitch", "standard")),
+            profile=str(data.get("profile", "linear")),
+            ridge_style=str(raw_ridge_style),
         )
 
 
@@ -312,9 +484,13 @@ class NormalizedBuilding:
     roles: dict[str, str]
     stories: tuple[NormalizedStory, ...]
     roof: NormalizedRoof | None
+    composition: CompositionSpec | None = None
+    plinth: PlinthSpec | None = None
+    secondary_masses: tuple[SecondaryMassSpec, ...] = ()
+    chimneys: tuple[ChimneySpec, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "id": self.id,
             "sourceId": self.source_id,
             "origin": list(self.origin),
@@ -326,10 +502,23 @@ class NormalizedBuilding:
             "stories": [s.to_dict() for s in self.stories],
             "roof": self.roof.to_dict() if self.roof is not None else None,
         }
+        if self.composition is not None:
+            result["composition"] = self.composition.to_dict()
+        if self.plinth is not None:
+            result["plinth"] = self.plinth.to_dict()
+        if self.secondary_masses:
+            result["secondaryMasses"] = [m.to_dict() for m in self.secondary_masses]
+        if self.chimneys:
+            result["chimneys"] = [c.to_dict() for c in self.chimneys]
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedBuilding:
         roof_raw = data.get("roof")
+        comp_raw = data.get("composition")
+        plinth_raw = data.get("plinth")
+        masses_raw = data.get("secondaryMasses", data.get("secondary_masses", ()))
+        chimneys_raw = data.get("chimneys", ())
         return cls(
             id=str(data["id"]),
             source_id=str(data["sourceId"]),
@@ -341,6 +530,28 @@ class NormalizedBuilding:
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             stories=tuple(NormalizedStory.from_dict(s) for s in data["stories"]),
             roof=NormalizedRoof.from_dict(roof_raw) if roof_raw is not None else None,
+            composition=(
+                comp_raw
+                if isinstance(comp_raw, CompositionSpec)
+                else CompositionSpec.from_dict(comp_raw)
+                if isinstance(comp_raw, Mapping)
+                else None
+            ),
+            plinth=(
+                plinth_raw
+                if isinstance(plinth_raw, PlinthSpec)
+                else PlinthSpec.from_dict(plinth_raw)
+                if isinstance(plinth_raw, Mapping)
+                else None
+            ),
+            secondary_masses=tuple(
+                m if isinstance(m, SecondaryMassSpec) else SecondaryMassSpec.from_dict(m)
+                for m in masses_raw
+            ),
+            chimneys=tuple(
+                c if isinstance(c, ChimneySpec) else ChimneySpec.from_dict(c)
+                for c in chimneys_raw
+            ),
         )
 
 

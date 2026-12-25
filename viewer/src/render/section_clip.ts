@@ -13,11 +13,13 @@ export function localBox(bounds: Bounds, origin: Vec3) {
   return box
 }
 
+export const CLIP_PLANE_EPSILON = 1e-3
+
 export function clipPlanes(box: Box3 | null) {
   if (!box) return []
   return [0, 1, 2].flatMap(i => [
-    new Plane(new Vector3().setComponent(i, 1), -box.min.getComponent(i)),
-    new Plane(new Vector3().setComponent(i, -1), box.max.getComponent(i) + 1),
+    new Plane(new Vector3().setComponent(i, 1), -box.min.getComponent(i) + CLIP_PLANE_EPSILON),
+    new Plane(new Vector3().setComponent(i, -1), box.max.getComponent(i) + 1 + CLIP_PLANE_EPSILON),
   ])
 }
 

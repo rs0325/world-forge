@@ -44,6 +44,15 @@
     "CardinalFacing": {
       "enum": ["north", "south", "east", "west"]
     },
+    "RoofPitch": {
+      "enum": ["standard", "steep", "shallow"]
+    },
+    "RoofProfile": {
+      "enum": ["linear", "curved"]
+    },
+    "RidgeStyle": {
+      "enum": ["auto", "beam_and_cap", "compact_slab"]
+    },
     "HostName": {
       "enum": ["north", "south", "east", "west", "floor", "ceiling", "eaves", "gable"]
     },
@@ -143,7 +152,8 @@
           "maxItems": 2
         },
         "axis": { "enum": ["x", "z"] },
-        "overhang": { "type": "integer", "minimum": 0 }
+        "overhang": { "type": "integer", "minimum": 0 },
+        "pitch": { "$ref": "#/$defs/RoofPitch" }
       }
     },
     "Dormer": {
@@ -172,6 +182,9 @@
         "axis": { "enum": ["x", "z"], "default": "x" },
         "overhang": { "type": "integer", "minimum": 0, "default": 1 },
         "backing": { "type": "boolean", "default": true },
+        "pitch": { "$ref": "#/$defs/RoofPitch", "default": "standard" },
+        "profile": { "$ref": "#/$defs/RoofProfile", "default": "linear" },
+        "ridgeStyle": { "$ref": "#/$defs/RidgeStyle", "default": "auto" },
         "irimoyaHipHeight": { "type": "integer", "minimum": 1 },
         "wings": {
           "type": "array",
@@ -189,6 +202,74 @@
           "items": { "$ref": "#/$defs/PartNode" },
           "default": []
         }
+      }
+    },
+    "Composition": {
+      "oneOf": [
+        {
+          "enum": ["none", "standard", "layered"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "depthLayering": { "type": "boolean", "default": false },
+            "baySpacing": { "type": "integer", "minimum": 3, "maximum": 5, "default": 4 },
+            "autoSizeOpenings": { "type": "boolean", "default": false },
+            "autoAlignOpenings": { "type": "boolean", "default": false },
+            "minDeltaL": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.08 },
+            "minDeltaE": { "type": "number", "minimum": 0, "default": 0.1 },
+            "maxOpeningRatio": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.45 }
+          }
+        }
+      ]
+    },
+    "Plinth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "height": { "type": "integer", "minimum": 1, "default": 1 },
+        "waterTable": { "type": "boolean", "default": true },
+        "role": { "type": "string", "minLength": 1, "default": "foundation" }
+      }
+    },
+    "SecondaryMass": {
+      "type": "object",
+      "required": ["id", "kind", "attachFace", "width"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "kind": { "enum": ["lean_to", "porch", "bay_projection"] },
+        "attachFace": { "$ref": "#/$defs/CardinalFacing" },
+        "width": { "type": "integer", "minimum": 3 },
+        "depth": { "type": "integer", "minimum": 1, "default": 2 },
+        "uOffset": { "type": "integer" },
+        "height": { "type": "integer", "minimum": 2 },
+        "roofPitch": { "$ref": "#/$defs/RoofPitch", "default": "shallow" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "porch" } } },
+          "then": { "properties": { "height": { "minimum": 3 } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "bay_projection" } } },
+          "then": { "properties": { "depth": { "maximum": 2 } } }
+        }
+      ]
+    },
+    "Chimney": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "face": { "enum": ["north", "south", "east", "west", "interior"], "default": "north" },
+        "u": { "type": "integer" },
+        "width": { "type": "integer", "minimum": 1, "default": 1 },
+        "topOffset": { "type": "integer", "minimum": 0, "default": 2 },
+        "role": { "type": "string", "minLength": 1, "default": "foundation" }
       }
     },
     "Building": {
@@ -216,7 +297,19 @@
           "minItems": 1,
           "items": { "$ref": "#/$defs/Story" }
         },
-        "roof": { "$ref": "#/$defs/Roof" }
+        "roof": { "$ref": "#/$defs/Roof" },
+        "composition": { "$ref": "#/$defs/Composition" },
+        "plinth": { "$ref": "#/$defs/Plinth" },
+        "secondaryMasses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SecondaryMass" },
+          "default": []
+        },
+        "chimneys": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Chimney" },
+          "default": []
+        }
       }
     }
   }

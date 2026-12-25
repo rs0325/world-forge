@@ -118,6 +118,125 @@ def _make_glazing_state(roles: Mapping[str, str]) -> BlockState:
     return base
 
 
+def _is_solid_cell(volume: BlockVolume, pos: Vec3) -> bool:
+    state = volume.get(pos)
+    return state is not None and state.id != "minecraft:air"
+
+
+def _is_empty_cell(volume: BlockVolume, pos: Vec3) -> bool:
+    return not _is_solid_cell(volume, pos)
+
+
+def _derive_variant_id(block_id: str, target_shape: str, fallback: str) -> str:
+    """ブロック ID（階段/スラブ/フルブロック等）から同素材の指定形状バリアント ID を導出する。"""
+    from worldforge.ir.shaders import derive_shape_variant_id
+
+    cand = derive_shape_variant_id(block_id, target_shape)
+    if cand is not None:
+        return cand
+    # 階段・スラブ・塀・フェンス等からの逆導出を試みる
+    raw_name = block_id.split(":", 1)[1] if ":" in block_id else block_id
+    for suffix in ("_stairs", "_slab", "_wall", "_fence", "_trapdoor", "_planks", "_log"):
+        if raw_name.endswith(suffix):
+            stem = raw_name[: -len(suffix)]
+            for base_suffix in ("_planks", "s", ""):
+                trial = f"minecraft:{stem}{base_suffix}"
+                cand = derive_shape_variant_id(trial, target_shape)
+                if cand is not None:
+                    return cand
+            break
+    return fallback
+
+
+def _resolve_derived_slab(
+    roles: Mapping[str, str],
+    preferred_role: str,
+    source_role: str,
+    fallback_slab: str,
+    *,
+    slab_type: str,
+) -> BlockState:
+    if preferred_role in roles:
+        return resolve_role_block(roles, preferred_role, fallback_slab, type=slab_type)
+    src = resolve_role_block(roles, source_role, fallback_slab)
+    if src.id.endswith("_slab"):
+        return src.with_property("type", slab_type)
+    derived_id = _derive_variant_id(src.id, "slab", fallback_slab)
+    return BlockState.of(derived_id, type=slab_type)
+
+
+def _place_around_column(
+    volume: BlockVolume,
+    frame: LocalFrame,
+    u: int,
+    v: int,
+    w0: int,
+    roles: Mapping[str, str],
+    stair_role: str,
+    stair_fallback: str,
+    *,
+    is_base: bool,
+    source_id: str,
+    corner_slab: BlockState | None = None,
+) -> None:
+    """柱セル ``(u, v, w0)`` の周囲空き外周面へ対称に柱頭（逆さ階段）または柱脚（下付き階段）を展開する。
+
+    既存ソリッド壁・床を削らず、正面 ``(u, v, w0+1)`` は必ず配置する。
+    柱セル ``(u, v, w0)`` が存在する場合に限り、他の空き外周面および直交する2空き面の外角コーナーへ拡張する。
+    """
+    half = "bottom" if is_base else "top"
+    front_stair = resolve_role_block(
+        roles, stair_role, stair_fallback,
+        facing="north", half=half, shape="straight",
+    )
+    _place(volume, frame, u, v, w0 + 1, front_stair, source_id)
+
+    pillar_pos = frame.to_world(u, v, w0)
+    if not _is_solid_cell(volume, pillar_pos):
+        return
+
+    # 基準フレーム (south wall: +w=south, +u=east) における柱向き facing
+    # (du, dw, facing_toward_pillar)
+    side_specs: tuple[tuple[int, int, str], ...] = (
+        (0, 1, "north"),   # 正面 (+w) -> 北向き（柱向き）
+        (0, -1, "south"),  # 背面 (-w) -> 南向き（柱向き）
+        (-1, 0, "east"),   # 左 (-u)  -> 東向き（柱向き）
+        (1, 0, "west"),    # 右 (+u)  -> 西向き（柱向き）
+    )
+    active_dirs: set[tuple[int, int]] = {(0, 1)}
+    for du, dw, facing in side_specs[1:]:
+        pos = frame.to_world(u + du, v, w0 + dw)
+        if _is_empty_cell(volume, pos):
+            stair = resolve_role_block(
+                roles, stair_role, stair_fallback,
+                facing=facing, half=half, shape="straight",
+            )
+            _place(volume, frame, u + du, v, w0 + dw, stair, source_id)
+            active_dirs.add((du, dw))
+
+    # 直交する2つの空き面が隣接する外角コーナーへ補完配置
+    corner_pairs: tuple[tuple[tuple[int, int], tuple[int, int], str], ...] = (
+        ((0, 1), (-1, 0), "north"),
+        ((0, 1), (1, 0), "north"),
+        ((0, -1), (-1, 0), "south"),
+        ((0, -1), (1, 0), "south"),
+    )
+    for d1, d2, corner_facing in corner_pairs:
+        if d1 in active_dirs and d2 in active_dirs:
+            cu = u + d1[0] + d2[0]
+            cw = w0 + d1[1] + d2[1]
+            cpos = frame.to_world(cu, v, cw)
+            if _is_empty_cell(volume, cpos):
+                if corner_slab is not None:
+                    _place(volume, frame, cu, v, cw, corner_slab, source_id)
+                else:
+                    corner_stair = resolve_role_block(
+                        roles, stair_role, stair_fallback,
+                        facing=corner_facing, half=half, shape="straight",
+                    )
+                    _place(volume, frame, cu, v, cw, corner_stair, source_id)
+
+
 def _expand_framed_door(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -128,6 +247,9 @@ def _expand_framed_door(
     size: tuple[int, int],
 ) -> list[ClearanceReservation]:
     sid = part.source_id
+    width, height = size
+    u_mid = u0 + width // 2
+
     door_lower = resolve_role_block(
         part.roles, "door", "minecraft:oak_door",
         facing="north", half="lower", hinge="left", open="false",
@@ -143,23 +265,59 @@ def _expand_framed_door(
     step = resolve_role_block(
         part.roles, "door_step", "minecraft:stone_brick_slab", type="bottom",
     )
+    if "door_hood" in part.roles:
+        raw_hood = resolve_role_block(part.roles, "door_hood", "minecraft:spruce_slab")
+        if raw_hood.id.endswith("_slab"):
+            hood = raw_hood.with_property("type", "top")
+        elif raw_hood.id.endswith("_stairs"):
+            hood = raw_hood.with_defaults({"facing": "north", "half": "bottom", "shape": "straight"})
+        else:
+            hood = raw_hood
+    else:
+        hood = resolve_role_block(
+            part.roles, "trim_stairs", "minecraft:oak_stairs",
+            facing="north", half="bottom", shape="straight",
+        )
 
-    _place(volume, frame, u0, v0, w0, door_lower, sid)
-    _place(volume, frame, u0, v0 + 1, w0, door_upper, sid)
-    if size[1] >= 3:
-        _place(volume, frame, u0, v0 + 2, w0, lintel, sid)
-    _place(volume, frame, u0, v0 - 1, w0 + 1, step, sid)
+    _place(volume, frame, u_mid, v0, w0, door_lower, sid)
+    _place(volume, frame, u_mid, v0 + 1, w0, door_upper, sid)
+    if height >= 3:
+        _place(volume, frame, u_mid, v0 + 2, w0, lintel, sid)
+
+    if width >= 3:
+        frame_block = resolve_role_block(
+            part.roles, "door_frame", part.roles.get("pillar", "minecraft:oak_log"),
+        )
+        if frame_block.id.endswith("_log") or frame_block.id.endswith("_wood"):
+            frame_block = frame_block.with_defaults({"axis": "y"})
+        corbel = resolve_role_block(
+            part.roles, "trim_stairs", "minecraft:oak_stairs",
+            facing="north", half="top", shape="straight",
+        )
+        for u_side in (u0, u0 + width - 1):
+            for v in range(v0, v0 + height):
+                _place(volume, frame, u_side, v, w0, frame_block, sid)
+            if height >= 3:
+                _place(volume, frame, u_side, v0 + height - 2, w0 + 1, corbel, sid)
+        for u in range(u0, u0 + width):
+            _place(volume, frame, u, v0 - 1, w0 + 1, step, sid)
+            if height >= 3:
+                _place(volume, frame, u, v0 + height - 1, w0 + 1, hood, sid)
+    else:
+        _place(volume, frame, u_mid, v0 - 1, w0 + 1, step, sid)
+        if height >= 3:
+            _place(volume, frame, u_mid, v0 + 2, w0 + 1, hood, sid)
 
     return [
         ClearanceReservation(
             owner_id=sid,
             kind="door_exterior",
-            bounds=frame.to_world_aabb((u0, u0), (v0, v0 + 1), (w0 + 1, w0 + 1)),
+            bounds=frame.to_world_aabb((u_mid, u_mid), (v0, v0 + 1), (w0 + 1, w0 + 1)),
         ),
         ClearanceReservation(
             owner_id=sid,
             kind="door_interior",
-            bounds=frame.to_world_aabb((u0, u0), (v0, v0 + 1), (w0 - 1, w0 - 1)),
+            bounds=frame.to_world_aabb((u_mid, u_mid), (v0, v0 + 1), (w0 - 1, w0 - 1)),
         ),
     ]
 
@@ -188,6 +346,25 @@ def _expand_shuttered_window(
         part.roles, "shutter", "minecraft:spruce_trapdoor",
         facing="south", half="bottom", open="true",
     )
+    sill_proj = _resolve_derived_slab(
+        part.roles, "window_sill_slab", "trim_stairs", "minecraft:oak_slab", slab_type="top",
+    )
+    hood_proj = _resolve_derived_slab(
+        part.roles, "window_hood_slab", "trim_stairs", "minecraft:oak_slab", slab_type="bottom",
+    )
+
+    use_mullion = width >= 5 and bool(part.props.get("mullion", False))
+    u_mullion = u0 + width // 2 if use_mullion else None
+    mullion_block: BlockState | None = None
+    if use_mullion:
+        if "mullion" in part.roles:
+            mullion_block = resolve_role_block(part.roles, "mullion", "minecraft:oak_fence")
+        elif "window_mullion" in part.roles:
+            mullion_block = resolve_role_block(part.roles, "window_mullion", "minecraft:oak_fence")
+        else:
+            mullion_block = BlockState.of(_derive_variant_id(sill.id, "fence", "minecraft:oak_fence"))
+        if mullion_block.id.endswith("_log") or mullion_block.id.endswith("_wood"):
+            mullion_block = mullion_block.with_defaults({"axis": "y"})
 
     # 内側開口幅 (u0+1 .. u0+width-2)、高さ (v0+1 .. v0+height-2)
     u_inner_lo = u0 + 1
@@ -197,9 +374,15 @@ def _expand_shuttered_window(
 
     for u in range(u_inner_lo, u_inner_hi + 1):
         _place(volume, frame, u, v0, w0, sill, sid)
+        _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_inner_lo, v_inner_hi + 1):
-            _place(volume, frame, u, v, w0, glazing, sid)
+            if u_mullion is not None and u == u_mullion and mullion_block is not None:
+                _place(volume, frame, u, v, w0, mullion_block, sid)
+            else:
+                _place(volume, frame, u, v, w0, glazing, sid)
         _place(volume, frame, u, v0 + height - 1, w0, lintel, sid)
+        if height >= 3:
+            _place(volume, frame, u, v0 + height - 1, w0 + 1, hood_proj, sid)
 
     for v in range(v_inner_lo, v_inner_hi + 1):
         _place(volume, frame, u0, v, w0 + 1, shutter, sid)
@@ -238,15 +421,23 @@ def _expand_recessed_window(
         part.roles, "trim_stairs", "minecraft:oak_stairs",
         facing="north", half="bottom", shape="straight",
     )
+    sill_proj = _resolve_derived_slab(
+        part.roles, "window_sill_slab", "trim_stairs", "minecraft:oak_slab", slab_type="top",
+    )
+    hood_proj = _resolve_derived_slab(
+        part.roles, "window_hood_slab", "trim_stairs", "minecraft:oak_slab", slab_type="bottom",
+    )
 
     v_glass_lo = v0 + 1
     v_glass_hi = v0 + height - 2 if height >= 3 else v0 + height - 1
     for u in range(u0, u0 + width):
         _place(volume, frame, u, v0, w0, sill, sid)
+        _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_glass_lo, v_glass_hi + 1):
             _place(volume, frame, u, v, w0, glazing, sid)
         if height >= 3:
             _place(volume, frame, u, v0 + height - 1, w0, lintel, sid)
+            _place(volume, frame, u, v0 + height - 1, w0 + 1, hood_proj, sid)
 
     return [
         ClearanceReservation(
@@ -300,12 +491,19 @@ def _expand_column_capital(
 ) -> list[ClearanceReservation]:
     sid = part.source_id
     width, _ = size
-    capital = resolve_role_block(
-        part.roles, "capital_stairs", "minecraft:oak_stairs",
-        facing="north", half="top", shape="straight",
-    )
     for u in range(u0, u0 + width):
-        _place(volume, frame, u, v0, w0 + 1, capital, sid)
+        _place_around_column(
+            volume,
+            frame,
+            u,
+            v0,
+            w0,
+            part.roles,
+            "capital_stairs",
+            "minecraft:oak_stairs",
+            is_base=False,
+            source_id=sid,
+        )
     return []
 
 
@@ -324,8 +522,15 @@ def _expand_beam_corbel(
         part.roles, "corbel_stairs", "minecraft:oak_stairs",
         facing="north", half="top", shape="straight",
     )
+    lower_corbel = _resolve_derived_slab(
+        part.roles, "corbel_lower", "corbel_stairs", "minecraft:oak_slab", slab_type="top",
+    )
     for u in range(u0, u0 + width):
         _place(volume, frame, u, v0, w0 + 1, corbel, sid)
+        lower_pos = frame.to_world(u, v0 - 1, w0 + 1)
+        wall_pos = frame.to_world(u, v0 - 1, w0)
+        if _is_empty_cell(volume, lower_pos) and _is_solid_cell(volume, wall_pos):
+            _place(volume, frame, u, v0 - 1, w0 + 1, lower_corbel, sid)
     return []
 
 
@@ -344,8 +549,120 @@ def _expand_backed_bargeboard(
         part.roles, "roof_backing", "minecraft:spruce_stairs",
         facing="south", half="top", shape="straight",
     )
+    drop_trim = _resolve_derived_slab(
+        part.roles, "bargeboard_drop", "roof_backing", "minecraft:spruce_slab", slab_type="top",
+    )
     for u in range(u0, u0 + width):
         _place(volume, frame, u, v0, w0 + 1, backing, sid)
+
+    # 端飾り・中央段差飾り（幅3以上または endDrop 指定時）
+    if width >= 3 or bool(part.props.get("endDrop", False)):
+        drop_us = [u0, u0 + width - 1]
+        if width >= 5:
+            drop_us.append(u0 + width // 2)
+        for du in sorted(set(drop_us)):
+            drop_pos = frame.to_world(du, v0 - 1, w0 + 1)
+            if _is_empty_cell(volume, drop_pos):
+                _place(volume, frame, du, v0 - 1, w0 + 1, drop_trim, sid)
+    return []
+
+
+def _expand_ridge_finial(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+) -> list[ClearanceReservation]:
+    """棟端の鬼瓦・懸魚・頂部フィニアルを展開する（既存棟頂の高さを自動探索し、未検出時は ``v0`` へフォールバック）。"""
+    sid = part.source_id
+    _, height = size
+
+    # u0 列（w0 または w0+1）の既存屋根・棟頂の最高 Y を自動探索
+    base_world = frame.to_world(u0, v0, w0)
+    bounds = volume.bounds()
+    v_ridge = v0
+    if bounds is not None:
+        max_found_y: int | None = None
+        for dw in (0, 1):
+            probe = frame.to_world(u0, v0, w0 + dw)
+            for y in range(bounds.max.y, base_world.y - 1, -1):
+                if _is_solid_cell(volume, Vec3(probe.x, y, probe.z)):
+                    if max_found_y is None or y > max_found_y:
+                        max_found_y = y
+                    break
+        if max_found_y is not None:
+            v_ridge = v0 + (max_found_y - base_world.y)
+
+    corbel = resolve_role_block(
+        part.roles, "trim_stairs", "minecraft:oak_stairs",
+        facing="north", half="top", shape="straight",
+    )
+    post = resolve_role_block(
+        part.roles, "roof_finial_post", "minecraft:stone_brick_wall",
+    )
+    finial_raw = resolve_role_block(
+        part.roles, "roof_finial", part.roles.get("roof_ridge_cap", "minecraft:stone_brick_slab"),
+    )
+    finial = (
+        finial_raw.with_property("type", "bottom")
+        if finial_raw.id.endswith("_slab")
+        else finial_raw
+    )
+
+    # 棟端下の逆さ階段受け（空きかつ背後に支持あり）
+    under_pos = frame.to_world(u0, v_ridge - 1, w0 + 1)
+    under_back = frame.to_world(u0, v_ridge - 1, w0)
+    if _is_empty_cell(volume, under_pos) and _is_solid_cell(volume, under_back):
+        _place(volume, frame, u0, v_ridge - 1, w0 + 1, corbel, sid)
+
+    # 鬼瓦ポスト（棟端 w0+1）と頂部フィニアル
+    _place(volume, frame, u0, v_ridge, w0 + 1, post, sid)
+    if height >= 2:
+        _place(volume, frame, u0, v_ridge + 1, w0 + 1, finial, sid)
+        ridge_cap_pos = frame.to_world(u0, v_ridge + 1, w0)
+        if _is_empty_cell(volume, ridge_cap_pos) and _is_solid_cell(volume, frame.to_world(u0, v_ridge, w0)):
+            _place(volume, frame, u0, v_ridge + 1, w0, finial, sid)
+    else:
+        _place(volume, frame, u0, v_ridge, w0 + 1, finial, sid)
+    return []
+
+
+def _expand_hip_corner_trim(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+) -> list[ClearanceReservation]:
+    """寄棟・入母屋の軒角へ外角マイター階段・反り先端スラブ・下面持ち送りを展開する。"""
+    sid = part.source_id
+    width, _ = size
+    corner_side = str(part.props.get("corner", "right"))
+    miter_shape = "outer_left" if corner_side == "left" else "outer_right"
+
+    corner_stair = resolve_role_block(
+        part.roles, "roof_stairs", "minecraft:spruce_stairs",
+        facing="north", half="bottom", shape=miter_shape,
+    )
+    tip_slab = _resolve_derived_slab(
+        part.roles, "roof_ridge_cap", "roof_stairs", "minecraft:spruce_slab", slab_type="bottom",
+    )
+    under_corbel = resolve_role_block(
+        part.roles, "roof_backing", "minecraft:spruce_stairs",
+        facing="north", half="top", shape="straight",
+    )
+
+    for u in range(u0, u0 + width):
+        _place(volume, frame, u, v0, w0 + 1, corner_stair, sid)
+        _place(volume, frame, u, v0, w0 + 2, tip_slab, sid)
+        under_pos = frame.to_world(u, v0 - 1, w0 + 1)
+        if _is_empty_cell(volume, under_pos):
+            _place(volume, frame, u, v0 - 1, w0 + 1, under_corbel, sid)
     return []
 
 
@@ -384,9 +701,10 @@ def _expand_hearth_assembly(
     w0: int,
     size: tuple[int, int],
 ) -> list[ClearanceReservation]:
-    """水平面床ホスト上の暖炉小物。中央 ``u0`` を中心に接地・面接触する炉床＋焚き火＋囲いを配置する。"""
+    """水平面床ホスト上の暖炉小物。中央 ``u0`` を中心に接地・面接触する炉床＋焚き火＋囲い・マントル棚・煙道を配置する。"""
     sid = part.source_id
     width, height = size
+    flue_height = int(part.props.get("flueHeight", 0))
     base_block = resolve_role_block(part.roles, "hearth_base", "minecraft:cobblestone")
     fire_block = resolve_role_block(
         part.roles, "hearth_fire", "minecraft:campfire", facing="south", lit="true",
@@ -402,19 +720,39 @@ def _expand_hearth_assembly(
     hood_slab = resolve_role_block(
         part.roles, "hearth_slab", "minecraft:stone_brick_slab", type="top",
     )
+    mantel_stair = resolve_role_block(
+        part.roles, "hearth_trim", "minecraft:stone_brick_stairs",
+        facing="north", half="top", shape="straight",
+    )
 
     if width >= 3:
+        # 既存炉床3セル (w0) および w0+1 の3セル互換を維持
         _place(volume, frame, u0 - 1, v0, w0, base_block, sid)
         _place(volume, frame, u0, v0, w0, fire_block, sid)
         _place(volume, frame, u0 + 1, v0, w0, base_block, sid)
-        if height >= 2:
+        if height >= 2 or flue_height > 0:
             _place(volume, frame, u0 - 1, v0, w0 + 1, trim_left, sid)
             _place(volume, frame, u0, v0, w0 + 1, hood_slab, sid)
             _place(volume, frame, u0 + 1, v0, w0 + 1, trim_right, sid)
+        if height >= 3 or flue_height > 0:
+            # 袖壁・張り出しマントル棚 (w0+2)
+            for du in (-1, 0, 1):
+                _place(volume, frame, u0 + du, v0, w0 + 2, base_block, sid)
+                front_pos = frame.to_world(u0 + du, v0 - 1, w0 + 2)
+                if _is_empty_cell(volume, front_pos):
+                    _place(volume, frame, u0 + du, v0 - 1, w0 + 2, mantel_stair, sid)
+            # 中央煙道 (w0+3..)
+            total_h = max(height, 2 + flue_height)
+            for dw in range(3, total_h):
+                _place(volume, frame, u0, v0, w0 + dw, base_block, sid)
     else:
         _place(volume, frame, u0, v0, w0, fire_block, sid)
-        if height >= 2:
+        if height >= 2 or flue_height > 0:
             _place(volume, frame, u0, v0, w0 + 1, hood_slab, sid)
+        if height >= 3 or flue_height > 0:
+            total_h = max(height, 2 + flue_height)
+            for dw in range(2, total_h):
+                _place(volume, frame, u0, v0, w0 + dw, base_block, sid)
     return []
 
 
@@ -466,6 +804,10 @@ def compile_part(
         clearances = _expand_beam_corbel(volume, part, frame, u0, v0, w0, eff_size)
     elif generator == "backed_bargeboard":
         clearances = _expand_backed_bargeboard(volume, part, frame, u0, v0, w0, eff_size)
+    elif generator == "ridge_finial":
+        clearances = _expand_ridge_finial(volume, part, frame, u0, v0, w0, eff_size)
+    elif generator == "hip_corner_trim":
+        clearances = _expand_hip_corner_trim(volume, part, frame, u0, v0, w0, eff_size)
     elif generator == "hanging_lantern":
         clearances = _expand_hanging_lantern(
             volume, part, frame, u0, v0, w0, snap_to_support=snap_ceiling_support

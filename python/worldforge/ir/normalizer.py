@@ -12,12 +12,16 @@ from worldforge.ir.parts import resolve_part_template
 from worldforge.ir.schema import (
     AUTHORING_IR_VERSION,
     NORMALIZED_IR_VERSION,
+    ChimneySpec,
+    CompositionSpec,
     LocalFrame,
     NormalizedBuilding,
     NormalizedIR,
     NormalizedPart,
     NormalizedRoof,
     NormalizedStory,
+    PlinthSpec,
+    SecondaryMassSpec,
     load_parts_catalog,
 )
 from worldforge.model.errors import WorldForgeError
@@ -28,6 +32,11 @@ CARDINAL_HOSTS = ("north", "south", "east", "west")
 HORIZONTAL_HOSTS = ("floor", "ceiling")
 ALL_HOSTS = (*CARDINAL_HOSTS, *HORIZONTAL_HOSTS, "eaves", "gable")
 SUPPORTED_ROOF_TYPES = ("gable", "hip", "gable_multi", "irimoya")
+SUPPORTED_ROOF_PITCHES = ("standard", "steep", "shallow")
+SUPPORTED_ROOF_PROFILES = ("linear", "curved")
+SUPPORTED_RIDGE_STYLES = ("auto", "beam_and_cap", "compact_slab")
+SUPPORTED_SECONDARY_MASS_KINDS = ("lean_to", "porch", "bay_projection")
+SUPPORTED_CHIMNEY_FACES = (*CARDINAL_HOSTS, "interior")
 
 # 基準方位 south (+Z) から各方位への Y 軸時計回り回転角（度）
 _FACING_ROTATION_DEG: dict[str, int] = {
@@ -397,12 +406,10 @@ def _infer_entry_anchor(
             ):
                 frame = make_wall_frame(part.host, origin_xz, size_wd, first_story.base_y + 1)
                 span_u, _ = wall_host_span(part.host, size_wd, max(1, first_story.height - 1))
-                if part.part_type == "opening.portico_entry":
-                    eff_w = min(part.size[0] if part.size is not None else 3, max(1, span_u))
-                    u0 = part.u if part.u is not None else max(0, (span_u - eff_w) // 2)
-                    u = u0 + eff_w // 2
-                else:
-                    u = part.u if part.u is not None else span_u // 2
+                default_w = 3 if part.part_type == "opening.portico_entry" else 1
+                eff_w = min(part.size[0] if part.size is not None else default_w, max(1, span_u))
+                u0 = part.u if part.u is not None else max(0, (span_u - eff_w) // 2)
+                u = u0 + eff_w // 2
                 v = part.v if part.v is not None else 0
                 return frame.to_world(u, v, part.w)
     frame = make_wall_frame(facing, origin_xz, size_wd, base_y + 1)
@@ -424,7 +431,7 @@ def building_wings(building: NormalizedBuilding) -> tuple[RoofWing, ...]:
     if building.roof and building.roof.wings:
         return tuple(
             RoofWing(w["x0"], w["z0"], w["width"], w["depth"], axis=w.get("axis"),
-                     overhang=w.get("overhang"), wing_id=w.get("wingId", ""))
+                     overhang=w.get("overhang"), wing_id=w.get("wingId", ""), pitch=w.get("pitch"))
             for w in building.roof.wings
         )
     return (RoofWing(*building.origin, *building.size, axis=building.roof.axis if building.roof else None, wing_id=building.id),)
@@ -599,6 +606,21 @@ def normalize_authoring_ir(
             if overhang < 0:
                 raise WorldForgeError(f"屋根 overhang は 0 以上が必要です: {overhang}")
             backing = bool(raw_roof.get("backing", True))
+            roof_pitch = str(raw_roof.get("pitch", "standard"))
+            if roof_pitch not in SUPPORTED_ROOF_PITCHES:
+                raise WorldForgeError(
+                    f"屋根 pitch は 'standard' / 'steep' / 'shallow' のいずれかが必要です: {roof_pitch!r}"
+                )
+            roof_profile = str(raw_roof.get("profile", "linear"))
+            if roof_profile not in SUPPORTED_ROOF_PROFILES:
+                raise WorldForgeError(
+                    f"屋根 profile は 'linear' / 'curved' のいずれかが必要です: {roof_profile!r}"
+                )
+            ridge_style = str(raw_roof.get("ridgeStyle", raw_roof.get("ridge_style", "auto")))
+            if ridge_style not in SUPPORTED_RIDGE_STYLES:
+                raise WorldForgeError(
+                    f"屋根 ridgeStyle は 'auto' / 'beam_and_cap' / 'compact_slab' のいずれかが必要です: {ridge_style!r}"
+                )
             raw_hip_h = raw_roof.get("irimoyaHipHeight", raw_roof.get("irimoya_hip_height"))
             irimoya_hip_height: int | None = None
             if raw_hip_h is not None:
@@ -635,6 +657,13 @@ def normalize_authoring_ir(
                     if w_oh < 0:
                         raise WorldForgeError(f"屋根 wing overhang は 0 以上が必要です: {w_oh}")
                     wing_entry["overhang"] = w_oh
+                if raw_w.get("pitch") is not None:
+                    w_pitch = str(raw_w["pitch"])
+                    if w_pitch not in SUPPORTED_ROOF_PITCHES:
+                        raise WorldForgeError(
+                            f"屋根 wing pitch は 'standard' / 'steep' / 'shallow' のいずれかが必要です: {w_pitch!r}"
+                        )
+                    wing_entry["pitch"] = w_pitch
                 normalized_wings.append(wing_entry)
 
             normalized_dormers: list[dict[str, Any]] = []
@@ -714,6 +743,9 @@ def normalize_authoring_ir(
                 irimoya_hip_height=irimoya_hip_height,
                 wings=tuple(normalized_wings),
                 dormers=tuple(normalized_dormers),
+                pitch=roof_pitch,
+                profile=roof_profile,
+                ridge_style=ridge_style,
             )
 
         stories_tuple = tuple(stories)
@@ -723,6 +755,82 @@ def normalize_authoring_ir(
             if entry_raw is not None
             else _infer_entry_anchor(origin_xz, base_y, size_wd, facing, stories_tuple)
         )
+
+        raw_comp = raw_b.get("composition", style_preset.get("defaultComposition"))
+        composition: CompositionSpec | None = None
+        if raw_comp is not None:
+            from worldforge.ir.composition import resolve_composition_spec
+
+            composition = resolve_composition_spec(raw_comp)
+
+        raw_plinth = raw_b.get("plinth")
+        plinth: PlinthSpec | None = None
+        if raw_plinth is not None:
+            if isinstance(raw_plinth, PlinthSpec):
+                plinth = raw_plinth
+            elif isinstance(raw_plinth, Mapping):
+                plinth = PlinthSpec.from_dict(raw_plinth)
+            else:
+                raise WorldForgeError(f"plinth の形式が不正です: {type(raw_plinth).__name__}")
+            if plinth.height < 1:
+                raise WorldForgeError(f"plinth.height は 1 以上が必要です: {plinth.height}")
+
+        raw_masses = raw_b.get("secondaryMasses", raw_b.get("secondary_masses"))
+        secondary_masses_list: list[SecondaryMassSpec] = []
+        if raw_masses is not None:
+            seen_mass_ids: set[str] = set()
+            for raw_m in raw_masses:
+                if isinstance(raw_m, SecondaryMassSpec):
+                    mass = raw_m
+                elif isinstance(raw_m, Mapping):
+                    mass = SecondaryMassSpec.from_dict(raw_m)
+                else:
+                    raise WorldForgeError(f"secondaryMasses の要素形式が不正です: {type(raw_m).__name__}")
+                if mass.id in seen_mass_ids:
+                    raise WorldForgeError(f"建物 {b_id} 内で secondaryMass id が重複しています: {mass.id!r}")
+                seen_mass_ids.add(mass.id)
+                if mass.kind not in SUPPORTED_SECONDARY_MASS_KINDS:
+                    raise WorldForgeError(f"未対応の secondaryMass kind です: {mass.kind!r}")
+                if mass.attach_face not in CARDINAL_HOSTS:
+                    raise WorldForgeError(f"secondaryMass attachFace が不正です: {mass.attach_face!r}")
+                if mass.width < 3:
+                    raise WorldForgeError(f"secondaryMass width は 3 以上が必要です: {mass.width}")
+                if mass.depth < 1:
+                    raise WorldForgeError(f"secondaryMass depth は 1 以上が必要です: {mass.depth}")
+                if mass.kind == "bay_projection" and mass.depth > 2:
+                    raise WorldForgeError(
+                        f"bay_projection の depth は 1〜2 の範囲が必要です: {mass.depth}"
+                    )
+                min_mass_h = 3 if mass.kind == "porch" else 2
+                if mass.height is not None and mass.height < min_mass_h:
+                    raise WorldForgeError(
+                        f"secondaryMass ({mass.kind}) の height は {min_mass_h} 以上が必要です: {mass.height}"
+                    )
+                if mass.roof_pitch not in SUPPORTED_ROOF_PITCHES:
+                    raise WorldForgeError(f"secondaryMass roofPitch が不正です: {mass.roof_pitch!r}")
+                secondary_masses_list.append(mass)
+
+        raw_chimneys = raw_b.get("chimneys")
+        chimneys_list: list[ChimneySpec] = []
+        if raw_chimneys is not None:
+            seen_chimney_ids: set[str] = set()
+            for raw_c in raw_chimneys:
+                if isinstance(raw_c, ChimneySpec):
+                    chimney = raw_c
+                elif isinstance(raw_c, Mapping):
+                    chimney = ChimneySpec.from_dict(raw_c)
+                else:
+                    raise WorldForgeError(f"chimneys の要素形式が不正です: {type(raw_c).__name__}")
+                if chimney.id in seen_chimney_ids:
+                    raise WorldForgeError(f"建物 {b_id} 内で chimney id が重複しています: {chimney.id!r}")
+                seen_chimney_ids.add(chimney.id)
+                if chimney.face not in SUPPORTED_CHIMNEY_FACES:
+                    raise WorldForgeError(f"chimney face が不正です: {chimney.face!r}")
+                if chimney.width < 1:
+                    raise WorldForgeError(f"chimney width は 1 以上が必要です: {chimney.width}")
+                if chimney.top_offset < 0:
+                    raise WorldForgeError(f"chimney topOffset は 0 以上が必要です: {chimney.top_offset}")
+                chimneys_list.append(chimney)
 
         buildings.append(
             NormalizedBuilding(
@@ -736,6 +844,10 @@ def normalize_authoring_ir(
                 roles=b_roles,
                 stories=stories_tuple,
                 roof=roof,
+                composition=composition,
+                plinth=plinth,
+                secondary_masses=tuple(secondary_masses_list),
+                chimneys=tuple(chimneys_list),
             )
         )
 
