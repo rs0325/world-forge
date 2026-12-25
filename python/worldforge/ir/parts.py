@@ -245,6 +245,8 @@ def _expand_framed_door(
     v0: int,
     w0: int,
     size: tuple[int, int],
+    *,
+    flush: bool = False,
 ) -> list[ClearanceReservation]:
     sid = part.source_id
     width, height = size
@@ -258,6 +260,21 @@ def _expand_framed_door(
         part.roles, "door", "minecraft:oak_door",
         facing="north", half="upper", hinge="left", open="false",
     )
+    if flush:
+        _place(volume, frame, u_mid, v0, w0, door_lower, sid)
+        _place(volume, frame, u_mid, v0 + 1, w0, door_upper, sid)
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="door_exterior",
+                bounds=frame.to_world_aabb((u_mid, u_mid), (v0, v0 + 1), (w0 + 1, w0 + 1)),
+            ),
+            ClearanceReservation(
+                owner_id=sid,
+                kind="door_interior",
+                bounds=frame.to_world_aabb((u_mid, u_mid), (v0, v0 + 1), (w0 - 1, w0 - 1)),
+            ),
+        ]
     lintel = resolve_role_block(
         part.roles, "trim_stairs", "minecraft:oak_stairs",
         facing="north", half="top", shape="straight",
@@ -330,10 +347,35 @@ def _expand_shuttered_window(
     v0: int,
     w0: int,
     size: tuple[int, int],
+    *,
+    flush: bool = False,
+    enable_shutters: bool = True,
+    enable_trim: bool = True,
 ) -> list[ClearanceReservation]:
     sid = part.source_id
     width, height = size
     glazing = _make_glazing_state(part.roles)
+    # 内側開口幅 (u0+1 .. u0+width-2)、高さ (v0+1 .. v0+height-2)
+    u_inner_lo = u0 + 1
+    u_inner_hi = u0 + width - 2
+    v_inner_lo = v0 + 1
+    v_inner_hi = v0 + height - 2
+    if flush:
+        for u in range(u_inner_lo, u_inner_hi + 1):
+            for v in range(v_inner_lo, v_inner_hi + 1):
+                _place(volume, frame, u, v, w0, glazing, sid)
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="daylight",
+                bounds=frame.to_world_aabb(
+                    (u_inner_lo, u_inner_hi),
+                    (v_inner_lo, v_inner_hi),
+                    (w0 + 1, w0 + 1),
+                ),
+            )
+        ]
+
     sill = resolve_role_block(
         part.roles, "trim_stairs", "minecraft:oak_stairs",
         facing="north", half="top", shape="straight",
@@ -366,27 +408,23 @@ def _expand_shuttered_window(
         if mullion_block.id.endswith("_log") or mullion_block.id.endswith("_wood"):
             mullion_block = mullion_block.with_defaults({"axis": "y"})
 
-    # 内側開口幅 (u0+1 .. u0+width-2)、高さ (v0+1 .. v0+height-2)
-    u_inner_lo = u0 + 1
-    u_inner_hi = u0 + width - 2
-    v_inner_lo = v0 + 1
-    v_inner_hi = v0 + height - 2
-
     for u in range(u_inner_lo, u_inner_hi + 1):
         _place(volume, frame, u, v0, w0, sill, sid)
-        _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
+        if enable_trim:
+            _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_inner_lo, v_inner_hi + 1):
             if u_mullion is not None and u == u_mullion and mullion_block is not None:
                 _place(volume, frame, u, v, w0, mullion_block, sid)
             else:
                 _place(volume, frame, u, v, w0, glazing, sid)
         _place(volume, frame, u, v0 + height - 1, w0, lintel, sid)
-        if height >= 3:
+        if height >= 3 and enable_trim:
             _place(volume, frame, u, v0 + height - 1, w0 + 1, hood_proj, sid)
 
-    for v in range(v_inner_lo, v_inner_hi + 1):
-        _place(volume, frame, u0, v, w0 + 1, shutter, sid)
-        _place(volume, frame, u0 + width - 1, v, w0 + 1, shutter, sid)
+    if enable_shutters:
+        for v in range(v_inner_lo, v_inner_hi + 1):
+            _place(volume, frame, u0, v, w0 + 1, shutter, sid)
+            _place(volume, frame, u0 + width - 1, v, w0 + 1, shutter, sid)
 
     return [
         ClearanceReservation(
@@ -409,10 +447,31 @@ def _expand_recessed_window(
     v0: int,
     w0: int,
     size: tuple[int, int],
+    *,
+    flush: bool = False,
+    enable_trim: bool = True,
 ) -> list[ClearanceReservation]:
     sid = part.source_id
     width, height = size
     glazing = _make_glazing_state(part.roles)
+    v_glass_lo = v0 + 1
+    v_glass_hi = v0 + height - 2 if height >= 3 else v0 + height - 1
+    if flush:
+        for u in range(u0, u0 + width):
+            for v in range(v_glass_lo, v_glass_hi + 1):
+                _place(volume, frame, u, v, w0, glazing, sid)
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="daylight",
+                bounds=frame.to_world_aabb(
+                    (u0, u0 + width - 1),
+                    (v_glass_lo, v_glass_hi),
+                    (w0 + 1, w0 + 1),
+                ),
+            )
+        ]
+
     sill = resolve_role_block(
         part.roles, "trim_stairs", "minecraft:oak_stairs",
         facing="north", half="top", shape="straight",
@@ -428,16 +487,16 @@ def _expand_recessed_window(
         part.roles, "window_hood_slab", "trim_stairs", "minecraft:oak_slab", slab_type="bottom",
     )
 
-    v_glass_lo = v0 + 1
-    v_glass_hi = v0 + height - 2 if height >= 3 else v0 + height - 1
     for u in range(u0, u0 + width):
         _place(volume, frame, u, v0, w0, sill, sid)
-        _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
+        if enable_trim:
+            _place(volume, frame, u, v0, w0 + 1, sill_proj, sid)
         for v in range(v_glass_lo, v_glass_hi + 1):
             _place(volume, frame, u, v, w0, glazing, sid)
         if height >= 3:
             _place(volume, frame, u, v0 + height - 1, w0, lintel, sid)
-            _place(volume, frame, u, v0 + height - 1, w0 + 1, hood_proj, sid)
+            if enable_trim:
+                _place(volume, frame, u, v0 + height - 1, w0 + 1, hood_proj, sid)
 
     return [
         ClearanceReservation(
@@ -765,6 +824,9 @@ def compile_part(
     *,
     default_v: int = 0,
     snap_ceiling_support: bool = False,
+    flush_openings: bool = False,
+    enable_shutters: bool = True,
+    enable_window_trim: bool = True,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
@@ -777,6 +839,10 @@ def compile_part(
     w0 = part.w
 
     if spec.get("primitiveGenerator") and chosen_type == part.part_type:
+        if flush_openings and spec.get("category") == "opening":
+            if chosen_type == "opening.portico_entry":
+                return _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size, flush=True), notices
+            return _expand_recessed_window(volume, part, frame, u0, v0, w0, eff_size, flush=True), notices
         from worldforge.ir.primitives import expand_large_building_part
 
         clearances = expand_large_building_part(
@@ -791,11 +857,32 @@ def compile_part(
         return clearances, notices
 
     if generator == "framed_door":
-        clearances = _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_framed_door(volume, part, frame, u0, v0, w0, eff_size, flush=flush_openings)
     elif generator == "shuttered_window":
-        clearances = _expand_shuttered_window(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_shuttered_window(
+            volume,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            flush=flush_openings,
+            enable_shutters=enable_shutters,
+            enable_trim=enable_window_trim,
+        )
     elif generator == "recessed_window":
-        clearances = _expand_recessed_window(volume, part, frame, u0, v0, w0, eff_size)
+        clearances = _expand_recessed_window(
+            volume,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            flush=flush_openings,
+            enable_trim=enable_window_trim,
+        )
     elif generator == "slit_window":
         clearances = _expand_slit_window(volume, part, frame, u0, v0, w0, eff_size)
     elif generator == "column_capital":

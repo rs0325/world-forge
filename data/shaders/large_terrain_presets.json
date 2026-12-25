@@ -82,6 +82,15 @@
         ],
         "alpine_tree_min_ratio": 0.52,
         "tree_line_ratio": 0.78
+      },
+      "decorationProfile": {
+        "enableSlabsAt": 0.15,
+        "enableSnowLayersAt": 0.15,
+        "enableTreesAt": 0.15,
+        "treeMinDistance": [999.0, 13.0, 8.5, 6.2, 4.8],
+        "floraCoverRate": [0.0, 0.06, 0.18, 0.36, 0.55],
+        "pebbleCoverRate": [0.0, 0.01, 0.03, 0.06, 0.10],
+        "boulderRate": [0.0, 0.002, 0.006, 0.012, 0.020]
       }
     },
     "alpine_basin": {
@@ -163,6 +172,15 @@
         ],
         "alpine_tree_min_ratio": 0.44,
         "tree_line_ratio": 0.72
+      },
+      "decorationProfile": {
+        "enableSlabsAt": 0.15,
+        "enableSnowLayersAt": 0.15,
+        "enableTreesAt": 0.20,
+        "treeMinDistance": [999.0, 15.0, 9.5, 7.2, 5.8],
+        "floraCoverRate": [0.0, 0.02, 0.06, 0.12, 0.20],
+        "pebbleCoverRate": [0.0, 0.03, 0.08, 0.16, 0.25],
+        "boulderRate": [0.0, 0.005, 0.014, 0.028, 0.045]
       }
     },
     "coastal_delta": {
@@ -245,6 +263,15 @@
         ],
         "alpine_tree_min_ratio": 0.56,
         "tree_line_ratio": 0.80
+      },
+      "decorationProfile": {
+        "enableSlabsAt": 0.15,
+        "enableSnowLayersAt": 0.15,
+        "enableTreesAt": 0.18,
+        "treeMinDistance": [999.0, 14.5, 9.5, 7.0, 5.5],
+        "floraCoverRate": [0.0, 0.04, 0.12, 0.25, 0.40],
+        "pebbleCoverRate": [0.0, 0.02, 0.06, 0.12, 0.18],
+        "boulderRate": [0.0, 0.002, 0.007, 0.015, 0.025]
       }
     }
   }

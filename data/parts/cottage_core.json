@@ -38,6 +38,30 @@
         "axis": "x",
         "overhang": 1,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "timber_cottage",
+        "shaderMix": [0.0, 0.20, 0.55, 0.85, 1.0],
+        "weatheringScale": [0.0, 0.0, 0.25, 0.60, 0.90],
+        "baySpacing": 4,
+        "corbelStep": 3,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "beamCorbel": 0.20,
+          "shutter": 0.30,
+          "bargeboard": 0.30,
+          "columnCapital": 0.35,
+          "wallLantern": 0.35,
+          "plinth": 0.45,
+          "rafterTails": 0.45,
+          "planterBox": 0.45,
+          "ridgeFinial": 0.55,
+          "beltCourse": 0.60,
+          "columnBase": 0.65,
+          "kneeBrace": 0.70,
+          "wallTrim": 0.75,
+          "denseBand": 0.90
+        }
       }
     }
   },

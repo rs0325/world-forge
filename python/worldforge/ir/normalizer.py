@@ -373,6 +373,12 @@ def _normalize_part(
         size = (int(size_raw[0]), int(size_raw[1]))
 
     roles = _merge_roles(inherited_roles, raw.get("roles"))
+    raw_min_d = raw.get("minDensity", raw.get("min_density"))
+    min_density: float | None = None
+    if raw_min_d is not None:
+        from worldforge.ir.decoration import validate_decoration_density
+
+        min_density = validate_decoration_density(raw_min_d, f"部品 {source_id} の minDensity")
     return NormalizedPart(
         source_id=source_id,
         id=str(part_id) if part_id is not None else None,
@@ -386,6 +392,7 @@ def _normalize_part(
         props=dict(raw.get("props", {})),
         structural=bool(spec.get("structural", False)),
         stage=str(spec.get("stage", "openings_trims")),
+        min_density=min_density,
     )
 
 
@@ -832,6 +839,15 @@ def normalize_authoring_ir(
                     raise WorldForgeError(f"chimney topOffset は 0 以上が必要です: {chimney.top_offset}")
                 chimneys_list.append(chimney)
 
+        raw_b_dd = raw_b.get("decorationDensity", raw_b.get("decoration_density"))
+        b_decoration_density: float | None = None
+        if raw_b_dd is not None:
+            from worldforge.ir.decoration import validate_decoration_density
+
+            b_decoration_density = validate_decoration_density(
+                raw_b_dd, f"建物 {b_id} の decorationDensity"
+            )
+
         buildings.append(
             NormalizedBuilding(
                 id=b_id,
@@ -848,6 +864,7 @@ def normalize_authoring_ir(
                 plinth=plinth,
                 secondary_masses=tuple(secondary_masses_list),
                 chimneys=tuple(chimneys_list),
+                decoration_density=b_decoration_density,
             )
         )
 
@@ -868,6 +885,12 @@ def normalize_authoring_ir(
         material_shader = None
     raw_weather = ir_data.get("weathering")
     weathering = dict(raw_weather) if isinstance(raw_weather, Mapping) else None
+    raw_root_dd = ir_data.get("decorationDensity", ir_data.get("decoration_density"))
+    root_decoration_density: float | None = None
+    if raw_root_dd is not None:
+        from worldforge.ir.decoration import validate_decoration_density
+
+        root_decoration_density = validate_decoration_density(raw_root_dd, "decorationDensity")
 
     result = NormalizedIR(
         ir_version=NORMALIZED_IR_VERSION,
@@ -879,6 +902,7 @@ def normalize_authoring_ir(
         next_part_seq=allocator.snapshot(),
         material_shader=material_shader,
         weathering=weathering,
+        decoration_density=root_decoration_density,
     )
     _validate_unique_source_ids(result)
     return result

@@ -18,6 +18,14 @@ from typing import Literal
 
 import numpy as np
 
+from worldforge.ir.decoration import (
+    ResolvedTerrainDecoration,
+    TerrainDecorationProfile,
+    compute_surface_decor_masks,
+    evaluate_terrain_decoration,
+    parse_terrain_decoration_profile,
+    validate_decoration_density,
+)
 from worldforge.ir.terrain import (
     StrataShaderConfig,
     WeightedPalette,
@@ -172,6 +180,7 @@ class LargeTerrainPreset:
     river: RiverConfig
     river_materials: RiverMaterialsConfig
     vegetation: RiparianVegetationConfig
+    decoration_profile: TerrainDecorationProfile | None = None
 
 
 def list_large_terrain_presets(path: Path | str | None = None) -> tuple[str, ...]:
@@ -257,6 +266,11 @@ def load_large_terrain_preset(
             alpine_tree_min_ratio=float(v["alpine_tree_min_ratio"]),
             tree_line_ratio=float(v["tree_line_ratio"]),
         ),
+        decoration_profile=(
+            parse_terrain_decoration_profile(p["decorationProfile"])
+            if "decorationProfile" in p
+            else None
+        ),
     )
 
 
@@ -279,6 +293,7 @@ class LargeTerrainSpec:
     cold_biome: bool | None = None
     shader: StrataShaderConfig | None = None
     preset_config: LargeTerrainPreset | None = None
+    decoration_density: float | None = None
 
     def __post_init__(self) -> None:
         if self.preset_config is None and self.preset not in VALID_LARGE_TERRAIN_PRESETS:
@@ -292,6 +307,10 @@ class LargeTerrainSpec:
         if self.tile_x < 8 or self.tile_z < 8:
             raise WorldForgeError(
                 f"タイルサイズは 8 以上である必要があります: ({self.tile_x}, {self.tile_z})"
+            )
+        if self.decoration_density is not None:
+            validate_decoration_density(
+                self.decoration_density, "LargeTerrainSpec.decoration_density"
             )
 
     @property
@@ -385,6 +404,32 @@ def _veg_cell_size(min_distance: float) -> int:
     return max(3, int(math.floor(min_distance * 0.72)))
 
 
+def _resolve_large_terrain_controls(
+    spec: LargeTerrainSpec,
+    preset: LargeTerrainPreset,
+) -> tuple[bool, bool, bool, float, ResolvedTerrainDecoration | None]:
+    """``decoration_density`` に応じた実効 (smooth_slopes, snow_layers, enable_veg, min_distance, resolved) を返す。"""
+    if spec.decoration_density is None:
+        return (
+            spec.smooth_slopes,
+            spec.snow_layers,
+            spec.enable_vegetation,
+            preset.vegetation.min_distance,
+            None,
+        )
+    profile = preset.decoration_profile or parse_terrain_decoration_profile(None)
+    resolved = evaluate_terrain_decoration(profile, spec.decoration_density)
+    eff_smooth = bool(spec.smooth_slopes and resolved.enable_slabs)
+    eff_snow = bool(spec.snow_layers and resolved.enable_snow_layers)
+    eff_veg = bool(spec.enable_vegetation and resolved.enable_trees)
+    eff_min_dist = (
+        max(2.0, resolved.tree_min_distance)
+        if resolved.tree_min_distance is not None
+        else preset.vegetation.min_distance
+    )
+    return (eff_smooth, eff_snow, eff_veg, eff_min_dist, resolved)
+
+
 def compute_required_halo(
     spec: LargeTerrainSpec,
     preset: LargeTerrainPreset | None = None,
@@ -393,12 +438,12 @@ def compute_required_halo(
     p = _resolve_preset(spec) if preset is None else preset
     # 中心差分勾配 (1) + 4近傍ハーフ補間/整数勾配 (1) = 最小 2 マス
     base_halo = 2
-    if not spec.enable_vegetation:
+    _, _, eff_veg, eff_min_dist, _ = _resolve_large_terrain_controls(spec, p)
+    if not eff_veg:
         return base_halo
-    min_dist = p.vegetation.min_distance
-    cell_size = _veg_cell_size(min_dist)
+    cell_size = _veg_cell_size(eff_min_dist)
     # 樹冠到達半径 + 最小距離競合半径 + 格子ジッター余白 + 勾配/張り根余白
-    return TREE_CANOPY_RADIUS + int(math.ceil(min_dist)) + cell_size + 2
+    return TREE_CANOPY_RADIUS + int(math.ceil(eff_min_dist)) + cell_size + 2
 
 
 def evaluate_large_terrain_2d(
@@ -626,6 +671,9 @@ def _compute_core_overlays_from_halo(
     field2d: LargeTerrain2DField,
     shader: StrataShaderConfig,
     cold_biome: bool,
+    *,
+    smooth_slopes: bool | None = None,
+    snow_layers: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """halo >= 2 の 2D フィールドから、margin=1 縮小（内側）の整数標高・勾配・オーバーレイを算出する。
 
@@ -638,6 +686,8 @@ def _compute_core_overlays_from_halo(
     hi = oy + sy - 2
     fh = field2d.float_heights
     water_level = field2d.water_level
+    eff_smooth = spec.smooth_slopes if smooth_slopes is None else smooth_slopes
+    eff_snow = spec.snow_layers if snow_layers is None else snow_layers
 
     # Step 1: margin=1 内側で中心差分による連続勾配 slope_f を算出
     dx_f = 0.5 * (fh[1:-1, 2:] - fh[1:-1, :-2])
@@ -645,14 +695,14 @@ def _compute_core_overlays_from_halo(
     slope_f = np.hypot(dx_f, dz_f).astype(np.float32)
     fh_m1 = fh[1:-1, 1:-1]
 
-    if not spec.smooth_slopes and not spec.snow_layers:
+    if not eff_smooth and not eff_snow:
         heights_m1 = np.clip(np.rint(fh_m1).astype(np.int32), lo, hi)
         dx_i = 0.5 * (heights_m1[1:-1, 2:].astype(np.float32) - heights_m1[1:-1, :-2].astype(np.float32))
         dz_i = 0.5 * (heights_m1[2:, 1:-1].astype(np.float32) - heights_m1[:-2, 1:-1].astype(np.float32))
         slope_m2 = np.hypot(dx_i, dz_i).astype(np.float32)
         return heights_m1[1:-1, 1:-1], slope_m2, None, None
 
-    if spec.smooth_slopes:
+    if eff_smooth:
         q2 = np.floor(fh_m1 * 2.0 + 0.5).astype(np.int32)
         is_half_step_m1 = (q2 & 1) == 1
         heights_m1 = np.where(is_half_step_m1, (q2 - 1) // 2, q2 // 2).astype(np.int32)
@@ -662,7 +712,7 @@ def _compute_core_overlays_from_halo(
 
     snow_layer_counts_m1: np.ndarray | None = None
     snow_zone_m1 = np.zeros(fh_m1.shape, dtype=bool)
-    if spec.snow_layers:
+    if eff_snow:
         # 絶対 Y 範囲のみから算出（タイルごとの min/max を使わずシームゼロ保証）
         surf_norm_y = (fh_m1 - float(oy)) / max(float(sy - 1), 1.0)
         effective_snow_ratio = (
@@ -688,7 +738,7 @@ def _compute_core_overlays_from_halo(
     slope_m2 = np.hypot(dx_i, dz_i).astype(np.float32)
 
     slab_mask_m2: np.ndarray | None = None
-    if spec.smooth_slopes:
+    if eff_smooth:
         max_nb = np.maximum.reduce(
             [
                 heights_m1[:-2, 1:-1],
@@ -732,13 +782,15 @@ def _sample_world_trees_for_core(
     slope_m2: np.ndarray,
     moisture_m2: np.ndarray,
     water_level: int,
+    *,
+    min_distance_override: float | None = None,
 ) -> list[tuple[int, int, int, TreeSpecies, int]]:
     """世界座標ハッシュ＋有限半径優先度フィルタで core に影響する樹木を決定論サンプリングする。
 
     返却は ``(wx, wy, wz, species, tree_seed)`` の ``(wz, wx)`` 昇順リスト。
     """
     vc = preset.vegetation
-    min_dist = vc.min_distance
+    min_dist = vc.min_distance if min_distance_override is None else float(min_distance_override)
     r2 = min_dist * min_dist
     cell_size = _veg_cell_size(min_dist)
     oy = spec.origin.y
@@ -854,6 +906,9 @@ def _generate_tile_volume(
     ox, oy, oz = core.min.x, core.min.y, core.min.z
     sx, sy, sz = core.size.x, core.size.y, core.size.z
     cold_biome = _resolve_cold_biome(spec, preset)
+    eff_smooth, eff_snow, eff_veg, eff_min_dist, resolved_decor = _resolve_large_terrain_controls(
+        spec, preset
+    )
 
     # 1. halo 込みの 2D フィールド評価
     eval_x0 = ox - halo
@@ -867,7 +922,12 @@ def _generate_tile_volume(
 
     # margin=2 内側の配列（世界座標原点: eval_x0 + 2, eval_z0 + 2）
     heights_m2, slope_m2, slab_m2, snow_m2 = _compute_core_overlays_from_halo(
-        spec, field2d, shader, cold_biome
+        spec,
+        field2d,
+        shader,
+        cold_biome,
+        smooth_slopes=eff_smooth,
+        snow_layers=eff_snow,
     )
     m2_ox = eval_x0 + 2
     m2_oz = eval_z0 + 2
@@ -885,8 +945,15 @@ def _generate_tile_volume(
 
     # 2. アクティブ Y 範囲を決定（空気層の上部は 3D ノイズ評価を省略して高速・省メモリ化）
     max_y = max(int(heights.max()), min(water_level, oy + sy - 1))
-    has_overlay = (slab_mask is not None and bool(np.any(slab_mask))) or (
-        snow_counts is not None and bool(np.any(snow_counts > 0))
+    has_surface_decor = resolved_decor is not None and (
+        resolved_decor.flora_cover_rate > 0.0
+        or resolved_decor.pebble_cover_rate > 0.0
+        or resolved_decor.boulder_rate > 0.0
+    )
+    has_overlay = (
+        (slab_mask is not None and bool(np.any(slab_mask)))
+        or (snow_counts is not None and bool(np.any(snow_counts > 0)))
+        or has_surface_decor
     )
     if has_overlay:
         max_y = min(max_y + 1, oy + sy - 1)
@@ -958,6 +1025,9 @@ def _generate_tile_volume(
     slope_slab_lut = _palette_lut(shader.slope_slab)
     shore_slab_lut = _palette_lut(shader.shore_slab)
     alpine_slab_lut = _palette_lut(shader.alpine_slab)
+    decor_flora_lut = _palette_lut(shader.decor_flora)
+    decor_pebble_lut = _palette_lut(shader.decor_pebble)
+    decor_boulder_lut = _palette_lut(shader.decor_boulder)
     snow_layer_luts = np.array(
         [0] + [_reg_state(BlockState.of("minecraft:snow", layers=str(n))) for n in range(1, 8)],
         dtype=np.uint16,
@@ -986,6 +1056,9 @@ def _generate_tile_volume(
         "terrain.surface.snow_layer",
         "terrain.river.bed",
         "terrain.river.bank",
+        "terrain.decor.flora",
+        "terrain.decor.pebble",
+        "terrain.decor.boulder",
     )
     SRC_BEDROCK = 1
     SRC_DEEP = 2
@@ -1002,6 +1075,9 @@ def _generate_tile_volume(
     SRC_SNOW_LAYER = 13
     SRC_RIVER_BED = 14
     SRC_RIVER_BANK = 15
+    SRC_DECOR_FLORA = 16
+    SRC_DECOR_PEBBLE = 17
+    SRC_DECOR_BOULDER = 18
 
     blocks = np.zeros((active_sy, sz, sx), dtype=np.uint16)
     sources = np.zeros((active_sy, sz, sx), dtype=np.uint8)
@@ -1208,6 +1284,59 @@ def _generate_tile_volume(
 
                 blocks[ay_i, sz_i, sx_i] = chosen_slab
                 sources[ay_i, sz_i, sx_i] = SRC_SLAB
+                placed_overlay[sz_i, sx_i] = True
+
+        # 4.10 密度連動地表装飾（草花・礫スラブ・小露岩、絶対世界座標純関数）
+        if has_surface_decor and resolved_decor is not None:
+            decor_support = valid_support & (~placed_overlay) & (heights >= water_level + 1)
+            soil_ids = {
+                idx
+                for st, idx in state_to_idx.items()
+                if st.id.removeprefix("minecraft:")
+                in ("grass_block", "dirt", "coarse_dirt", "podzol", "mud", "moss_block")
+            }
+            is_soil = np.isin(support_blocks, list(soil_ids)) if soil_ids else np.zeros((sz, sx), dtype=bool)
+            is_rocky_or_shore = (
+                (support_sources == SRC_ALPINE)
+                | (support_sources == SRC_SHORE)
+                | (support_sources == SRC_RIVER_BANK)
+                | (support_sources == SRC_SLOPE)
+                | (support_sources == SRC_ROCK)
+            )
+            flora_m, pebble_m, boulder_m, pick_u = compute_surface_decor_masks(
+                ox,
+                oz,
+                sx,
+                sz,
+                spec.seed,
+                valid_support=decor_support,
+                is_soil_surface=is_soil,
+                is_rocky_or_shore=is_rocky_or_shore,
+                flora_rate=resolved_decor.flora_cover_rate,
+                pebble_rate=resolved_decor.pebble_cover_rate,
+                boulder_rate=resolved_decor.boulder_rate,
+            )
+            if np.any(boulder_m):
+                bz_i, bx_i = np.nonzero(boulder_m)
+                by_i = above_local[bz_i, bx_i]
+                blocks[by_i, bz_i, bx_i] = decor_boulder_lut[
+                    shader.decor_boulder.select_indices(pick_u[bz_i, bx_i])
+                ]
+                sources[by_i, bz_i, bx_i] = SRC_DECOR_BOULDER
+            if np.any(pebble_m):
+                pz_i, px_i = np.nonzero(pebble_m)
+                py_i = above_local[pz_i, px_i]
+                blocks[py_i, pz_i, px_i] = decor_pebble_lut[
+                    shader.decor_pebble.select_indices(pick_u[pz_i, px_i])
+                ]
+                sources[py_i, pz_i, px_i] = SRC_DECOR_PEBBLE
+            if np.any(flora_m):
+                fz_i, fx_i = np.nonzero(flora_m)
+                fy_i = above_local[fz_i, fx_i]
+                blocks[fy_i, fz_i, fx_i] = decor_flora_lut[
+                    shader.decor_flora.select_indices(pick_u[fz_i, fx_i])
+                ]
+                sources[fy_i, fz_i, fx_i] = SRC_DECOR_FLORA
 
     # 5. RegionVolume へベクトル化一括書込み
     rv = RegionVolume(core)
@@ -1229,7 +1358,7 @@ def _generate_tile_volume(
 
     # 6. 決定論チャンク近傍サンプリングによる河畔/高地樹木配置
     core_tree_count = 0
-    if spec.enable_vegetation:
+    if eff_veg:
         moisture_m2 = field2d.moisture[2:-2, 2:-2]
         trees = _sample_world_trees_for_core(
             spec,
@@ -1241,6 +1370,7 @@ def _generate_tile_volume(
             slope_m2,
             moisture_m2,
             water_level,
+            min_distance_override=eff_min_dist,
         )
         m2_sz, m2_sx = heights_m2.shape
 
@@ -1343,6 +1473,29 @@ _CAT_WOOD = 4
 _CAT_LEAVES = 5
 
 
+_OVERLAY_PLANT_IDS: frozenset[str] = frozenset(
+    {
+        "minecraft:short_grass",
+        "minecraft:tall_grass",
+        "minecraft:fern",
+        "minecraft:large_fern",
+        "minecraft:dandelion",
+        "minecraft:poppy",
+        "minecraft:blue_orchid",
+        "minecraft:allium",
+        "minecraft:azure_bluet",
+        "minecraft:red_tulip",
+        "minecraft:orange_tulip",
+        "minecraft:white_tulip",
+        "minecraft:pink_tulip",
+        "minecraft:oxeye_daisy",
+        "minecraft:cornflower",
+        "minecraft:lily_of_the_valley",
+        "minecraft:dead_bush",
+    }
+)
+
+
 def _build_palette_luts(
     spool: RegionSpool,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1355,7 +1508,11 @@ def _build_palette_luts(
             cat_lut[idx] = _CAT_AIR
         elif state.id == "minecraft:water":
             cat_lut[idx] = _CAT_WATER
-        elif state.id.endswith("_slab") or state.id == "minecraft:snow":
+        elif (
+            state.id.endswith("_slab")
+            or state.id == "minecraft:snow"
+            or state.id in _OVERLAY_PLANT_IDS
+        ):
             cat_lut[idx] = _CAT_OVERLAY
         elif state.id.endswith("_leaves"):
             cat_lut[idx] = _CAT_LEAVES
@@ -1418,6 +1575,8 @@ def verify_tile_boundary_continuity(
     n_xb = len(x_bounds)
     layer_trees = np.zeros((sz, sx), dtype=np.int32)
     cut_runs: dict[tuple[str, int, int, int, int], int] = {}
+    opposite_tree_cells: dict[tuple[str, int, int, int], set[tuple[int, int]]] = {}
+    pending_severed: list[tuple[Literal["x", "z"], int, int, int, int, int, int, int, int, Vec3]] = []
 
     issues: list[BoundaryIssue] = []
     water_discontinuities = 0
@@ -1584,8 +1743,15 @@ def verify_tile_boundary_continuity(
                     for side, edge in ((-1, border - 1), (1, border)):
                         if not 0 <= edge + side < len(lines):
                             continue
+                        opp_ids = np.abs(lines[edge - side])
+                        if np.any(opp_ids):
+                            for opp_col in np.flatnonzero(opp_ids):
+                                opp_tid = int(opp_ids[int(opp_col)])
+                                opposite_tree_cells.setdefault(
+                                    (axis, border, side, opp_tid), set()
+                                ).add((wy, int(opp_col)))
                         ids = np.abs(lines[edge])
-                        cut = (ids != 0) & (ids == np.abs(lines[edge + side])) & (ids != np.abs(lines[edge - side]))
+                        cut = (ids != 0) & (ids == np.abs(lines[edge + side])) & (ids != opp_ids)
                         for start in np.flatnonzero(cut & np.r_[True, (~cut[:-1]) | (ids[:-1] != ids[1:])]):
                             end = int(start) + 1
                             while end < len(ids) and cut[end] and ids[end] == ids[start]:
@@ -1595,18 +1761,35 @@ def verify_tile_boundary_continuity(
                             mid = int(start + end) // 2
                             # 自然な枝先の偏りを除くため、同じ列で上下に続く切断だけを数える。
                             depth = 0
+                            tree_id = int(ids[start])
                             for col in range(int(start), end):
-                                key = (axis, border, side, int(ids[start]), col)
+                                key = (axis, border, side, tree_id, col)
                                 next_runs[key] = cut_runs.get(key, 0) + 1
                                 depth = max(depth, next_runs[key])
                             trunk = np.any(lines[edge, start:end] < 0)
                             if not ((trunk and depth == 2) or (end - start >= 4 and depth == 4)):
                                 continue
                             pos = Vec3(ox + edge, wy, oz + mid) if axis == "x" else Vec3(ox + mid, wy, oz + edge)
-                            severed_trees += 1
-                            _record("SEVERED_TREE", axis, origin + border, pos, "同一樹木の樹冠が境界で切断されています")
+                            pending_severed.append(
+                                (axis, origin + border, border, side, tree_id, wy, depth, int(start), end, pos)
+                            )
         cut_runs = next_runs
         prev_y_cat, curr_y_cat = curr_y_cat, prev_y_cat
+
+    # 切断ランの局所近傍（反対側隣接列の y in [wy - depth, wy + 1], col in [start - 1, end]）に
+    # 同一 tree_id が直接連結している場合のみ自然傾斜・枝張りとして除外し、部分欠落は確実に検出する
+    for axis, bcoord, border, side, tree_id, wy, depth, start, end, pos in pending_severed:
+        if src_iter is not None:
+            opp_coords = opposite_tree_cells.get((axis, border, side, tree_id))
+            if opp_coords:
+                y_lo = wy - depth
+                y_hi = wy + 1
+                c_lo = start - 1
+                c_hi = end
+                if any(y_lo <= oy_c <= y_hi and c_lo <= oc <= c_hi for oy_c, oc in opp_coords):
+                    continue
+        severed_trees += 1
+        _record("SEVERED_TREE", axis, bcoord, pos, "同一樹木の樹冠が境界で切断されています")
 
     # --- Y 走査完了後: 高さ断絶チェック ---
     max_height_delta = 0

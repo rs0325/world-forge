@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -21,6 +22,7 @@ from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
 
 if TYPE_CHECKING:
+    from worldforge.ir.decoration import ResolvedTerrainDecoration, TerrainDecorationProfile
     from worldforge.ir.vegetation import TreePlacement, VegetationSpec
 
 TerrainKind = Literal["plain", "hill", "mountain_ridge", "valley", "coastal"]
@@ -425,6 +427,38 @@ class StrataShaderConfig:
             ]
         )
     )
+    decor_flora: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:short_grass", 0.52],
+                ["minecraft:fern", 0.20],
+                ["minecraft:dandelion", 0.10],
+                ["minecraft:poppy", 0.08],
+                ["minecraft:oxeye_daisy", 0.05],
+                ["minecraft:cornflower", 0.05],
+            ]
+        )
+    )
+    decor_pebble: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:stone_slab[type=bottom]", 0.40],
+                ["minecraft:andesite_slab[type=bottom]", 0.35],
+                ["minecraft:cobblestone_slab[type=bottom]", 0.25],
+            ]
+        )
+    )
+    decor_boulder: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:cobblestone", 0.38],
+                ["minecraft:andesite", 0.32],
+                ["minecraft:mossy_cobblestone", 0.18],
+                ["minecraft:stone", 0.12],
+            ]
+        )
+    )
+    decoration_profiles: Mapping[str, TerrainDecorationProfile] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not (6.0 <= self.wavelength <= 14.0):
@@ -449,6 +483,13 @@ def load_strata_preset(path: Path | str | None = None) -> StrataShaderConfig:
     noise = raw["noise"]
     thresholds = raw["thresholds"]
     materials = raw["materials"]
+    from worldforge.ir.decoration import parse_terrain_decoration_profile
+
+    raw_decor_profiles = raw.get("decorationProfiles", {})
+    decor_profiles: dict[str, TerrainDecorationProfile] = {}
+    if isinstance(raw_decor_profiles, Mapping):
+        for k, v in raw_decor_profiles.items():
+            decor_profiles[str(k)] = parse_terrain_decoration_profile(v)
 
     return StrataShaderConfig(
         name=str(raw.get("name", preset_path.stem)),
@@ -516,6 +557,44 @@ def load_strata_preset(path: Path | str | None = None) -> StrataShaderConfig:
                 ]
             )
         ),
+        decor_flora=(
+            WeightedPalette.from_pairs(materials["decor_flora"])
+            if "decor_flora" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:short_grass", 0.52],
+                    ["minecraft:fern", 0.20],
+                    ["minecraft:dandelion", 0.10],
+                    ["minecraft:poppy", 0.08],
+                    ["minecraft:oxeye_daisy", 0.05],
+                    ["minecraft:cornflower", 0.05],
+                ]
+            )
+        ),
+        decor_pebble=(
+            WeightedPalette.from_pairs(materials["decor_pebble"])
+            if "decor_pebble" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:stone_slab[type=bottom]", 0.40],
+                    ["minecraft:andesite_slab[type=bottom]", 0.35],
+                    ["minecraft:cobblestone_slab[type=bottom]", 0.25],
+                ]
+            )
+        ),
+        decor_boulder=(
+            WeightedPalette.from_pairs(materials["decor_boulder"])
+            if "decor_boulder" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:cobblestone", 0.38],
+                    ["minecraft:andesite", 0.32],
+                    ["minecraft:mossy_cobblestone", 0.18],
+                    ["minecraft:stone", 0.12],
+                ]
+            )
+        ),
+        decoration_profiles=decor_profiles,
     )
 
 
@@ -537,6 +616,7 @@ class TerrainSpec:
     snow_layers: bool = False
     cold_biome: bool = False
     vegetation: VegetationSpec | None = None
+    decoration_density: float | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_TERRAIN_KINDS:
@@ -547,6 +627,10 @@ class TerrainSpec:
             raise WorldForgeError(
                 f"地形サイズは X>=4, Z>=4, Y>=8 が必要です: ({self.size_x}, {self.size_y}, {self.size_z})"
             )
+        if self.decoration_density is not None:
+            from worldforge.ir.decoration import validate_decoration_density
+
+            validate_decoration_density(self.decoration_density, "TerrainSpec.decoration_density")
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,6 +755,7 @@ def _build_volume_with_strata_shader(
     *,
     slab_mask: np.ndarray | None = None,
     snow_layer_counts: np.ndarray | None = None,
+    resolved_decor: ResolvedTerrainDecoration | None = None,
 ) -> BlockVolume:
     """傾斜・高度・3D 低周波ノイズに応じて地層シェーダを適用し BlockVolume を構築する。"""
     sx, sz, sy = spec.size_x, spec.size_z, spec.size_y
@@ -679,8 +764,15 @@ def _build_volume_with_strata_shader(
     max_y = int(heights.max())
     if water_level is not None:
         max_y = max(max_y, min(water_level, oy + sy - 1))
-    has_overlay = (slab_mask is not None and bool(np.any(slab_mask))) or (
-        snow_layer_counts is not None and bool(np.any(snow_layer_counts > 0))
+    has_surface_decor = resolved_decor is not None and (
+        resolved_decor.flora_cover_rate > 0.0
+        or resolved_decor.pebble_cover_rate > 0.0
+        or resolved_decor.boulder_rate > 0.0
+    )
+    has_overlay = (
+        (slab_mask is not None and bool(np.any(slab_mask)))
+        or (snow_layer_counts is not None and bool(np.any(snow_layer_counts > 0)))
+        or has_surface_decor
     )
     if has_overlay:
         max_y = min(max_y + 1, oy + sy - 1)
@@ -753,6 +845,9 @@ def _build_volume_with_strata_shader(
     slope_slab_lut = _palette_lut(shader.slope_slab)
     shore_slab_lut = _palette_lut(shader.shore_slab)
     alpine_slab_lut = _palette_lut(shader.alpine_slab)
+    decor_flora_lut = _palette_lut(shader.decor_flora)
+    decor_pebble_lut = _palette_lut(shader.decor_pebble)
+    decor_boulder_lut = _palette_lut(shader.decor_boulder)
     snow_layer_luts = np.array(
         [0] + [_reg_state(BlockState.of("minecraft:snow", layers=str(n))) for n in range(1, 8)],
         dtype=np.uint16,
@@ -773,6 +868,9 @@ def _build_volume_with_strata_shader(
         "terrain.water",
         "terrain.surface.slab",
         "terrain.surface.snow_layer",
+        "terrain.decor.flora",
+        "terrain.decor.pebble",
+        "terrain.decor.boulder",
     )
     SRC_BEDROCK = 1
     SRC_DEEP = 2
@@ -787,6 +885,9 @@ def _build_volume_with_strata_shader(
     SRC_WATER = 11
     SRC_SLAB = 12
     SRC_SNOW_LAYER = 13
+    SRC_DECOR_FLORA = 14
+    SRC_DECOR_PEBBLE = 15
+    SRC_DECOR_BOULDER = 16
 
     blocks = np.zeros((active_sy, sz, sx), dtype=np.uint16)
     sources = np.zeros((active_sy, sz, sx), dtype=np.uint8)
@@ -968,6 +1069,62 @@ def _build_volume_with_strata_shader(
 
                 blocks[ay_i, sz_i, sx_i] = chosen_slab
                 sources[ay_i, sz_i, sx_i] = SRC_SLAB
+                placed_overlay[sz_i, sx_i] = True
+
+        # 8c. 密度連動地表装飾（草花・礫スラブ・小露岩、世界座標純関数）
+        if has_surface_decor and resolved_decor is not None:
+            from worldforge.ir.decoration import compute_surface_decor_masks
+
+            decor_support = valid_support & (~placed_overlay)
+            if water_level is not None:
+                decor_support &= heights >= water_level + 1
+            soil_ids = {
+                idx
+                for st, idx in state_to_idx.items()
+                if st.id.removeprefix("minecraft:")
+                in ("grass_block", "dirt", "coarse_dirt", "podzol", "mud", "moss_block")
+            }
+            is_soil = np.isin(support_blocks, list(soil_ids)) if soil_ids else np.zeros((sz, sx), dtype=bool)
+            is_rocky_or_shore = (
+                (support_sources == SRC_ALPINE)
+                | (support_sources == SRC_SHORE)
+                | (support_sources == SRC_SLOPE)
+                | (support_sources == SRC_ROCK)
+            )
+            flora_m, pebble_m, boulder_m, pick_u = compute_surface_decor_masks(
+                ox,
+                oz,
+                sx,
+                sz,
+                spec.seed,
+                valid_support=decor_support,
+                is_soil_surface=is_soil,
+                is_rocky_or_shore=is_rocky_or_shore,
+                flora_rate=resolved_decor.flora_cover_rate,
+                pebble_rate=resolved_decor.pebble_cover_rate,
+                boulder_rate=resolved_decor.boulder_rate,
+            )
+            if np.any(boulder_m):
+                bz_i, bx_i = np.nonzero(boulder_m)
+                by_i = above_local[bz_i, bx_i]
+                blocks[by_i, bz_i, bx_i] = decor_boulder_lut[
+                    shader.decor_boulder.select_indices(pick_u[bz_i, bx_i])
+                ]
+                sources[by_i, bz_i, bx_i] = SRC_DECOR_BOULDER
+            if np.any(pebble_m):
+                pz_i, px_i = np.nonzero(pebble_m)
+                py_i = above_local[pz_i, px_i]
+                blocks[py_i, pz_i, px_i] = decor_pebble_lut[
+                    shader.decor_pebble.select_indices(pick_u[pz_i, px_i])
+                ]
+                sources[py_i, pz_i, px_i] = SRC_DECOR_PEBBLE
+            if np.any(flora_m):
+                fz_i, fx_i = np.nonzero(flora_m)
+                fy_i = above_local[fz_i, fx_i]
+                blocks[fy_i, fz_i, fx_i] = decor_flora_lut[
+                    shader.decor_flora.select_indices(pick_u[fz_i, fx_i])
+                ]
+                sources[fy_i, fz_i, fx_i] = SRC_DECOR_FLORA
 
     # BlockVolume へ書き込み（不変 sourceId 付与）
     bounds = AABB(
@@ -975,7 +1132,8 @@ def _build_volume_with_strata_shader(
         Vec3(ox + sx - 1, oy + sy - 1, oz + sz - 1),
     )
     volume = BlockVolume(write_bounds=bounds)
-    for src in source_names[1:]:
+    intern_names = source_names[1:] if has_surface_decor else source_names[1 : SRC_SNOW_LAYER + 1]
+    for src in intern_names:
         volume.intern_source_id(src)
 
     ys, zs, xs = np.nonzero(blocks)
@@ -1000,13 +1158,18 @@ def _compute_overlay_masks(
     float_heights: np.ndarray,
     water_level: int | None,
     shader: StrataShaderConfig,
+    *,
+    smooth_slopes_override: bool | None = None,
+    snow_layers_override: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """連続ハイトフィールドからベース整数高さとハーフ/積雪層補間マスクを算出する。"""
     oy = spec.origin.y
     lo = oy + 1
     hi = oy + spec.size_y - 1
+    eff_smooth_slopes = spec.smooth_slopes if smooth_slopes_override is None else smooth_slopes_override
+    eff_snow_layers = spec.snow_layers if snow_layers_override is None else snow_layers_override
 
-    if not spec.smooth_slopes and not spec.snow_layers:
+    if not eff_smooth_slopes and not eff_snow_layers:
         heights = np.clip(np.rint(float_heights).astype(np.int32), lo, hi)
         return heights, None, None
 
@@ -1014,7 +1177,7 @@ def _compute_overlay_masks(
     slope_f = np.hypot(dx_f, dz_f).astype(np.float32)
 
     # 基準整数高さ
-    if spec.smooth_slopes:
+    if eff_smooth_slopes:
         q2 = np.floor(float_heights * 2.0 + 0.5).astype(np.int32)
         is_half_step = (q2 & 1) == 1
         heights = np.where(is_half_step, (q2 - 1) // 2, q2 // 2).astype(np.int32)
@@ -1024,7 +1187,7 @@ def _compute_overlay_masks(
 
     snow_layer_counts: np.ndarray | None = None
     snow_zone = np.zeros(float_heights.shape, dtype=bool)
-    if spec.snow_layers:
+    if eff_snow_layers:
         h_min = float(float_heights.min())
         h_max = float(float_heights.max())
         h_range = max(h_max - h_min, 1.0)
@@ -1051,7 +1214,7 @@ def _compute_overlay_masks(
     heights = np.clip(heights, lo, hi)
 
     slab_mask: np.ndarray | None = None
-    if spec.smooth_slopes:
+    if eff_smooth_slopes:
         # 4近傍の最大高さを求め、一段高い隣接ブロックの裾野で段差を橋渡しするセルのみハーフ化
         padded = np.pad(heights, ((1, 1), (1, 1)), mode="edge")
         max_nb = np.maximum.reduce(
@@ -1078,9 +1241,28 @@ def _compute_overlay_masks(
 def generate_basic_terrain(spec: TerrainSpec) -> TerrainField:
     """仕様 ``spec`` から決定論的に基本ハイトフィールド地形と地層シェーダ適用済み BlockVolume を生成する。"""
     shader = spec.shader if spec.shader is not None else load_strata_preset()
+    resolved_decor: ResolvedTerrainDecoration | None = None
+    smooth_override: bool | None = None
+    snow_override: bool | None = None
+    if spec.decoration_density is not None:
+        from worldforge.ir.decoration import (
+            evaluate_terrain_decoration,
+            parse_terrain_decoration_profile,
+        )
+
+        profile = shader.decoration_profiles.get(spec.kind) or parse_terrain_decoration_profile(None)
+        resolved_decor = evaluate_terrain_decoration(profile, spec.decoration_density)
+        smooth_override = resolved_decor.enable_slabs
+        snow_override = resolved_decor.enable_snow_layers
+
     float_heights, water_level = _generate_heightfield(spec)
     heights, slab_mask, snow_layer_counts = _compute_overlay_masks(
-        spec, float_heights, water_level, shader
+        spec,
+        float_heights,
+        water_level,
+        shader,
+        smooth_slopes_override=smooth_override,
+        snow_layers_override=snow_override,
     )
 
     dz, dx = np.gradient(heights.astype(np.float32))
@@ -1094,6 +1276,7 @@ def generate_basic_terrain(spec: TerrainSpec) -> TerrainField:
         shader,
         slab_mask=slab_mask,
         snow_layer_counts=snow_layer_counts,
+        resolved_decor=resolved_decor,
     )
     field = TerrainField(
         spec=spec,
@@ -1103,10 +1286,26 @@ def generate_basic_terrain(spec: TerrainSpec) -> TerrainField:
         volume=volume,
         float_heights=float_heights,
     )
-    if spec.vegetation is not None:
+
+    effective_veg = spec.vegetation
+    if resolved_decor is not None:
+        from dataclasses import replace as _dc_replace
+
+        from worldforge.ir.vegetation import VegetationSpec
+
+        if not resolved_decor.enable_trees or resolved_decor.tree_min_distance is None:
+            effective_veg = None
+        elif effective_veg is not None:
+            effective_veg = _dc_replace(
+                effective_veg, min_distance=max(2.0, resolved_decor.tree_min_distance)
+            )
+        else:
+            effective_veg = VegetationSpec(min_distance=max(2.0, resolved_decor.tree_min_distance))
+
+    if effective_veg is not None:
         from worldforge.ir.vegetation import populate_vegetation
 
-        placements = populate_vegetation(field, spec.vegetation)
+        placements = populate_vegetation(field, effective_veg)
         return TerrainField(
             spec=field.spec,
             heights=field.heights,

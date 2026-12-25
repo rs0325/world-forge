@@ -23,6 +23,15 @@ from worldforge.ir.composition import (
     compile_building_masses_and_chimneys,
     recommended_roof_overhang,
 )
+from worldforge.ir.decoration import (
+    ResolvedBuildingDecoration,
+    apply_building_decorations,
+    apply_building_density_shader_and_weather,
+    evaluate_building_decoration,
+    resolve_building_decoration_profile,
+    resolve_effective_building_density,
+    validate_decoration_density,
+)
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
     HORIZONTAL_HOSTS,
@@ -126,6 +135,24 @@ def _build_walls(
                     volume.set(Vec3(x, y, z), wall, source_id=f"{story.source_id}.walls.{faces[0]}")
 
 
+def _should_skip_part_for_density(
+    part: NormalizedPart,
+    resolved_decor: ResolvedBuildingDecoration | None,
+    catalog: Mapping[str, Any],
+) -> bool:
+    """装飾密度設定に基づき非必須部品をスキップするか判定する。"""
+    if resolved_decor is None:
+        return False
+    if part.min_density is not None and resolved_decor.density + 1e-9 < part.min_density:
+        return True
+    if resolved_decor.density <= 0.0:
+        spec = catalog.get("parts", {}).get(part.part_type, {})
+        cat = spec.get("category")
+        if not part.structural and cat != "opening":
+            return True
+    return False
+
+
 def _compile_story_parts(
     volume: BlockVolume,
     building: NormalizedBuilding,
@@ -134,14 +161,20 @@ def _compile_story_parts(
     *,
     stage_filter: str,
     catalog: Mapping[str, Any],
+    resolved_decor: ResolvedBuildingDecoration | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
     is_top_story = story_index == len(building.stories) - 1
     wall_height = max(1, story.height - 1)
+    flush_openings = resolved_decor is not None and resolved_decor.density <= 0.0
+    enable_shutters = True if resolved_decor is None else resolved_decor.enabled("shutter")
+    enable_window_trim = True if resolved_decor is None else resolved_decor.enabled("windowTrim")
 
     for part in story.parts:
         if part.stage != stage_filter:
+            continue
+        if _should_skip_part_for_density(part, resolved_decor, catalog):
             continue
         if part.stage == "structural_frame":
             if part.host != "floor" or is_top_story or part.u is None or part.v is None or part.w != 0:
@@ -192,7 +225,17 @@ def _compile_story_parts(
             frame = make_wall_frame(part.host, building.origin, building.size, story.base_y + 1)
             span = wall_host_span(part.host, building.size, wall_height)
             default_v = wall_height - 1 if part.structural else 0
-            c, n = compile_part(volume, part, frame, span, catalog, default_v=default_v)
+            c, n = compile_part(
+                volume,
+                part,
+                frame,
+                span,
+                catalog,
+                default_v=default_v,
+                flush_openings=flush_openings,
+                enable_shutters=enable_shutters,
+                enable_window_trim=enable_window_trim,
+            )
             clearances.extend(c)
             notices.extend(n)
         elif part.host in HORIZONTAL_HOSTS:
@@ -419,9 +462,30 @@ def compile_authoring_ir(
     if buildings_changed:
         normalized = replace(normalized, buildings=tuple(resolved_buildings))
 
+    resolved_decor_by_building: dict[str, ResolvedBuildingDecoration] = {}
+    building_profile = resolve_building_decoration_profile(normalized.style, resolved_catalog)
+    for building in normalized.buildings:
+        eff_density = resolve_effective_building_density(normalized, building)
+        if eff_density is not None:
+            resolved_decor_by_building[building.id] = evaluate_building_decoration(
+                building_profile, eff_density
+            )
+
     for building in normalized.buildings:
         outline = _building_outline(building)
         comp = building.composition
+        resolved_decor = resolved_decor_by_building.get(building.id)
+        building_for_roof = building
+        if resolved_decor is not None and building.roof is not None and building.roof.parts:
+            kept_roof_parts = tuple(
+                p
+                for p in building.roof.parts
+                if not _should_skip_part_for_density(p, resolved_decor, resolved_catalog)
+            )
+            if len(kept_roof_parts) != len(building.roof.parts):
+                building_for_roof = replace(
+                    building, roof=replace(building.roof, parts=kept_roof_parts)
+                )
         has_masses_or_chimneys = bool(
             building.plinth is not None or building.secondary_masses or building.chimneys
         )
@@ -439,22 +503,32 @@ def compile_authoring_ir(
                 )
             for idx, story in enumerate(building.stories):
                 _compile_story_parts(
-                    volume, building, story, idx, stage_filter="structural_frame", catalog=resolved_catalog,
+                    volume,
+                    building,
+                    story,
+                    idx,
+                    stage_filter="structural_frame",
+                    catalog=resolved_catalog,
+                    resolved_decor=resolved_decor,
                 )
 
         if _should_stage_run("envelope_roof", resolved_stage):
             _build_walls(volume, building, outline)
             for idx, story in enumerate(building.stories):
                 c, n = _compile_story_parts(
-                    volume, building, story, idx,
+                    volume,
+                    building,
+                    story,
+                    idx,
                     stage_filter="envelope_roof",
                     catalog=resolved_catalog,
+                    resolved_decor=resolved_decor,
                 )
                 clearances.extend(c)
                 notices.extend(n)
             c, n = _compile_building_roof(
                 volume,
-                building,
+                building_for_roof,
                 resolved_catalog,
                 stage_filter="envelope_roof",
             )
@@ -470,15 +544,19 @@ def compile_authoring_ir(
         if _should_stage_run("openings_trims", resolved_stage):
             for idx, story in enumerate(building.stories):
                 c, n = _compile_story_parts(
-                    volume, building, story, idx,
+                    volume,
+                    building,
+                    story,
+                    idx,
                     stage_filter="openings_trims",
                     catalog=resolved_catalog,
+                    resolved_decor=resolved_decor,
                 )
                 clearances.extend(c)
                 notices.extend(n)
             c, n = compile_roof_parts(
                 volume,
-                building,
+                building_for_roof,
                 stage_filter="openings_trims",
                 catalog=resolved_catalog,
             )
@@ -488,23 +566,43 @@ def compile_authoring_ir(
         if _should_stage_run("props_weathering", resolved_stage):
             for idx, story in enumerate(building.stories):
                 c, n = _compile_story_parts(
-                    volume, building, story, idx,
+                    volume,
+                    building,
+                    story,
+                    idx,
                     stage_filter="props_weathering",
                     catalog=resolved_catalog,
+                    resolved_decor=resolved_decor,
                 )
                 clearances.extend(c)
                 notices.extend(n)
             c, n = compile_roof_parts(
                 volume,
-                building,
+                building_for_roof,
                 stage_filter="props_weathering",
                 catalog=resolved_catalog,
             )
             clearances.extend(c)
             notices.extend(n)
+            if resolved_decor is not None and resolved_decor.density > 0.0:
+                apply_building_decorations(
+                    volume,
+                    building,
+                    outline,
+                    resolved_decor,
+                    clearances,
+                )
 
     if _should_stage_run("props_weathering", resolved_stage):
         _apply_stage4_shader_and_weather(volume, normalized, physical_shapes)
+        if resolved_decor_by_building:
+            apply_building_density_shader_and_weather(
+                volume,
+                normalized,
+                resolved_decor_by_building,
+                clearances,
+                physical_shapes,
+            )
 
     _apply_auto_connections(volume, physical_shapes)
 
@@ -534,7 +632,7 @@ def _apply_part_patch(
     patch_fields: Mapping[str, Any],
     catalog: Mapping[str, Any],
 ) -> NormalizedPart:
-    allowed = {"host", "type", "u", "v", "w", "size", "roles", "props"}
+    allowed = {"host", "type", "u", "v", "w", "size", "roles", "props", "minDensity", "min_density"}
     extra = set(patch_fields) - allowed
     if extra:
         raise WorldForgeError(f"patch_part で変更できないフィールドが含まれています: {sorted(extra)}")
@@ -572,6 +670,11 @@ def _apply_part_patch(
     if "props" in patch_fields and patch_fields["props"] is not None:
         new_props.update(patch_fields["props"])
 
+    new_min_density = part.min_density
+    if "minDensity" in patch_fields or "min_density" in patch_fields:
+        raw_md = patch_fields.get("minDensity", patch_fields.get("min_density"))
+        new_min_density = validate_decoration_density(raw_md, "minDensity") if raw_md is not None else None
+
     return NormalizedPart(
         source_id=part.source_id,
         id=part.id,
@@ -589,6 +692,7 @@ def _apply_part_patch(
         props=new_props,
         structural=bool(spec.get("structural", False)),
         stage=str(spec.get("stage", "openings_trims")),
+        min_density=new_min_density,
     )
 
 
@@ -685,6 +789,7 @@ def patch_part(
                 plinth=building.plinth,
                 secondary_masses=building.secondary_masses,
                 chimneys=building.chimneys,
+                decoration_density=building.decoration_density,
             )
         )
 
@@ -701,4 +806,5 @@ def patch_part(
         next_part_seq=dict(ir.next_part_seq),
         material_shader=copy.deepcopy(ir.material_shader),
         weathering=copy.deepcopy(ir.weathering),
+        decoration_density=ir.decoration_density,
     )
