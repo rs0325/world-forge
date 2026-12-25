@@ -1,0 +1,136 @@
+{
+  "catalogVersion": "worldforge.parts.v1",
+  "styles": {
+    "compound_cottage": {
+      "description": "多翼切妻・寄棟・ドーマー対応の中世風複合屋根プリセット",
+      "roles": {
+        "foundation": "minecraft:stone_bricks",
+        "floor": "minecraft:oak_planks",
+        "pillar": "minecraft:oak_log",
+        "beam": "minecraft:oak_log",
+        "wall": "minecraft:oak_planks",
+        "gable_wall": "minecraft:oak_planks",
+        "roof_stairs": "minecraft:spruce_stairs",
+        "roof_backing": "minecraft:spruce_stairs",
+        "roof_backing_full": "minecraft:spruce_planks",
+        "roof_valley_backing": "minecraft:spruce_planks",
+        "roof_ridge_beam": "minecraft:oak_log",
+        "roof_ridge_cap": "minecraft:spruce_slab",
+        "roof_finial": "minecraft:stone_brick_slab",
+        "dormer_wall": "minecraft:oak_planks",
+        "dormer_trim": "minecraft:oak_stairs",
+        "glazing": "minecraft:glass_pane",
+        "trim_stairs": "minecraft:oak_stairs"
+      },
+      "defaultRoof": {
+        "type": "gable_multi",
+        "axis": "x",
+        "overhang": 1,
+        "backing": true
+      }
+    },
+    "irimoya_manor": {
+      "description": "入母屋（半寄棟）和洋折衷建築向けの複合屋根プリセット",
+      "roles": {
+        "foundation": "minecraft:andesite",
+        "floor": "minecraft:birch_planks",
+        "pillar": "minecraft:dark_oak_log",
+        "beam": "minecraft:dark_oak_log",
+        "wall": "minecraft:white_concrete",
+        "gable_wall": "minecraft:white_concrete",
+        "roof_stairs": "minecraft:deepslate_tile_stairs",
+        "roof_backing": "minecraft:dark_oak_stairs",
+        "roof_backing_full": "minecraft:dark_oak_planks",
+        "roof_valley_backing": "minecraft:deepslate_bricks",
+        "roof_ridge_beam": "minecraft:deepslate_bricks",
+        "roof_ridge_cap": "minecraft:deepslate_tile_slab",
+        "roof_finial": "minecraft:deepslate_tile_slab",
+        "dormer_wall": "minecraft:white_concrete",
+        "dormer_trim": "minecraft:dark_oak_stairs",
+        "glazing": "minecraft:white_stained_glass_pane",
+        "trim_stairs": "minecraft:dark_oak_stairs"
+      },
+      "defaultRoof": {
+        "type": "irimoya",
+        "axis": "x",
+        "overhang": 1,
+        "backing": true
+      }
+    }
+  },
+  "parts": {
+    "opening.dormer_window": {
+      "shortType": "dormer_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west", "roof"],
+      "minSize": [3, 2],
+      "defaultSize": [3, 3],
+      "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
+      "generator": "recessed_window",
+      "compoundRoofPart": "dormer_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 1, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "dormer_wall": "dormer_wall",
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs",
+        "roof_stairs": "roof_stairs",
+        "roof_backing": "roof_backing"
+      }
+    },
+    "trim.ridge_finial": {
+      "shortType": "ridge_finial",
+      "category": "trim",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["roof", "ridge", "gable"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 2],
+      "fallbackChain": [],
+      "generator": "column_capital",
+      "compoundRoofPart": "ridge_finial",
+      "clearances": [],
+      "defaultRoles": {
+        "roof_finial": "roof_finial",
+        "roof_ridge_cap": "roof_ridge_cap"
+      }
+    },
+    "eave.hip_corner_trim": {
+      "shortType": "hip_corner_trim",
+      "category": "eave",
+      "stage": "envelope_roof",
+      "structural": false,
+      "allowedHosts": ["eaves", "roof", "north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "backed_bargeboard",
+      "compoundRoofPart": "hip_corner_trim",
+      "clearances": [],
+      "defaultRoles": {
+        "roof_backing": "roof_backing",
+        "roof_stairs": "roof_stairs"
+      }
+    },
+    "trim.valley_flashing": {
+      "shortType": "valley_flashing",
+      "category": "trim",
+      "stage": "envelope_roof",
+      "structural": false,
+      "allowedHosts": ["roof", "valley"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "backed_bargeboard",
+      "compoundRoofPart": "valley_flashing",
+      "clearances": [],
+      "defaultRoles": {
+        "roof_valley_backing": "roof_valley_backing",
+        "roof_backing_full": "roof_backing_full"
+      }
+    }
+  }
+}
