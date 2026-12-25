@@ -451,3 +451,109 @@ def test_parts_catalog_contains_all_required_core_parts() -> None:
     assert required.issubset(set(catalog["parts"].keys()))
     assert catalog["parts"]["joint.column_capital"]["structural"] is True
     assert catalog["parts"]["joint.beam_corbel"]["structural"] is True
+
+
+def test_duplicate_source_id_rejected_in_normalizer_and_patch_part() -> None:
+    """#7: 正規化時の sourceId 重複を拒否し、patch_part でも複数一致を許容しない。"""
+    dup_authoring_ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "buildings": [
+            {
+                "id": "cottage",
+                "size": [9, 7],
+                "stories": [
+                    {
+                        "id": "s1",
+                        "height": 4,
+                        "parts": [
+                            {"sourceId": "cottage.s1.dup", "host": "south", "type": "opening.slit_window", "u": 2, "v": 1},
+                            {"sourceId": "cottage.s1.dup", "host": "north", "type": "opening.slit_window", "u": 2, "v": 1},
+                        ],
+                    }
+                ],
+                "roof": {"type": "gable", "axis": "x", "overhang": 1},
+            }
+        ],
+    }
+    with pytest.raises(WorldForgeError, match="重複"):
+        normalize_authoring_ir(dup_authoring_ir)
+
+    # NormalizedIR 辞書での重複も拒否
+    base_norm = normalize_authoring_ir(_sample_cottage_ir()).to_dict()
+    base_norm["buildings"][0]["stories"][0]["parts"][1]["sourceId"] = (
+        base_norm["buildings"][0]["stories"][0]["parts"][0]["sourceId"]
+    )
+    with pytest.raises(WorldForgeError, match="重複"):
+        normalize_authoring_ir(base_norm)
+
+    # patch_part でも重複一致を拒否する
+    dup_target = base_norm["buildings"][0]["stories"][0]["parts"][0]["sourceId"]
+    with pytest.raises(WorldForgeError, match="重複"):
+        patch_part(base_norm, dup_target, {"u": 3})
+
+
+def test_part_template_rejects_when_no_candidate_fits_min_size() -> None:
+    """#12: 全縮退候補が minSize を満たさない場合は無断拡大せず明示エラーで拒否する。"""
+    ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "buildings": [
+            {
+                "id": "cottage",
+                "size": [9, 7],
+                "stories": [
+                    {
+                        "id": "s1",
+                        "height": 4,
+                        "parts": [
+                            # shuttered_window -> recessed_window -> slit_window (minSize [1, 2]) すべて不可
+                            {"host": "south", "type": "opening.shuttered_window", "u": 2, "size": [1, 1]},
+                        ],
+                    }
+                ],
+                "roof": {"type": "gable", "axis": "x", "overhang": 1},
+            }
+        ],
+    }
+    with pytest.raises(WorldForgeError, match="最小寸法を満たす縮退候補がありません"):
+        compile_authoring_ir(ir)
+
+
+def test_roof_gable_host_expands_and_roof_parts_respect_stage_filter() -> None:
+    """#13: gable ホストが妻側両面へ展開され、屋根部品にも Stage フィルタが一貫適用される。"""
+    ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "buildings": [
+            {
+                "id": "cottage",
+                "size": [9, 7],
+                "stories": [{"id": "s1", "height": 4, "parts": []}],
+                "roof": {
+                    "type": "gable",
+                    "axis": "x",
+                    "overhang": 1,
+                    "parts": [
+                        {"id": "gable_trim", "host": "gable", "type": "eave.backed_bargeboard"},
+                        {"id": "roof_lantern", "host": "ceiling", "type": "prop.hanging_lantern", "u": 4, "v": 3},
+                    ],
+                },
+            }
+        ],
+    }
+
+    # Stage 2 (envelope_roof): gable の backed_bargeboard は展開されるが、props_weathering のランタンは展開されない
+    res_s2 = compile_authoring_ir(ir, target_stage="envelope_roof")
+    gable_cells = [
+        pos for pos, _ in res_s2.volume if res_s2.volume.source_id_at(pos) == "cottage.roof.gable_trim"
+    ]
+    lantern_s2 = [
+        pos for pos, _ in res_s2.volume if res_s2.volume.source_id_at(pos) == "cottage.roof.roof_lantern"
+    ]
+    assert len(gable_cells) >= 2
+    assert lantern_s2 == []
+
+    # Stage 4 (props_weathering): 屋根のランタンが展開される
+    res_s4 = compile_authoring_ir(ir, target_stage="props_weathering")
+    lantern_s4 = [
+        pos for pos, _ in res_s4.volume if res_s4.volume.source_id_at(pos) == "cottage.roof.roof_lantern"
+    ]
+    assert len(lantern_s4) == 1

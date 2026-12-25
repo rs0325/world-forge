@@ -384,3 +384,90 @@ def test_small_house_verification_performance_and_memory() -> None:
     assert report.error_count == 4
     assert elapsed_ms < 2000.0
     assert peak_bytes < 64 * 1024 * 1024
+
+
+def test_diagonal_full_cubes_not_flagged_as_envelope_gap() -> None:
+    """#5: フルキューブ同士の対角接触（角柱なしの壁角等）が ENVELOPE_GAP と誤検出されない。"""
+    vol = BlockVolume()
+    planks = BlockState.parse("minecraft:oak_planks")
+    # 5x4x5 の閉鎖箱から 4 隅の垂直角柱 (x in {0,4} and z in {0,4}, y=1..2) を抜いた対角壁接触形状
+    for x in range(5):
+        for z in range(5):
+            for y in range(4):
+                is_corner_pillar = x in (0, 4) and z in (0, 4) and y in (1, 2)
+                if is_corner_pillar:
+                    continue
+                if y in (0, 3) or x in (0, 4) or z in (0, 4):
+                    vol.set(Vec3(x, y, z), planks, source_id="box.shell")
+
+    gaps = detect_envelope_pinholes(vol)
+    assert gaps == []
+
+
+def test_ir_assisted_envelope_gap_detects_full_wall_hole_and_skips_early_stages() -> None:
+    """#6: 外壁の完全1セル欠落による外気浸水を envelope_roof 以降で検出し、初期 Stage では誤検出しない。"""
+    from worldforge.ir import AUTHORING_IR_VERSION, compile_authoring_ir
+
+    ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "style": "medieval_cottage",
+        "buildings": [
+            {
+                "id": "cottage",
+                "size": [7, 7],
+                "stories": [
+                    {
+                        "id": "s1",
+                        "height": 4,
+                        "parts": [
+                            {"host": "south", "type": "opening.framed_door", "u": 3},
+                        ],
+                    }
+                ],
+                "roof": {"type": "gable", "axis": "x", "overhang": 1},
+            }
+        ],
+    }
+
+    # 1. 未完成 Stage (structural_frame) では外壁未生成だが ENVELOPE_GAP を誤検出しない
+    frame_res = compile_authoring_ir(ir, target_stage="structural_frame")
+    frame_gaps = detect_envelope_pinholes(
+        frame_res.volume,
+        normalized_ir=frame_res.normalized_ir,
+        stage="structural_frame",
+    )
+    assert frame_gaps == []
+
+    # 2. 完成済み外皮 (props_weathering) は扉開口を含めて ENVELOPE_GAP 0 件
+    full_res = compile_authoring_ir(ir, target_stage="props_weathering")
+    engine = VerificationEngine()
+    clean_report = engine.verify(
+        full_res.volume,
+        build_id="clean_ir",
+        revision=1,
+        ground_y=0,
+        normalized_ir=full_res.normalized_ir,
+        stage="props_weathering",
+    )
+    assert clean_report.passed is True
+    assert clean_report.error_count == 0
+
+    # 3. 外壁に1セルの完全な穴を空けると外気が室内へ侵入するが、IR 併用で確実に ENVELOPE_GAP を検出
+    hole_pos = Vec3(2, 2, 6)
+    holed_vol = BlockVolume()
+    for pos, state in full_res.volume:
+        if pos == hole_pos:
+            continue
+        holed_vol.set(pos, state, source_id=full_res.volume.source_id_at(pos))
+
+    holed_report = engine.verify(
+        holed_vol,
+        build_id="holed_ir",
+        revision=1,
+        ground_y=0,
+        normalized_ir=full_res.normalized_ir,
+        stage="envelope_roof",
+    )
+    gap_items = [v for v in holed_report.violations if v.code == "ENVELOPE_GAP"]
+    assert len(gap_items) == 1
+    assert hole_pos in gap_items[0].cells

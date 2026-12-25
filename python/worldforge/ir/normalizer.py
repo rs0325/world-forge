@@ -211,6 +211,97 @@ def _short_type_of(part_type: str, catalog_parts: Mapping[str, Any]) -> str:
     return part_type.rsplit(".", 1)[-1]
 
 
+def _validate_unique_source_ids(ir: NormalizedIR) -> None:
+    """建物・階層・屋根・全部品の sourceId が一意であることを検証する。"""
+    seen: set[str] = set()
+
+    def _register(source_id: str) -> None:
+        if source_id in seen:
+            raise WorldForgeError(f"sourceId が重複しています: {source_id!r}")
+        seen.add(source_id)
+
+    for building in ir.buildings:
+        _register(building.source_id)
+        for story in building.stories:
+            _register(story.source_id)
+            for part in story.parts:
+                _register(part.source_id)
+        if building.roof is not None:
+            _register(building.roof.source_id)
+            for part in building.roof.parts:
+                _register(part.source_id)
+
+
+def _index_existing_parts(
+    existing_ir: NormalizedIR | Mapping[str, Any] | None,
+) -> dict[str, list[NormalizedPart]]:
+    """既存 NormalizedIR から親スコープ別の既存部品一覧を構築する。"""
+    if existing_ir is None:
+        return {}
+    resolved = existing_ir if isinstance(existing_ir, NormalizedIR) else NormalizedIR.from_dict(existing_ir)
+    by_scope: dict[str, list[NormalizedPart]] = {}
+    for building in resolved.buildings:
+        for story in building.stories:
+            by_scope[story.source_id] = list(story.parts)
+        if building.roof is not None:
+            by_scope[building.roof.source_id] = list(building.roof.parts)
+    return by_scope
+
+
+def _match_existing_source_id(
+    raw: Mapping[str, Any],
+    *,
+    inherited_roles: Mapping[str, str],
+    candidates: list[NormalizedPart],
+    claimed_ids: set[str],
+) -> str | None:
+    """ID 省略部品を同一スコープの未割当既存部品と決定論的に照合して既存 sourceId を返す。"""
+    if not candidates:
+        return None
+    host = str(raw["host"])
+    part_type = str(raw["type"])
+    u = int(raw["u"]) if raw.get("u") is not None else None
+    v = int(raw["v"]) if raw.get("v") is not None else None
+    w = int(raw.get("w", 0))
+    size_raw = raw.get("size")
+    size = (int(size_raw[0]), int(size_raw[1])) if size_raw is not None and len(size_raw) == 2 else None
+    roles = _merge_roles(inherited_roles, raw.get("roles"))
+    props = dict(raw.get("props", {}))
+
+    # 1. 全属性一致を最優先
+    for existing in candidates:
+        if existing.source_id in claimed_ids:
+            continue
+        if (
+            existing.host == host
+            and existing.part_type == part_type
+            and existing.u == u
+            and existing.v == v
+            and existing.w == w
+            and existing.size == size
+            and existing.roles == roles
+            and existing.props == props
+        ):
+            claimed_ids.add(existing.source_id)
+            return existing.source_id
+
+    # 2. 同一配置・同一タイプ（size/roles/props のみ変更された既存部品）を次点で保持
+    for existing in candidates:
+        if existing.source_id in claimed_ids:
+            continue
+        if (
+            existing.host == host
+            and existing.part_type == part_type
+            and existing.u == u
+            and existing.v == v
+            and existing.w == w
+        ):
+            claimed_ids.add(existing.source_id)
+            return existing.source_id
+
+    return None
+
+
 def _normalize_part(
     raw: Mapping[str, Any],
     *,
@@ -218,6 +309,8 @@ def _normalize_part(
     inherited_roles: Mapping[str, str],
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
+    existing_candidates: list[NormalizedPart] = (),  # type: ignore[assignment]
+    claimed_ids: set[str] | None = None,
 ) -> NormalizedPart:
     host = str(raw["host"])
     if host not in ALL_HOSTS:
@@ -242,8 +335,22 @@ def _normalize_part(
         source_id = f"{parent_path}.{part_id}"
         allocator.observe(parent_path, source_id)
     else:
-        short_type = _short_type_of(part_type, catalog_parts)
-        source_id = allocator.allocate(parent_path, short_type)
+        matched_id = (
+            _match_existing_source_id(
+                raw,
+                inherited_roles=inherited_roles,
+                candidates=list(existing_candidates),
+                claimed_ids=claimed_ids if claimed_ids is not None else set(),
+            )
+            if existing_candidates
+            else None
+        )
+        if matched_id is not None:
+            source_id = matched_id
+            allocator.observe(parent_path, source_id)
+        else:
+            short_type = _short_type_of(part_type, catalog_parts)
+            source_id = allocator.allocate(parent_path, short_type)
 
     size_raw = raw.get("size")
     size: tuple[int, int] | None = None
@@ -296,20 +403,26 @@ def normalize_authoring_ir(
     *,
     state_store: Any | None = None,
     catalog: Mapping[str, Any] | None = None,
+    existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
 ) -> NormalizedIR:
     """簡潔入力 Authoring IR（または正規化 IR 辞書）を内部8層正規化 IR へ補完・変換する。
 
     - ``style`` プリセットから材質役割と既定屋根仕様を自動補完する。
     - ``id`` / ``sourceId`` 未指定の部品ノードには ``state_store`` の親別単調増加カウンタで
       不変 ``sourceId`` を確定し、既存 ``sourceId`` は絶対に再採番しない。
+    - ``existing_ir`` が与えられた場合、既存ビルド更新時に同一部品の確定 ``sourceId`` を
+      保持し、新規部品のみ ``next_part_seq`` から採番する。
     """
     if isinstance(ir_data, NormalizedIR):
+        _validate_unique_source_ids(ir_data)
         return ir_data
 
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     ir_version = str(ir_data.get("irVersion", AUTHORING_IR_VERSION))
     if ir_version == NORMALIZED_IR_VERSION:
-        return NormalizedIR.from_dict(ir_data)
+        parsed = NormalizedIR.from_dict(ir_data)
+        _validate_unique_source_ids(parsed)
+        return parsed
     if ir_version != AUTHORING_IR_VERSION:
         raise WorldForgeError(f"未対応の irVersion です: {ir_version!r}")
 
@@ -322,6 +435,7 @@ def normalize_authoring_ir(
 
     global_roles = _merge_roles(style_preset.get("roles", {}), ir_data.get("roles"))
     allocator = _PartIdAllocator(state_store, seed_seq=ir_data.get("nextPartSeq"))
+    existing_by_scope = _index_existing_parts(existing_ir)
 
     raw_buildings = ir_data.get("buildings")
     if not isinstance(raw_buildings, list) or not raw_buildings:
@@ -370,12 +484,18 @@ def normalize_authoring_ir(
 
             # 先に既存 sourceId を観測してから新規発番する（途中挿入時の衝突防止）
             raw_parts = raw_s.get("parts", ())
+            claimed_story_ids: set[str] = set()
             for rp in raw_parts:
                 if rp.get("sourceId"):
-                    allocator.observe(story_source_id, str(rp["sourceId"]))
+                    sid = str(rp["sourceId"])
+                    allocator.observe(story_source_id, sid)
+                    claimed_story_ids.add(sid)
                 elif rp.get("id"):
-                    allocator.observe(story_source_id, f"{story_source_id}.{rp['id']}")
+                    sid = f"{story_source_id}.{rp['id']}"
+                    allocator.observe(story_source_id, sid)
+                    claimed_story_ids.add(sid)
 
+            existing_story_parts = existing_by_scope.get(story_source_id, [])
             parts = tuple(
                 _normalize_part(
                     rp,
@@ -383,6 +503,8 @@ def normalize_authoring_ir(
                     inherited_roles=s_roles,
                     catalog_parts=catalog_parts,
                     allocator=allocator,
+                    existing_candidates=existing_story_parts,
+                    claimed_ids=claimed_story_ids,
                 )
                 for rp in raw_parts
             )
@@ -416,11 +538,17 @@ def normalize_authoring_ir(
             roof_source_id = f"{b_id}.roof"
             r_roles = _merge_roles(b_roles, raw_roof.get("roles"))
             raw_roof_parts = raw_roof.get("parts", ())
+            claimed_roof_ids: set[str] = set()
             for rp in raw_roof_parts:
                 if rp.get("sourceId"):
-                    allocator.observe(roof_source_id, str(rp["sourceId"]))
+                    sid = str(rp["sourceId"])
+                    allocator.observe(roof_source_id, sid)
+                    claimed_roof_ids.add(sid)
                 elif rp.get("id"):
-                    allocator.observe(roof_source_id, f"{roof_source_id}.{rp['id']}")
+                    sid = f"{roof_source_id}.{rp['id']}"
+                    allocator.observe(roof_source_id, sid)
+                    claimed_roof_ids.add(sid)
+            existing_roof_parts = existing_by_scope.get(roof_source_id, [])
             roof_parts = tuple(
                 _normalize_part(
                     rp,
@@ -428,6 +556,8 @@ def normalize_authoring_ir(
                     inherited_roles=r_roles,
                     catalog_parts=catalog_parts,
                     allocator=allocator,
+                    existing_candidates=existing_roof_parts,
+                    claimed_ids=claimed_roof_ids,
                 )
                 for rp in raw_roof_parts
             )
@@ -466,7 +596,7 @@ def normalize_authoring_ir(
         )
 
     site_base_y = min(b.base_y for b in buildings)
-    return NormalizedIR(
+    result = NormalizedIR(
         ir_version=NORMALIZED_IR_VERSION,
         style=style,
         site={"mode": "flat_virtual", "groundY": site_base_y},
@@ -475,3 +605,5 @@ def normalize_authoring_ir(
         buildings=tuple(buildings),
         next_part_seq=allocator.snapshot(),
     )
+    _validate_unique_source_ids(result)
+    return result

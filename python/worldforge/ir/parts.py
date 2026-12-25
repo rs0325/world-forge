@@ -74,7 +74,10 @@ def resolve_part_template(
             chosen_type = candidate
             break
     else:
-        chosen_type = chain[-1]
+        raise WorldForgeError(
+            f"部品 {part.part_type!r} (sourceId={part.source_id!r}) は有効サイズ "
+            f"[{avail_w}, {avail_h}] に対して最小寸法を満たす縮退候補がありません（候補: {chain}）"
+        )
 
     if chosen_type != part.part_type:
         notices.append(
@@ -88,9 +91,7 @@ def resolve_part_template(
             )
         )
 
-    final_spec = parts_table[chosen_type]
-    min_w, min_h = int(final_spec["minSize"][0]), int(final_spec["minSize"][1])
-    eff_size = (max(min_w, avail_w), max(min_h, avail_h))
+    eff_size = (avail_w, avail_h)
     return chosen_type, eff_size, notices
 
 

@@ -16,6 +16,7 @@ from worldforge.contracts.types import (
     ViolationItem,
     ViolationReport,
 )
+from worldforge.ir.schema import NormalizedIR
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.storage.volume import Volume
@@ -153,6 +154,8 @@ class VerificationEngine:
         ground_y: int | None = None,
         clearances: Sequence[ClearanceInput] = (),
         physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+        normalized_ir: NormalizedIR | None = None,
+        stage: str | None = None,
     ) -> ViolationReport:
         """全検証を実行し、決定論的バッジ ``V1..`` と自動 ``SuggestedCamera`` 付きレポートを返す。"""
         shape_cache = VisualShapeCache(self._shape_resolver)
@@ -200,6 +203,8 @@ class VerificationEngine:
                 volume,
                 shape_cache=shape_cache,
                 cells=cells,
+                normalized_ir=normalized_ir,
+                stage=stage,
             )
         )
         raw_violations.extend(

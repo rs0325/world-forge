@@ -15,6 +15,7 @@ import numpy as np
 from scipy.ndimage import generate_binary_structure, label as ndimage_label
 
 from worldforge.contracts.types import BlockVisualShape, ViolationItem
+from worldforge.ir.schema import STAGE_INDEX, NormalizedBuilding, NormalizedIR
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
@@ -246,28 +247,131 @@ def _verify_unbacked_seam_subvoxel(
     if p_labels & q_labels:
         return True
 
-    # 2. 共有エッジ（厚み 0 の対角シーム）チェック: p 側エッジと q 側エッジがともに空気
-    # 各軸について d = d1 + d2 の符号が +1 なら p 側は 15 / q 側は 0、-1 なら p 側は 0 / q 側は 15、0 なら全 0..16
-    delta = d1 + d2
+    # 2. 裏打ち欠落の部分ブロック対角シーム（例: 屋根階段の逆さ階段裏打ち欠落）:
+    #    フルキューブ同士の対角接触は除外し、a・b 双方とも部分ブロックかつ外気 q が
+    #    a・b 双方の未占有サブボクセル空間へ入り込む場合のみ隙間と判定する。
+    a_shape = shapes.get(a_pos)
+    b_shape = shapes.get(b_pos)
+    if a_shape is None or b_shape is None:
+        return False
+    if _is_full_cube(a_shape) or _is_full_cube(b_shape):
+        return False
 
-    def _edge_slice(base: int, comp: int, is_p: bool) -> slice:
-        if comp == 0:
-            return slice(base, base + 16)
-        if (comp > 0 and is_p) or (comp < 0 and not is_p):
-            return slice(base + 15, base + 16)
-        return slice(base, base + 1)
+    a_oy, a_oz, a_ox = (a_pos.y - lo.y) * 16, (a_pos.z - lo.z) * 16, (a_pos.x - lo.x) * 16
+    b_oy, b_oz, b_ox = (b_pos.y - lo.y) * 16, (b_pos.z - lo.z) * 16, (b_pos.x - lo.x) * 16
+    a_labels = set(np.unique(sub_labels[a_oy : a_oy + 16, a_oz : a_oz + 16, a_ox : a_ox + 16]).tolist())
+    a_labels.discard(0)
+    b_labels = set(np.unique(sub_labels[b_oy : b_oy + 16, b_oz : b_oz + 16, b_ox : b_ox + 16]).tolist())
+    b_labels.discard(0)
+    return bool((a_labels & q_labels) and (b_labels & q_labels))
 
-    p_edge = solid[
-        _edge_slice(p_oy, delta.y, True),
-        _edge_slice(p_oz, delta.z, True),
-        _edge_slice(p_ox, delta.x, True),
-    ]
-    q_edge = solid[
-        _edge_slice(q_oy, delta.y, False),
-        _edge_slice(q_oz, delta.z, False),
-        _edge_slice(q_ox, delta.x, False),
-    ]
-    return bool((~p_edge).any() and (~q_edge).any())
+
+def _group_connected_cells(cells: set[Vec3]) -> list[tuple[Vec3, ...]]:
+    """6 近傍で連結するセル群を決定論的にグルーピングする。"""
+    remaining = set(cells)
+    groups: list[tuple[Vec3, ...]] = []
+    while remaining:
+        start = min(remaining, key=lambda p: (p.y, p.z, p.x))
+        queue = [start]
+        remaining.remove(start)
+        comp: list[Vec3] = []
+        while queue:
+            cur = queue.pop(0)
+            comp.append(cur)
+            for delta in DIRECTIONS.values():
+                nb = cur + delta
+                if nb in remaining:
+                    remaining.remove(nb)
+                    queue.append(nb)
+        comp.sort(key=lambda p: (p.y, p.z, p.x))
+        groups.append(tuple(comp))
+    groups.sort(key=lambda g: (g[0].y, g[0].z, g[0].x))
+    return groups
+
+
+def _is_exterior_cell(pos: Vec3, origin: Vec3, exterior_air: np.ndarray) -> bool:
+    sy, sz, sx = exterior_air.shape
+    gy, gz, gx = pos.y - origin.y, pos.z - origin.z, pos.x - origin.x
+    if 0 <= gy < sy and 0 <= gz < sz and 0 <= gx < sx:
+        return bool(exterior_air[gy, gz, gx])
+    return True
+
+
+def _detect_building_envelope_breaches(
+    volume: Volume,
+    states: dict[Vec3, BlockState],
+    origin: Vec3,
+    exterior_air: np.ndarray,
+    building: NormalizedBuilding,
+) -> list[tuple[tuple[Vec3, ...], str | None]]:
+    """建物 IR の意図した室内領域へ外気が侵入している外皮欠落セル群を検出する。"""
+    ox, oz = building.origin
+    width, depth = building.size
+    x_min, x_max = ox, ox + width - 1
+    z_min, z_max = oz, oz + depth - 1
+
+    intended_interior: set[Vec3] = set()
+    for story in building.stories:
+        for y in range(story.base_y + 1, story.base_y + story.height):
+            for x in range(x_min + 1, x_max):
+                for z in range(z_min + 1, z_max):
+                    pos = Vec3(x, y, z)
+                    if pos not in states:
+                        intended_interior.add(pos)
+
+    flooded_interior = {
+        pos for pos in intended_interior if _is_exterior_cell(pos, origin, exterior_air)
+    }
+    if not flooded_interior:
+        return []
+
+    # 1. 外壁・床面の外皮シェル上で、浸水した室内空気と 6 隣接する空気セルを欠落開口として特定する
+    # （扉・窓などの宣言済み開口は非空気ブロックとして states に存在するため除外される）
+    breach_cells: set[Vec3] = set()
+    for story in building.stories:
+        for y in range(story.base_y + 1, story.base_y + story.height):
+            for x in range(x_min, x_max + 1):
+                for z in (z_min, z_max):
+                    pos = Vec3(x, y, z)
+                    if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                        continue
+                    if any((pos + d) in flooded_interior for d in DIRECTIONS.values()):
+                        breach_cells.add(pos)
+            for z in range(z_min + 1, z_max):
+                for x in (x_min, x_max):
+                    pos = Vec3(x, y, z)
+                    if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                        continue
+                    if any((pos + d) in flooded_interior for d in DIRECTIONS.values()):
+                        breach_cells.add(pos)
+
+    for x in range(x_min + 1, x_max):
+        for z in range(z_min + 1, z_max):
+            pos = Vec3(x, building.base_y, z)
+            if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                continue
+            if (pos + Vec3(0, 1, 0)) in flooded_interior:
+                breach_cells.add(pos)
+
+    # 2. 外壁・床面に穴がなく屋根/天井側から外気が侵入している場合は天井境界面の開口を報告する
+    if not breach_cells and building.stories:
+        top_y = building.stories[-1].base_y + building.stories[-1].height
+        for x in range(x_min + 1, x_max):
+            for z in range(z_min + 1, z_max):
+                pos = Vec3(x, top_y, z)
+                if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                    continue
+                if (pos + Vec3(0, -1, 0)) in flooded_interior:
+                    breach_cells.add(pos)
+
+    if not breach_cells:
+        breach_cells = flooded_interior
+
+    results: list[tuple[tuple[Vec3, ...], str | None]] = []
+    for group in _group_connected_cells(breach_cells):
+        sid = _infer_gap_source_id(volume, group[0]) or f"{building.source_id}.envelope"
+        results.append((group, sid))
+    return results
 
 
 def detect_envelope_pinholes(
@@ -275,8 +379,14 @@ def detect_envelope_pinholes(
     *,
     shape_cache: VisualShapeCache | None = None,
     cells: tuple[dict[Vec3, BlockState], dict[Vec3, BlockVisualShape]] | None = None,
+    normalized_ir: NormalizedIR | None = None,
+    stage: str | None = None,
 ) -> list[ViolationItem]:
-    """二段検査（一次: ``vis_face16`` 候補抽出、二次: 局所 ``16×16×16`` 精査）で ``ENVELOPE_GAP`` を検出する。"""
+    """二段検査（一次: ``vis_face16`` 候補抽出、二次: 局所 ``16×16×16`` 精査）で ``ENVELOPE_GAP`` を検出する。
+
+    ``normalized_ir`` と外皮閉鎖ステージ（``envelope_roof`` 以降）が与えられた場合は、
+    外壁1セル以上の完全開口で外気が室内へ侵入したケースも ``ENVELOPE_GAP`` として検出する。
+    """
     if cells is None:
         states, shapes = extract_non_air_cells(volume, shape_cache)
     else:
@@ -290,8 +400,44 @@ def detect_envelope_pinholes(
         return []
 
     origin, _occupied, exterior_air, interior_air = _segment_air_spaces(bounds, set(states.keys()))
+    violations: list[ViolationItem] = []
+    idx = 0
+    reported_cells: set[Vec3] = set()
+
+    # IR 併用チェック: 外皮閉鎖が期待されるステージ（envelope_roof 以降）での外気侵入検出
+    check_ir_envelope = (
+        normalized_ir is not None
+        and bool(normalized_ir.buildings)
+        and (stage is None or STAGE_INDEX.get(stage, -1) >= STAGE_INDEX["envelope_roof"])
+    )
+    if check_ir_envelope:
+        assert normalized_ir is not None
+        for building in normalized_ir.buildings:
+            for group_cells, source_id in _detect_building_envelope_breaches(
+                volume, states, origin, exterior_air, building
+            ):
+                idx += 1
+                reported_cells.update(group_cells)
+                group_bounds = AABB.from_points(group_cells)
+                assert group_bounds is not None
+                violations.append(
+                    ViolationItem(
+                        violation_id=f"envelope_gap_{idx}",
+                        badge=f"V{idx}",
+                        code="ENVELOPE_GAP",
+                        severity="error",
+                        source_id=source_id,
+                        bounds=group_bounds,
+                        cells=group_cells,
+                        message=(
+                            f"建物 {building.id} の外皮に意図しない開口（{len(group_cells)} セル）があり、"
+                            "外気が室内領域へ侵入しています。"
+                        ),
+                    )
+                )
+
     if not bool(interior_air.any()):
-        return []
+        return violations
 
     sy, sz, sx = interior_air.shape
     candidates: list[PinholeCandidate] = []
@@ -328,11 +474,15 @@ def detect_envelope_pinholes(
                 continue
             if not exterior_air[qy, qz, qx]:
                 continue
-            a_state = states.get(p + d1)
-            b_state = states.get(p + d2)
+            a_pos = p + d1
+            b_pos = p + d2
+            a_state = states.get(a_pos)
+            b_state = states.get(b_pos)
             if a_state is None or b_state is None:
                 continue
             if _is_opening_plug(a_state) or _is_opening_plug(b_state):
+                continue
+            if _is_full_cube(shapes[a_pos]) and _is_full_cube(shapes[b_pos]):
                 continue
             if p not in seen_seam_positions:
                 seen_seam_positions.add(p)
@@ -348,9 +498,9 @@ def detect_envelope_pinholes(
                 break
 
     # 二次判定: 候補セルのみ局所 16×16×16 サブボクセル空間へ展開して貫通・シーム精査
-    violations: list[ViolationItem] = []
-    idx = 0
     for cand in candidates:
+        if cand.pos in reported_cells:
+            continue
         if cand.kind == "partial_block":
             is_gap = _verify_partial_block_subvoxel(
                 cand.pos, origin, exterior_air, interior_air, states, shapes

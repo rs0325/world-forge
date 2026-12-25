@@ -18,10 +18,14 @@ from typing import Any
 
 from worldforge.bridge.diff import (
     AIR,
+    BlockCategory,
     ThreePhaseDiff,
+    classify_block,
+    coupled_positions,
     is_air,
     is_block_entity,
     plan_three_phase_diff,
+    support_positions,
 )
 from worldforge.bridge.protocol import LiveWorldBridge, WorldSnapshot
 from worldforge.model.block import BlockState
@@ -88,6 +92,7 @@ class UndoResult:
     partial_failures: tuple[tuple[Vec3, str], ...]
     forced: bool
     status: str
+    deferred_cells: tuple[Vec3, ...] = ()
 
 
 def _pos_to_key(pos: Vec3) -> str:
@@ -259,9 +264,89 @@ class UndoJournal:
             )
 
 
+_MAX_DYNAMIC_CHAIN_STEPS = 64
+
+
 def _expand_bounds_for_neighbors(bounds: AABB) -> AABB:
     """隣接依存ブロック（壁付松明・二段扉・直上砂等）を含めて読み取る拡張境界を返す。"""
     return AABB(bounds.min - Vec3(1, 1, 1), bounds.max + Vec3(1, 2, 1))
+
+
+def _read_region_with_dynamic_chains(
+    bridge: LiveWorldBridge,
+    base_bounds: AABB,
+    *,
+    max_chain_steps: int = _MAX_DYNAMIC_CHAIN_STEPS,
+) -> tuple[AABB, WorldSnapshot]:
+    """重力・支持連鎖が読取境界に到達した場合のみ該当方向へ取得範囲を動的延長する。"""
+    read_bounds = _expand_bounds_for_neighbors(base_bounds)
+    snapshot = bridge.read_region(read_bounds)
+
+    for _ in range(max_chain_steps):
+        # base_bounds から連鎖到達する GRAVITY / DEPENDENT セルを抽出する。
+        affected: set[Vec3] = set()
+        candidates = [
+            (pos, state)
+            for pos, state in snapshot.volume
+            if not is_air(state)
+            and classify_block(state) in (BlockCategory.GRAVITY, BlockCategory.DEPENDENT)
+        ]
+        while True:
+            added = False
+            for pos, state in candidates:
+                if pos in affected:
+                    continue
+                if base_bounds.contains(pos):
+                    affected.add(pos)
+                    added = True
+                    continue
+                deps = support_positions(pos, state) + coupled_positions(pos, state)
+                if any(base_bounds.contains(dep) or dep in affected for dep in deps):
+                    affected.add(pos)
+                    added = True
+            if not added:
+                break
+
+        grow_neg_x = False
+        grow_pos_x = False
+        grow_neg_y = False
+        grow_pos_y = False
+        grow_neg_z = False
+        grow_pos_z = False
+        for pos in affected:
+            cat = classify_block(snapshot.state_at(pos))
+            if pos.y == read_bounds.max.y:
+                grow_pos_y = True
+            if cat == BlockCategory.DEPENDENT:
+                if pos.y == read_bounds.min.y:
+                    grow_neg_y = True
+                if pos.x == read_bounds.min.x:
+                    grow_neg_x = True
+                if pos.x == read_bounds.max.x:
+                    grow_pos_x = True
+                if pos.z == read_bounds.min.z:
+                    grow_neg_z = True
+                if pos.z == read_bounds.max.z:
+                    grow_pos_z = True
+
+        if not (grow_neg_x or grow_pos_x or grow_neg_y or grow_pos_y or grow_neg_z or grow_pos_z):
+            break
+
+        read_bounds = AABB(
+            Vec3(
+                read_bounds.min.x - (1 if grow_neg_x else 0),
+                read_bounds.min.y - (1 if grow_neg_y else 0),
+                read_bounds.min.z - (1 if grow_neg_z else 0),
+            ),
+            Vec3(
+                read_bounds.max.x + (1 if grow_pos_x else 0),
+                read_bounds.max.y + (1 if grow_pos_y else 0),
+                read_bounds.max.z + (1 if grow_pos_z else 0),
+            ),
+        )
+        snapshot = bridge.read_region(read_bounds)
+
+    return read_bounds, snapshot
 
 
 def _copy_snapshot_as_volume(
@@ -289,6 +374,25 @@ class LiveSessionManager:
         self.journal = journal
         self.build_id = build_id
 
+    def _ensure_safe_block_entity_overwrites(
+        self,
+        snapshot: WorldSnapshot,
+        diff: ThreePhaseDiff,
+        *,
+        allow_unsafe_block_entity_overwrite: bool,
+    ) -> None:
+        """NBT 復元未確認の既存 BlockEntity を変更・撤去対象に含む場合は拒否する。"""
+        caps = self.bridge.get_capabilities()
+        if allow_unsafe_block_entity_overwrite or caps.can_safely_roundtrip_block_entities:
+            return
+        unsafe: dict[Vec3, str] = {}
+        for pos in diff.touched_positions:
+            state = snapshot.state_at(pos)
+            if is_block_entity(state):
+                unsafe[pos] = state.id
+        if unsafe:
+            raise UnsafeBlockEntityOverwriteError(unsafe.keys(), unsafe)
+
     def apply_volume(
         self,
         target_volume: Volume,
@@ -303,8 +407,9 @@ class LiveSessionManager:
         if target_bounds is None:
             raise WorldForgeError("空の Volume には明示的な bounds を指定してください")
 
-        read_bounds = _expand_bounds_for_neighbors(target_bounds)
-        before_snapshot = self.bridge.read_region(read_bounds)
+        read_bounds, before_snapshot = _read_region_with_dynamic_chains(
+            self.bridge, target_bounds
+        )
 
         after_volume, after_nbt = _copy_snapshot_as_volume(before_snapshot)
         # target_bounds 内は target_volume の内容で置き換える（未設定セルは空気）。
@@ -327,16 +432,11 @@ class LiveSessionManager:
             after_nbt=after_nbt,
         )
 
-        # 事前保護: NBT 復元未確認の既存 BlockEntity を変更・上書き対象に含む場合は拒否する。
-        caps = self.bridge.get_capabilities()
-        if not allow_unsafe_block_entity_overwrite and not caps.can_safely_roundtrip_block_entities:
-            unsafe: dict[Vec3, str] = {}
-            for pos in diff.touched_positions:
-                before_state = before_snapshot.state_at(pos)
-                if is_block_entity(before_state):
-                    unsafe[pos] = before_state.id
-            if unsafe:
-                raise UnsafeBlockEntityOverwriteError(unsafe.keys(), unsafe)
+        self._ensure_safe_block_entity_overwrites(
+            before_snapshot,
+            diff,
+            allow_unsafe_block_entity_overwrite=allow_unsafe_block_entity_overwrite,
+        )
 
         applied_count = 0
         failures: list[tuple[Vec3, str]] = []
@@ -399,6 +499,7 @@ class LiveSessionManager:
         tx_id: str,
         *,
         force_overwrite_conflicts: bool = False,
+        allow_unsafe_block_entity_overwrite: bool = False,
         suppress_updates: bool = True,
     ) -> UndoResult:
         """指定トランザクションを現在状態と照合し、安全な逆3相差分で復元する。"""
@@ -415,12 +516,15 @@ class LiveSessionManager:
                 partial_failures=(),
                 forced=force_overwrite_conflicts,
                 status="no_op",
+                deferred_cells=(),
             )
 
         all_recorded_bounds = AABB.from_points(record.before_cells.keys())
         assert all_recorded_bounds is not None
-        read_bounds = _expand_bounds_for_neighbors(record.bounds.union(all_recorded_bounds))
-        current_snapshot = self.bridge.read_region(read_bounds)
+        base_bounds = record.bounds.union(all_recorded_bounds)
+        read_bounds, current_snapshot = _read_region_with_dynamic_chains(
+            self.bridge, base_bounds
+        )
         caps = self.bridge.get_capabilities()
 
         # 競合検知: 適用後読戻し状態（applied_cells）と現在のワールド状態を照合する。
@@ -437,24 +541,65 @@ class LiveSessionManager:
 
         conflicts.sort(key=lambda p: (p.y, p.z, p.x))
 
-        # 逆差分ターゲット（current -> before）を構築。競合セルは既定でスキップする。
-        target_volume, target_nbt = _copy_snapshot_as_volume(current_snapshot)
-        restorable_positions: list[Vec3] = []
-        for pos, before_rec in record.before_cells.items():
-            if pos in conflict_set and not force_overwrite_conflicts:
-                continue
-            restorable_positions.append(pos)
-            target_volume.set(pos, before_rec.state)
-            if before_rec.nbt is not None:
-                target_nbt[pos] = copy.deepcopy(before_rec.nbt)
-            else:
-                target_nbt.pop(pos, None)
+        # 逆差分ターゲット（current -> before）を構築。
+        # 既定では競合セルと、逆差分の退避処理で競合セルに触れる支持体も不動点まで保留・除外する。
+        excluded_set: set[Vec3] = set() if force_overwrite_conflicts else set(conflict_set)
+        deferred_set: set[Vec3] = set()
 
-        reverse_diff = plan_three_phase_diff(
-            current_snapshot.volume,
-            target_volume,
-            before_nbt=current_snapshot.nbt,
-            after_nbt=target_nbt,
+        while True:
+            target_volume, target_nbt = _copy_snapshot_as_volume(current_snapshot)
+            restorable_positions: list[Vec3] = []
+            for pos, before_rec in record.before_cells.items():
+                if pos in excluded_set:
+                    continue
+                restorable_positions.append(pos)
+                target_volume.set(pos, before_rec.state)
+                if before_rec.nbt is not None:
+                    target_nbt[pos] = copy.deepcopy(before_rec.nbt)
+                else:
+                    target_nbt.pop(pos, None)
+
+            reverse_diff = plan_three_phase_diff(
+                current_snapshot.volume,
+                target_volume,
+                before_nbt=current_snapshot.nbt,
+                after_nbt=target_nbt,
+            )
+
+            if force_overwrite_conflicts:
+                break
+
+            touched_protected = reverse_diff.touched_positions & excluded_set
+            if not touched_protected:
+                break
+
+            # 保護対象セルを退避させる原因となった支持体（changed_positions）を連鎖逆辿りで特定する。
+            newly_deferred: set[Vec3] = set()
+            queue = list(touched_protected)
+            visited = set(touched_protected)
+            while queue:
+                cur_pos = queue.pop(0)
+                cur_state = current_snapshot.state_at(cur_pos)
+                deps = support_positions(cur_pos, cur_state) + coupled_positions(cur_pos, cur_state)
+                for dep in deps:
+                    if dep in reverse_diff.changed_positions and dep not in excluded_set:
+                        newly_deferred.add(dep)
+                    elif dep in reverse_diff.evacuated_positions and dep not in visited:
+                        visited.add(dep)
+                        queue.append(dep)
+
+            if not newly_deferred:
+                break
+            deferred_set.update(newly_deferred)
+            excluded_set.update(newly_deferred)
+
+        deferred_cells = tuple(sorted(deferred_set, key=lambda p: (p.y, p.z, p.x)))
+
+        # 通常適用と同一の事前保護: 未検証 BlockEntity の撤去・上書きを既定で拒否する。
+        self._ensure_safe_block_entity_overwrites(
+            current_snapshot,
+            reverse_diff,
+            allow_unsafe_block_entity_overwrite=allow_unsafe_block_entity_overwrite,
         )
 
         failures: list[tuple[Vec3, str]] = []
@@ -488,7 +633,7 @@ class LiveSessionManager:
                     )
                 )
 
-        if failures or (conflicts and not force_overwrite_conflicts):
+        if failures or ((conflicts or deferred_cells) and not force_overwrite_conflicts):
             status = "partial_undo"
         else:
             status = "undone"
@@ -501,4 +646,5 @@ class LiveSessionManager:
             partial_failures=tuple(failures),
             forced=force_overwrite_conflicts,
             status=status,
+            deferred_cells=deferred_cells,
         )

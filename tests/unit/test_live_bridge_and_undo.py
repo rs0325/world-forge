@@ -475,3 +475,144 @@ def test_plan_three_phase_diff_no_op_when_identical() -> None:
     diff = plan_three_phase_diff(v1, v2)
     assert diff.is_empty
     assert diff.all_ops == ()
+
+
+def test_undo_defers_support_cells_touching_conflict_cells(tmp_path: Path) -> None:
+    """#1: 競合セルに依存関係で触れる支持体の復元も保留し、プレイヤー変更済みセルへ一切触れない。"""
+    sim = SimulatedMinecraftBridge()
+    wall_pos = Vec3(0, 1, 0)
+    torch_pos = Vec3(1, 1, 0)
+    other_pos = Vec3(3, 1, 0)
+    sim.set_block_direct(wall_pos, BlockState.of("minecraft:stone"))
+    sim.set_block_direct(torch_pos, BlockState.of("minecraft:wall_torch", facing="east"))
+    sim.set_block_direct(other_pos, BlockState.of("minecraft:stone"))
+
+    journal = UndoJournal(tmp_path / "conflict_support.sqlite")
+    mgr = LiveSessionManager(sim, journal)
+
+    target = BlockVolume()
+    target.set(wall_pos, BlockState.of("minecraft:oak_planks"))
+    target.set(torch_pos, BlockState.of("minecraft:wall_torch", facing="east"))
+    target.set(other_pos, BlockState.of("minecraft:cobblestone"))
+    apply_res = mgr.apply_volume(target)
+    assert apply_res.status == "applied"
+
+    # プレイヤーが壁付松明をレッドストーン壁付松明へ変更（競合セル）
+    player_torch = BlockState.of("minecraft:redstone_wall_torch", facing="east")
+    sim.set_block_direct(torch_pos, player_torch)
+
+    # apply_phase_ops をフックして競合セルへ一切の撤去・再設置が発行されないことを検証
+    written_positions: list[Vec3] = []
+    orig_apply = sim.apply_phase_ops
+
+    def _spy_apply(ops: Any, *, suppress_updates: bool = True) -> Any:
+        written_positions.extend(op.pos for op in ops)
+        return orig_apply(ops, suppress_updates=suppress_updates)
+
+    sim.apply_phase_ops = _spy_apply  # type: ignore[method-assign]
+
+    undo_res = mgr.undo(apply_res.tx_id)
+    assert undo_res.status == "partial_undo"
+    assert torch_pos in undo_res.conflict_cells
+    assert wall_pos in undo_res.deferred_cells
+    assert torch_pos not in written_positions
+    assert wall_pos not in written_positions
+    assert sim.dropped_items == []
+    assert sim.get_block(torch_pos) == player_torch
+    assert sim.get_block(wall_pos) == BlockState.of("minecraft:oak_planks")
+    # 競合と無関係なセルは正常に復元される
+    assert sim.get_block(other_pos) == BlockState.of("minecraft:stone")
+    journal.close()
+
+
+def test_undo_rejects_unverified_block_entity_removal_by_default(tmp_path: Path) -> None:
+    """#2: Undo 時も未検証 BlockEntity（新設チェスト等）の撤去・上書きを既定で拒否する。"""
+    sim = SimulatedMinecraftBridge(
+        supports_block_entity_read=False,
+        supports_block_entity_write=False,
+    )
+    chest_pos = Vec3(2, 1, 2)
+    chest_state = BlockState.of("minecraft:chest", facing="south")
+
+    journal = UndoJournal(tmp_path / "undo_be.sqlite")
+    mgr = LiveSessionManager(sim, journal)
+
+    # 空気セルへチェストを新設（既存 BE 上書きではないため適用は成功）
+    target = BlockVolume()
+    target.set(chest_pos, chest_state)
+    apply_res = mgr.apply_volume(target)
+    assert apply_res.status == "applied"
+
+    # プレイヤーがチェストへアイテムを収納（NBT 非対応環境では BlockState 一致で競合にならない）
+    player_items = {"Items": [{"id": "minecraft:emerald", "Count": 5}]}
+    sim.set_block_direct(chest_pos, chest_state, nbt=player_items)
+
+    # 既定 Undo は UNSAFE_BLOCK_ENTITY_OVERWRITE で拒否し、チェストと中身を保全する
+    with pytest.raises(UnsafeBlockEntityOverwriteError) as exc_info:
+        mgr.undo(apply_res.tx_id)
+    assert exc_info.value.positions == (chest_pos,)
+    assert sim.get_block(chest_pos) == chest_state
+    assert sim.get_nbt(chest_pos) == player_items
+
+    # 明示許可時のみ撤去を許可
+    forced_undo = mgr.undo(apply_res.tx_id, allow_unsafe_block_entity_overwrite=True)
+    assert forced_undo.status == "undone"
+    assert sim.get_block(chest_pos) == AIR
+    journal.close()
+
+
+def test_is_block_entity_covers_undyed_shulker_box_and_containers() -> None:
+    """#3: 無染色 shulker_box を含むコンテナ・収納・署名系 BlockEntity が漏れなく判定される。"""
+    from worldforge.bridge.diff import is_block_entity
+
+    for block_id in (
+        "minecraft:shulker_box",
+        "minecraft:blue_shulker_box",
+        "minecraft:chest",
+        "minecraft:copper_chest",
+        "minecraft:oak_shelf",
+        "minecraft:oak_wall_hanging_sign",
+        "minecraft:player_wall_head",
+        "minecraft:decorated_pot",
+        "minecraft:chiseled_bookshelf",
+    ):
+        assert is_block_entity(BlockState.of(block_id)) is True, block_id
+
+    for non_be in (
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:oak_planks",
+        "minecraft:bookshelf",
+    ):
+        assert is_block_entity(BlockState.of(non_be)) is False, non_be
+
+
+def test_dynamic_read_bounds_handles_tall_sand_stack_over_three_blocks(tmp_path: Path) -> None:
+    """#4: 支持体の上に砂が3段以上（5段）積まれていても読取範囲を動的延長し落下ゼロで適用・Undoできる。"""
+    sim = SimulatedMinecraftBridge()
+    support_pos = Vec3(0, 1, 0)
+    sim.set_block_direct(Vec3(0, 0, 0), BlockState.of("minecraft:stone"))
+    sim.set_block_direct(support_pos, BlockState.of("minecraft:stone"))
+    for y in range(2, 7):  # y=2, 3, 4, 5, 6 の5段積み砂
+        sim.set_block_direct(Vec3(0, y, 0), BlockState.of("minecraft:sand"))
+
+    journal = UndoJournal(tmp_path / "tall_sand.sqlite")
+    mgr = LiveSessionManager(sim, journal)
+
+    target = BlockVolume()
+    target.set(support_pos, BlockState.of("minecraft:oak_planks"))
+    apply_res = mgr.apply_volume(target)
+    assert apply_res.status == "applied"
+    assert sim.fallen_blocks == []
+    assert sim.get_block(support_pos) == BlockState.of("minecraft:oak_planks")
+    for y in range(2, 7):
+        assert Vec3(0, y, 0) in apply_res.diff.evacuated_positions
+        assert sim.get_block(Vec3(0, y, 0)) == BlockState.of("minecraft:sand")
+
+    undo_res = mgr.undo(apply_res.tx_id)
+    assert undo_res.status == "undone"
+    assert sim.fallen_blocks == []
+    assert sim.get_block(support_pos) == BlockState.of("minecraft:stone")
+    for y in range(2, 7):
+        assert sim.get_block(Vec3(0, y, 0)) == BlockState.of("minecraft:sand")
+    journal.close()

@@ -556,6 +556,8 @@ def visual_shape_for_state(state: BlockState | str) -> BlockVisualShape:
         return _shape_from_boxes(key, _wall_torch_boxes(props.get("facing", "north")))
     if name in {"lantern", "soul_lantern"}:
         return _shape_from_boxes(key, _lantern_boxes(props.get("hanging", "false") == "true"))
+    if name in {"campfire", "soul_campfire"}:
+        return _shape_from_boxes(key, [(0, 0, 0, 16, 7, 16)])
     if name.endswith("_carpet"):
         return _shape_from_boxes(key, [(0, 0, 0, 16, 1, 16)])
 

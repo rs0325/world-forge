@@ -13,6 +13,7 @@ from worldforge.ir.schema import (
     NormalizedBuilding,
     NormalizedPart,
 )
+from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
 
@@ -28,6 +29,8 @@ def compile_gable_roof(
     volume: BlockVolume,
     building: NormalizedBuilding,
     catalog: Mapping[str, Any] | None = None,
+    *,
+    stage_filter: str | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """切妻屋根（奇数幅・偶数幅の完全閉合＋全段/妻側逆さ階段裏打ち＋妻壁充填）を展開する。"""
     roof = building.roof
@@ -46,12 +49,14 @@ def compile_gable_roof(
         slope_lo_dir, slope_hi_dir = "south", "north"
         back_lo_dir, back_hi_dir = "north", "south"
         eave_hosts = ("north", "south")
+        gable_hosts = ("west", "east")
     else:
         l_min, l_max = oz, oz + depth - 1
         s_min, s_max = ox, ox + width - 1
         slope_lo_dir, slope_hi_dir = "east", "west"
         back_lo_dir, back_hi_dir = "west", "east"
         eave_hosts = ("west", "east")
+        gable_hosts = ("north", "south")
 
     span = s_max - s_min + 1
     lo_outer = s_min - oh
@@ -147,14 +152,49 @@ def compile_gable_roof(
             volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
             volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
 
-    # 4. 屋根付属部品（軒持ち送り・妻側装飾・天井吊り小物等）
+    # 4. 屋根付属部品（stage_filter 指定時は該当 Stage のみ展開）
+    return compile_roof_parts(
+        volume,
+        building,
+        stage_filter=stage_filter,
+        catalog=catalog,
+    )
+
+
+def compile_roof_parts(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    *,
+    stage_filter: str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
+    """屋根付属部品（軒・妻側・壁面・天井吊り）を Stage 条件に従って展開する。"""
+    roof = building.roof
+    if roof is None:
+        return [], []
+
+    if roof.axis == "x":
+        eave_hosts = ("north", "south")
+        gable_hosts = ("west", "east")
+    else:
+        eave_hosts = ("west", "east")
+        gable_hosts = ("north", "south")
+
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
-    beam_y = eave_y - 1
+    beam_y = roof.base_y - 1
 
     for part in roof.parts:
+        if stage_filter is not None and part.stage != stage_filter:
+            continue
         c, n = _compile_roof_part(
-            volume, building, part, eave_hosts=eave_hosts, beam_y=beam_y, catalog=catalog
+            volume,
+            building,
+            part,
+            eave_hosts=eave_hosts,
+            gable_hosts=gable_hosts,
+            beam_y=beam_y,
+            catalog=catalog,
         )
         clearances.extend(c)
         notices.extend(n)
@@ -168,15 +208,17 @@ def _compile_roof_part(
     part: NormalizedPart,
     *,
     eave_hosts: tuple[str, str],
+    gable_hosts: tuple[str, str],
     beam_y: int,
     catalog: Mapping[str, Any] | None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
 
-    if part.host == "eaves":
-        # 軒側両面の梁高さへ配置（u 未指定なら両端柱＋中央の持ち送り列を展開）
-        for host in eave_hosts:
+    if part.host in ("eaves", "gable"):
+        # 軒側または妻側の両面の梁高さへ配置（u 未指定なら両端＋中央の列を展開）
+        target_hosts = eave_hosts if part.host == "eaves" else gable_hosts
+        for host in target_hosts:
             frame = make_wall_frame(host, building.origin, building.size, beam_y)
             span_u, _ = wall_host_span(host, building.size, 1)
             if part.u is not None:
@@ -227,5 +269,9 @@ def _compile_roof_part(
         )
         clearances.extend(c)
         notices.extend(n)
+    else:
+        raise WorldForgeError(
+            f"屋根部品 {part.part_type!r} (sourceId={part.source_id!r}) で未対応の host です: {part.host!r}"
+        )
 
     return clearances, notices

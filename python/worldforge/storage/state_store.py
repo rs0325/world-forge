@@ -11,6 +11,7 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -52,6 +53,7 @@ class InspectionState:
     revision: int = 0
     rendered_shots: dict[str, str] = field(default_factory=dict)
     delivered_shots: list[str] = field(default_factory=list)
+    l1_emitted: bool = False
 
     def __post_init__(self) -> None:
         if type(self.revision) is not int or self.revision < 0:
@@ -64,17 +66,20 @@ class InspectionState:
             isinstance(item, str) for item in self.delivered_shots
         ):
             raise WorldForgeError("inspection.deliveredShots は文字列リストである必要があります")
+        if not isinstance(self.l1_emitted, bool):
+            raise WorldForgeError("inspection.l1Emitted は真偽値である必要があります")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "revision": self.revision,
             "renderedShots": dict(self.rendered_shots),
             "deliveredShots": list(self.delivered_shots),
+            "l1Emitted": self.l1_emitted,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InspectionState:
-        allowed = {"revision", "renderedShots", "deliveredShots"}
+        allowed = {"revision", "renderedShots", "deliveredShots", "l1Emitted"}
         extra = set(data) - allowed
         if extra:
             raise WorldForgeError(f"inspection に未知のキーがあります: {sorted(extra)}")
@@ -82,6 +87,7 @@ class InspectionState:
             revision=data.get("revision", 0),
             rendered_shots=dict(data.get("renderedShots", {})),
             delivered_shots=list(data.get("deliveredShots", [])),
+            l1_emitted=bool(data.get("l1Emitted", False)),
         )
 
 
@@ -261,3 +267,70 @@ class StateStore:
                 atomic_write(path, raw.encode("utf-8"))
         except BlockingIOError as exc:
             raise RevisionConflict(self.load(state.build_id)) from exc
+
+    def update_inspection(
+        self,
+        build_id: str,
+        expected_revision: int,
+        inspection: InspectionState,
+    ) -> BuildState:
+        """同一 revision の単一 InspectionState のみを楽観ロック付きで原子的に更新する。"""
+        if inspection.revision != expected_revision:
+            raise WorldForgeError(
+                f"inspection.revision ({inspection.revision}) は expected_revision ({expected_revision}) と一致する必要があります"
+            )
+        path = self._path(build_id)
+        try:
+            with lock_paths(path, lock_dir=self._lock_dir):
+                current = self.load(build_id, expected_revision)
+                if current is None:
+                    raise RevisionConflict(None)
+                current.inspection = inspection
+                raw = json.dumps(current.to_dict(), allow_nan=False, ensure_ascii=False)
+                atomic_write(path, raw.encode("utf-8"))
+                return current
+        except BlockingIOError as exc:
+            raise RevisionConflict(self.load(build_id)) from exc
+
+    def merge_inspection(
+        self,
+        build_id: str,
+        expected_revision: int,
+        *,
+        rendered_shots: Mapping[str, str],
+        delivered_shots: Sequence[str],
+        l1_emitted: bool = True,
+    ) -> InspectionState:
+        """ロック内で最新の永続化状態を読み込み、同一 revision の配信履歴を差分マージ・保存する。"""
+        path = self._path(build_id)
+        try:
+            with lock_paths(path, lock_dir=self._lock_dir):
+                current = self.load(build_id, expected_revision)
+                if current is None:
+                    raise RevisionConflict(None)
+                if current.inspection.revision == expected_revision:
+                    merged_rendered = dict(current.inspection.rendered_shots)
+                    merged_delivered = list(current.inspection.delivered_shots)
+                    merged_l1 = current.inspection.l1_emitted or l1_emitted
+                else:
+                    merged_rendered = {}
+                    merged_delivered = []
+                    merged_l1 = l1_emitted
+
+                merged_rendered.update(rendered_shots)
+                for shot_id in delivered_shots:
+                    if shot_id not in merged_delivered:
+                        merged_delivered.append(shot_id)
+
+                updated = InspectionState(
+                    revision=expected_revision,
+                    rendered_shots=merged_rendered,
+                    delivered_shots=merged_delivered,
+                    l1_emitted=merged_l1,
+                )
+                current.inspection = updated
+                raw = json.dumps(current.to_dict(), allow_nan=False, ensure_ascii=False)
+                atomic_write(path, raw.encode("utf-8"))
+                return updated
+        except BlockingIOError as exc:
+            raise RevisionConflict(self.load(build_id)) from exc

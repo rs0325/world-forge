@@ -16,7 +16,7 @@ from worldforge.ir.normalizer import (
     wall_host_span,
 )
 from worldforge.ir.parts import compile_part, resolve_role_block
-from worldforge.ir.roof import compile_gable_roof
+from worldforge.ir.roof import compile_gable_roof, compile_roof_parts
 from worldforge.ir.schema import (
     STAGE_INDEX,
     STAGES,
@@ -201,6 +201,7 @@ def compile_authoring_ir(
     state_store: Any | None = None,
     target_stage: str | None = None,
     catalog: Mapping[str, Any] | None = None,
+    existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
 ) -> CompileResult:
     """Authoring IR または正規化 IR をコンパイルし、不変 sourceId 付き BlockVolume 等を返す。"""
     resolved_stage = target_stage if target_stage is not None else STAGES[-1]
@@ -209,7 +210,10 @@ def compile_authoring_ir(
 
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     normalized = normalize_authoring_ir(
-        ir_dict, state_store=state_store, catalog=resolved_catalog
+        ir_dict,
+        state_store=state_store,
+        catalog=resolved_catalog,
+        existing_ir=existing_ir,
     )
 
     volume = BlockVolume()
@@ -230,7 +234,12 @@ def compile_authoring_ir(
                 )
                 clearances.extend(c)
                 notices.extend(n)
-            c, n = compile_gable_roof(volume, building, resolved_catalog)
+            c, n = compile_gable_roof(
+                volume,
+                building,
+                resolved_catalog,
+                stage_filter="envelope_roof",
+            )
             clearances.extend(c)
             notices.extend(n)
 
@@ -243,6 +252,14 @@ def compile_authoring_ir(
                 )
                 clearances.extend(c)
                 notices.extend(n)
+            c, n = compile_roof_parts(
+                volume,
+                building,
+                stage_filter="openings_trims",
+                catalog=resolved_catalog,
+            )
+            clearances.extend(c)
+            notices.extend(n)
 
         if _should_stage_run("props_weathering", resolved_stage):
             for idx, story in enumerate(building.stories):
@@ -253,6 +270,14 @@ def compile_authoring_ir(
                 )
                 clearances.extend(c)
                 notices.extend(n)
+            c, n = compile_roof_parts(
+                volume,
+                building,
+                stage_filter="props_weathering",
+                catalog=resolved_catalog,
+            )
+            clearances.extend(c)
+            notices.extend(n)
 
     _apply_auto_connections(volume)
 
@@ -345,7 +370,7 @@ def patch_part(
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     is_delete = patch_fields is None or bool(patch_fields.get("delete") or patch_fields.get("deleted"))
 
-    found = False
+    match_count = 0
     new_buildings: list[NormalizedBuilding] = []
 
     for building in ir.buildings:
@@ -354,7 +379,11 @@ def patch_part(
             new_parts: list[NormalizedPart] = []
             for part in story.parts:
                 if part.source_id == target_source_id:
-                    found = True
+                    match_count += 1
+                    if match_count > 1:
+                        raise WorldForgeError(
+                            f"パッチ対象の sourceId が重複して複数一致しました: {target_source_id!r}"
+                        )
                     if not is_delete:
                         assert patch_fields is not None
                         new_parts.append(_apply_part_patch(part, patch_fields, resolved_catalog))
@@ -376,7 +405,11 @@ def patch_part(
             new_roof_parts: list[NormalizedPart] = []
             for part in building.roof.parts:
                 if part.source_id == target_source_id:
-                    found = True
+                    match_count += 1
+                    if match_count > 1:
+                        raise WorldForgeError(
+                            f"パッチ対象の sourceId が重複して複数一致しました: {target_source_id!r}"
+                        )
                     if not is_delete:
                         assert patch_fields is not None
                         new_roof_parts.append(_apply_part_patch(part, patch_fields, resolved_catalog))
@@ -408,7 +441,7 @@ def patch_part(
             )
         )
 
-    if not found:
+    if match_count == 0:
         raise WorldForgeError(f"パッチ対象の sourceId が見つかりません: {target_source_id!r}")
 
     return NormalizedIR(

@@ -162,6 +162,7 @@ _BLOCK_ENTITY_EXACT = frozenset(
         "chest",
         "trapped_chest",
         "ender_chest",
+        "shulker_box",
         "barrel",
         "furnace",
         "blast_furnace",
@@ -199,6 +200,11 @@ _BLOCK_ENTITY_EXACT = frozenset(
         "sculk_catalyst",
         "suspicious_sand",
         "suspicious_gravel",
+        "creaking_heart",
+        "end_gateway",
+        "end_portal",
+        "test_block",
+        "test_instance_block",
     }
 )
 
@@ -206,6 +212,8 @@ _BLOCK_ENTITY_SUFFIXES = (
     "_sign",
     "_hanging_sign",
     "_shulker_box",
+    "_chest",
+    "_shelf",
     "_banner",
     "_bed",
     "_skull",
@@ -281,7 +289,7 @@ def is_block_entity(state: BlockState | None) -> bool:
     if is_air(state):
         return False
     name = _short_name(state)
-    if name in _BLOCK_ENTITY_EXACT or name == "shulker_box":
+    if name in _BLOCK_ENTITY_EXACT:
         return True
     return name.endswith(_BLOCK_ENTITY_SUFFIXES)
 

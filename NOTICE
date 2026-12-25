@@ -39,7 +39,11 @@
 
 ### Runtime Dependencies
 - `numpy`: BSD-3-Clause License
+- `scipy`: BSD-3-Clause License
 - `nbtlib`: MIT License
+- `mcp`: MIT License
+- `playwright`: Apache-2.0 License
+- `Pillow`: MIT-CMU License
 
 ## Mojang Assets Non-Bundling Declaration
 
