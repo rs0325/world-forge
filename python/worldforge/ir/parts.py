@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from worldforge.blockdata.index import representative_block_index
@@ -333,6 +333,15 @@ class _WriteTrackingVolume:
     def set(self, pos: Vec3, state: BlockState, *args: Any, **kwargs: Any) -> None:
         self.written_positions.add(pos)
         self._inner.set(pos, state, *args, **kwargs)
+
+    def __iter__(self) -> Any:
+        return iter(self._inner)
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+    def __contains__(self, pos: object) -> bool:
+        return pos in self._inner
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -1425,6 +1434,581 @@ def _expand_structural_beam(
     return []
 
 
+def _make_part_local_frame(
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    width: int,
+    *,
+    mirrored: bool = False,
+) -> LocalFrame:
+    """ホスト変換済みフレームの ``(u0, v0, w0)`` を原点とする部品局所フレームを返す。
+
+    ``mirrored=True`` の場合、ホスト配置座標・方位は再鏡映せず、
+    部品幅 ``width`` の範囲内でのみ未変換の局所形状を鏡映する（二重鏡映禁止）。
+    """
+    from worldforge.ir.micro_ops import mirror_local_frame
+
+    local = LocalFrame(
+        host=frame.host,
+        origin=frame.to_world(u0, v0, w0),
+        u_axis=frame.u_axis,
+        v_axis=frame.v_axis,
+        w_axis=frame.w_axis,
+        state_transform=frame.state_transform,
+    )
+    if mirrored:
+        return mirror_local_frame(local, max(1, width))
+    return local
+
+
+def _resolve_full_opaque_backing(roles: Mapping[str, str]) -> tuple[BlockState, BlockState]:
+    """三段階窓枠の壁材および 6 面 256px フル不透過な背面裏打ちブロックを解決する。"""
+    from worldforge.ir.primitives import _is_full_opaque_cell
+
+    wall_block = resolve_role_block(roles, "wall", "minecraft:stone_bricks")
+    backing_cand = resolve_role_block(roles, "backing", wall_block.id)
+
+    def _is_full(st: BlockState) -> bool:
+        probe = BlockVolume()
+        origin = Vec3(0, 0, 0)
+        probe.set(origin, st)
+        return _is_full_opaque_cell(probe, origin)
+
+    if not _is_full(wall_block):
+        wall_block = BlockState.of("minecraft:stone_bricks")
+    backing_block = backing_cand if _is_full(backing_cand) else wall_block
+    return wall_block, backing_block
+
+
+def _expand_tri_depth_window(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+    *,
+    flush: bool = False,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
+) -> list[ClearanceReservation]:
+    """三段階奥行き窓枠（外額縁 w=+1 + 中間彫込み枠 w=0 + 後退ガラス＆6面256px裏打ち w=-1）。"""
+    from worldforge.ir.micro_ops import (
+        ProfileElement,
+        SculptCell,
+        compose_micro_op_results,
+        profile_sweep,
+        relief_recess,
+        stair_sculpt,
+    )
+    from worldforge.model.vec import AABB
+
+    sid = part.source_id
+    width, height = size
+    pframe = _make_part_local_frame(frame, u0, v0, w0, width, mirrored=part.mirrored)
+    u_lo, u_hi = 1, width - 2
+    v_lo, v_hi = 1, height - 2
+    glass_w = max(1, u_hi - u_lo + 1)
+    glass_h = max(1, v_hi - v_lo + 1)
+    glazing = _make_glazing_state(part.roles)
+
+    if flush:
+        for u in range(u_lo, u_hi + 1):
+            for v in range(v_lo, v_hi + 1):
+                _place(volume, pframe, u, v, 0, glazing, sid)
+        return [
+            ClearanceReservation(
+                owner_id=sid,
+                kind="daylight",
+                bounds=pframe.to_world_aabb((u_lo, u_hi), (v_lo, v_hi), (1, 1)),
+            )
+        ]
+
+    wall_block, backing_block = _resolve_full_opaque_backing(part.roles)
+    eff_roles = dict(part.roles)
+    eff_roles.setdefault("trim_stairs", "minecraft:stone_brick_stairs")
+    eff_roles["wall"] = wall_block.id
+    eff_roles["backing"] = backing_block.id
+
+    # 1. w=-1: 後退彫込み + 6面256px気密裏打ち + 後退ガラス（広幅時マリオン分割）
+    relief_res = relief_recess(
+        volume,
+        pframe,
+        u0=u_lo,
+        v0=v_lo,
+        w0=0,
+        width=glass_w,
+        height=glass_h,
+        depth=-1,
+        mode="relief",
+        block=wall_block,
+        backing_block=backing_block,
+        stepped=False,
+        auto_backing=True,
+        source_id=sid,
+    )
+
+    mullion_prop = part.props.get("mullion")
+    mullion_cols = _compute_mullion_columns(
+        u_lo,
+        u_hi,
+        total_width=width,
+        mullion_prop=mullion_prop,
+    )
+    ref_stair = resolve_role_block(eff_roles, "trim_stairs", "minecraft:stone_brick_stairs")
+    mullion_block = (
+        _resolve_mullion_block(eff_roles, ref_stair, mullion_prop=mullion_prop)
+        if mullion_cols
+        else None
+    )
+    for u in range(u_lo, u_hi + 1):
+        for v in range(v_lo, v_hi + 1):
+            if u in mullion_cols and mullion_block is not None:
+                _place(volume, pframe, u, v, -1, mullion_block, sid)
+            else:
+                _place(volume, pframe, u, v, -1, glazing, sid)
+
+    # 2. w=0: 中間彫込み枠（stair_sculpt による窓台・鴨居・左右竪枠・4角支持）
+    sculpt_cells: list[SculptCell] = []
+    for u in range(u_lo, u_hi + 1):
+        sculpt_cells.append(
+            SculptCell(
+                du=u,
+                dv=0,
+                dw=0,
+                kind="stairs",
+                role="trim_stairs",
+                facing="north",
+                half="bottom",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+        sculpt_cells.append(
+            SculptCell(
+                du=u,
+                dv=height - 1,
+                dw=0,
+                kind="stairs",
+                role="trim_stairs",
+                facing="north",
+                half="top",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+    for v in range(v_lo, v_hi + 1):
+        sculpt_cells.append(
+            SculptCell(
+                du=0,
+                dv=v,
+                dw=0,
+                kind="stairs",
+                role="trim_stairs",
+                facing="west",
+                half="bottom",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+        sculpt_cells.append(
+            SculptCell(
+                du=width - 1,
+                dv=v,
+                dw=0,
+                kind="stairs",
+                role="trim_stairs",
+                facing="east",
+                half="bottom",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+    for cu, cv in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)):
+        sculpt_cells.append(
+            SculptCell(
+                du=cu,
+                dv=cv,
+                dw=0,
+                kind="full",
+                role="wall",
+                block=wall_block,
+                lock_stair=False,
+            )
+        )
+    sculpt_res = stair_sculpt(
+        volume,
+        pframe,
+        sculpt_cells,
+        u0=0,
+        v0=0,
+        w0=0,
+        roles=eff_roles,
+        source_id=sid,
+    )
+
+    # 3. w=+1: 外額縁（profile_sweep(path_kind="rect_frame") による庇・窓台・マイター枠）
+    outer_clearances: list[ClearanceReservation | AABB] = list(existing_clearances)
+    for du in range(width):
+        for dv in range(height):
+            pos = pframe.to_world(du, dv, 1)
+            if _is_solid_cell(volume, pos):
+                outer_clearances.append(AABB(pos, pos))
+
+    sweep_res = profile_sweep(
+        volume,
+        pframe,
+        (
+            ProfileElement(
+                dv=0,
+                dw=1,
+                block_shape="stairs_frame",
+                facing_mode="inward",
+                role="trim_stairs",
+            ),
+        ),
+        path_kind="rect_frame",
+        u0=u_lo,
+        v0=v_lo,
+        w0=0,
+        width=glass_w,
+        height=glass_h,
+        roles=eff_roles,
+        clearances=outer_clearances,
+        lock_stairs=True,
+        source_id=sid,
+    )
+
+    composed = compose_micro_op_results(relief_res, sculpt_res, sweep_res, source_id=sid)
+    if locked_stairs_out is not None:
+        locked_stairs_out.update(composed.locked_stair_positions)
+
+    return [
+        ClearanceReservation(
+            owner_id=sid,
+            kind="daylight",
+            bounds=pframe.to_world_aabb((u_lo, u_hi), (v_lo, v_hi), (1, 1)),
+        )
+    ]
+
+
+def _expand_curved_column_capital(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+    *,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
+) -> list[ClearanceReservation]:
+    """多段曲線柱頭（profile_sweep(column_loop) 多段拡幅リング + stair_sculpt アバカス/持ち送り彫刻）。"""
+    from worldforge.ir.micro_ops import (
+        ProfileElement,
+        SculptCell,
+        compose_micro_op_results,
+        profile_sweep,
+        stair_sculpt,
+    )
+    from worldforge.model.vec import AABB
+
+    sid = part.source_id
+    width, height = size
+    col_w = max(1, min(2, width))
+    col_d = col_w
+    pframe = _make_part_local_frame(frame, u0, v0, w0, col_w, mirrored=part.mirrored)
+
+    core_u = range(0, col_w)
+    core_w = range(-col_d + 1, 1)
+    protected: list[ClearanceReservation | AABB] = list(existing_clearances)
+    for dv in range(height):
+        for u in range(-1, col_w + 1):
+            for w in range(-col_d, 2):
+                if u in core_u and w in core_w:
+                    continue
+                pos = pframe.to_world(u, dv, w)
+                if _is_existing_reserved_or_solid(volume, pos):
+                    protected.append(AABB(pos, pos))
+
+    eff_roles = dict(part.roles)
+    eff_roles.setdefault("capital_stairs", eff_roles.get("trim_stairs", "minecraft:oak_stairs"))
+    eff_roles.setdefault("trim", eff_roles.get("pillar", "minecraft:oak_planks"))
+
+    # 1. 多段拡幅リング（profile_sweep(path_kind="column_loop")）
+    sweep_profile: list[ProfileElement] = [
+        ProfileElement(
+            dv=0,
+            dw=1,
+            block_shape="stairs_top",
+            facing_mode="inward",
+            role="capital_stairs",
+        )
+    ]
+    if height >= 3:
+        for mid_dv in range(1, height - 1):
+            sweep_profile.append(
+                ProfileElement(
+                    dv=mid_dv,
+                    dw=1,
+                    block_shape="stairs_top",
+                    facing_mode="inward",
+                    role="capital_stairs",
+                )
+            )
+    if height >= 2:
+        sweep_profile.append(
+            ProfileElement(
+                dv=height - 1,
+                dw=1,
+                block_shape="slab_top",
+                facing_mode="inward",
+                role="trim",
+            )
+        )
+
+    sweep_res = profile_sweep(
+        volume,
+        pframe,
+        sweep_profile,
+        path_kind="column_loop",
+        u0=0,
+        v0=0,
+        w0=0,
+        width=col_w,
+        height=height,
+        depth=col_d,
+        roles=eff_roles,
+        clearances=protected,
+        lock_stairs=True,
+        source_id=sid,
+    )
+
+    # 2. 上段アバカス/持ち送り彫刻（stair_sculpt）
+    top_dv = height - 1
+    sculpt_cells: list[SculptCell] = []
+    for du in range(col_w):
+        sculpt_cells.append(
+            SculptCell(
+                du=du,
+                dv=top_dv,
+                dw=1,
+                kind="stairs",
+                role="capital_stairs",
+                facing="north",
+                half="top",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+        sculpt_cells.append(
+            SculptCell(
+                du=du,
+                dv=top_dv,
+                dw=-col_d,
+                kind="stairs",
+                role="capital_stairs",
+                facing="south",
+                half="top",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+    for dw in range(-col_d + 1, 1):
+        sculpt_cells.append(
+            SculptCell(
+                du=-1,
+                dv=top_dv,
+                dw=dw,
+                kind="stairs",
+                role="capital_stairs",
+                facing="east",
+                half="top",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+        sculpt_cells.append(
+            SculptCell(
+                du=col_w,
+                dv=top_dv,
+                dw=dw,
+                kind="stairs",
+                role="capital_stairs",
+                facing="west",
+                half="top",
+                shape="straight",
+                lock_stair=True,
+            )
+        )
+
+    sculpt_res = stair_sculpt(
+        volume,
+        pframe,
+        sculpt_cells,
+        u0=0,
+        v0=0,
+        w0=0,
+        roles=eff_roles,
+        clearances=protected,
+        source_id=sid,
+    )
+
+    composed = compose_micro_op_results(sweep_res, sculpt_res, source_id=sid)
+    if locked_stairs_out is not None:
+        locked_stairs_out.update(composed.locked_stair_positions)
+    return []
+
+
+def _expand_compound_cornice(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    u0: int,
+    v0: int,
+    w0: int,
+    size: tuple[int, int],
+    *,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
+) -> list[ClearanceReservation]:
+    """複合軒（連続コーニス profile_sweep + 周期持ち送り stair_sculpt + 垂木列 rafter tails）。"""
+    from worldforge.ir.micro_ops import (
+        ProfileElement,
+        SculptCell,
+        compose_micro_op_results,
+        profile_sweep,
+        stair_sculpt,
+    )
+    from worldforge.ir.primitives import _is_full_opaque_cell
+    from worldforge.model.vec import AABB
+
+    sid = part.source_id
+    width, _ = size
+    pframe = _make_part_local_frame(frame, u0, v0, w0, width, mirrored=part.mirrored)
+    corbel_step = max(2, int(part.props.get("corbelStep", 2)))
+    rafter_step = max(2, int(part.props.get("rafterStep", 2)))
+    enable_rafters = bool(part.props.get("rafterTails", True))
+    require_roof_support = bool(part.props.get("requireRoofSupport", False))
+
+    eff_roles = dict(part.roles)
+    eff_roles.setdefault("corbel_stairs", eff_roles.get("trim_stairs", "minecraft:oak_stairs"))
+
+    # 既存クリアランスおよび既存ソリッドセルを保護し、低軒下・開口クリアランスを侵害しない
+    protected: list[ClearanceReservation | AABB] = list(existing_clearances)
+    protected_boxes: list[AABB] = [c.bounds for c in existing_clearances]
+    for du in range(width):
+        for dv in (-1, 0):
+            for dw in (1, 2):
+                pos = pframe.to_world(du, dv, dw)
+                if _is_solid_cell(volume, pos):
+                    box = AABB(pos, pos)
+                    protected.append(box)
+                    protected_boxes.append(box)
+
+    def _is_protected(pos: Vec3) -> bool:
+        return any(box.contains(pos) for box in protected_boxes)
+
+    # 1. 連続コーニス（profile_sweep(path_kind="line")）
+    cornice_res = profile_sweep(
+        volume,
+        pframe,
+        (
+            ProfileElement(
+                dv=0,
+                dw=1,
+                block_shape="stairs_top",
+                facing_mode="inward",
+                role="corbel_stairs",
+            ),
+        ),
+        path_kind="line",
+        u0=0,
+        v0=0,
+        w0=0,
+        width=width,
+        roles=eff_roles,
+        clearances=protected,
+        lock_stairs=True,
+        source_id=sid,
+    )
+    placed_cornice = set(cornice_res.placed_cells)
+
+    # 2. 周期持ち送り（stair_sculpt、背面フル不透過壁支持＆非クリアランス箇所のみ）
+    corbel_cells: list[SculptCell] = []
+    for du in range(width):
+        if du % corbel_step != 0 and not (width >= 3 and du == width - 1):
+            continue
+        wall_below = pframe.to_world(du, -1, 0)
+        corbel_pos = pframe.to_world(du, -1, 1)
+        if (
+            _is_full_opaque_cell(volume, wall_below)
+            and _is_empty_cell(volume, corbel_pos)
+            and not _is_protected(corbel_pos)
+        ):
+            corbel_cells.append(
+                SculptCell(
+                    du=du,
+                    dv=-1,
+                    dw=1,
+                    kind="stairs",
+                    role="corbel_stairs",
+                    facing="north",
+                    half="top",
+                    shape="straight",
+                    lock_stair=True,
+                )
+            )
+
+    results = [cornice_res]
+    if corbel_cells:
+        results.append(
+            stair_sculpt(
+                volume,
+                pframe,
+                corbel_cells,
+                u0=0,
+                v0=0,
+                w0=0,
+                roles=eff_roles,
+                clearances=protected,
+                source_id=sid,
+            )
+        )
+
+    # 3. 垂木列（rafter tails: コーニスに 128px 面接触し、直下壁支持により片持ち距離 <= 2 を保つ周期トップハーフ）
+    if enable_rafters:
+        rafter_slab = _resolve_derived_slab(
+            eff_roles, "rafter_slab", "roof_backing", "minecraft:spruce_slab", slab_type="top",
+        )
+        for du in range(width):
+            if du % rafter_step != 0:
+                continue
+            cornice_pos = pframe.to_world(du, 0, 1)
+            rafter_pos = pframe.to_world(du, 0, 2)
+            wall_below = pframe.to_world(du, -1, 0)
+            roof_above_ok = (not require_roof_support) or _is_solid_cell(
+                volume, pframe.to_world(du, 1, 2)
+            )
+            if (
+                cornice_pos in placed_cornice
+                and _is_full_opaque_cell(volume, wall_below)
+                and roof_above_ok
+                and _is_empty_cell(volume, rafter_pos)
+                and not _is_protected(rafter_pos)
+            ):
+                volume.set(rafter_pos, pframe.transform_state(rafter_slab), source_id=sid)
+
+    composed = compose_micro_op_results(*results, source_id=sid)
+    if locked_stairs_out is not None:
+        locked_stairs_out.update(composed.locked_stair_positions)
+    return []
+
+
 def compile_part(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -1437,6 +2021,7 @@ def compile_part(
     flush_openings: bool = False,
     enable_shutters: bool = True,
     enable_window_trim: bool = True,
+    existing_clearances: Sequence[ClearanceReservation] = (),
     locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
@@ -1452,13 +2037,17 @@ def compile_part(
         eff_size = (min(req_w, max(1, host_span[0])), max(1, req_h))
 
     u0 = part.u if part.u is not None else max(0, (host_span[0] - eff_size[0]) // 2)
+    if generator == "compound_cornice":
+        u0 = max(0, min(u0, max(0, host_span[0] - 1)))
+        if u0 + eff_size[0] > host_span[0]:
+            eff_size = (max(1, host_span[0] - u0), eff_size[1])
     if part.v is not None:
         v0 = part.v
     elif generator == "structural_column" and frame.host not in ("floor", "ceiling"):
         # 壁面柱の既定位置は床側（下端基準）とし、壁最上段からの上向き逸脱を防ぐ
         v0 = 0
-    elif generator == "structural_beam":
-        # 梁の既定位置は上端 v_beam が default_v（壁最上段）に収まるよう下端基準を補正する
+    elif generator in ("structural_beam", "curved_column_capital"):
+        # 梁・多段柱頭の既定位置は上端が default_v（壁最上段）に収まるよう下端基準を補正する
         v0 = max(0, default_v - eff_size[1] + 1)
     else:
         v0 = default_v
@@ -1504,6 +2093,43 @@ def compile_part(
             )
     elif generator == "framed_door":
         clearances = _expand_framed_door(target_vol, part, frame, u0, v0, w0, eff_size, flush=flush_openings)
+    elif generator == "tri_depth_window":
+        clearances = _expand_tri_depth_window(
+            target_vol,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            flush=flush_openings,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=newly_locked,
+        )
+    elif generator == "curved_column_capital":
+        clearances = _expand_curved_column_capital(
+            target_vol,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=newly_locked,
+        )
+    elif generator == "compound_cornice":
+        clearances = _expand_compound_cornice(
+            target_vol,
+            part,
+            frame,
+            u0,
+            v0,
+            w0,
+            eff_size,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=newly_locked,
+        )
     elif generator == "shuttered_window":
         clearances = _expand_shuttered_window(
             target_vol,

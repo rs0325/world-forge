@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from worldforge.ir.compound_roof import RiseKind, eval_roof_rise, resolve_roof_surface_full
 from worldforge.ir.normalizer import make_horizontal_frame, make_wall_frame, wall_host_span
-from worldforge.ir.parts import compile_part, resolve_role_block
+from worldforge.ir.parts import _WriteTrackingVolume, compile_part, resolve_role_block
 from worldforge.ir.schema import (
     ClearanceReservation,
     CompileNotice,
@@ -35,11 +35,16 @@ def compile_gable_roof(
     catalog: Mapping[str, Any] | None = None,
     *,
     stage_filter: str | None = None,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """切妻屋根（奇数幅・偶数幅の完全閉合＋全段/妻側逆さ階段裏打ち＋妻壁充填）を展開する。"""
     roof = building.roof
     if roof is None:
         return [], []
+
+    tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+    target_vol: BlockVolume = tracker if tracker is not None else volume  # type: ignore[assignment]
 
     ox, oz = building.origin
     width, depth = building.size
@@ -157,7 +162,7 @@ def compile_gable_roof(
             else:
                 roof_surface_y = y_ridge
             for y in range(eave_y, roof_surface_y):
-                volume.set(
+                target_vol.set(
                     _make_coord(axis, l_pos, y, s),
                     gable_wall_block,
                     source_id=sid_gable_wall,
@@ -182,62 +187,65 @@ def compile_gable_roof(
                 if is_gable_overhang:
                     b_lo = backing_full if rk in ("bottom_slab", "top_slab") else back_lo
                     b_hi = backing_full if rk in ("bottom_slab", "top_slab") else back_hi
-                    volume.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_bargeboard)
-                    volume.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_bargeboard)
+                    target_vol.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_bargeboard)
+                    target_vol.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_bargeboard)
                 elif not is_gable_plane:
                     # 外壁真上（s == s_min or s == s_max）は eave_y .. y_lo - 1 を壁材で密閉
                     if s_lo == s_min:
                         for yy in range(eave_y, y_lo):
-                            volume.set(_make_coord(axis, l_pos, yy, s_lo), gable_wall_block, source_id=sid_gable)
+                            target_vol.set(_make_coord(axis, l_pos, yy, s_lo), gable_wall_block, source_id=sid_gable)
                     else:
                         b_lo = backing_full if rk in ("bottom_slab", "top_slab") else back_lo
-                        volume.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_backing)
+                        target_vol.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_backing)
                     if s_hi == s_max:
                         for yy in range(eave_y, y_lo):
-                            volume.set(_make_coord(axis, l_pos, yy, s_hi), gable_wall_block, source_id=sid_gable)
+                            target_vol.set(_make_coord(axis, l_pos, yy, s_hi), gable_wall_block, source_id=sid_gable)
                     else:
                         b_hi = backing_full if rk in ("bottom_slab", "top_slab") else back_hi
-                        volume.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_backing)
+                        target_vol.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_backing)
 
             # 屋根面ブロック
             if rk == "bottom_slab":
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), slab_bottom, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), slab_bottom, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_lo), slab_bottom, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_hi), slab_bottom, source_id=sid_gable)
             elif rk == "top_slab":
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
             elif rk == "double_step":
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_hi, s_lo), active_lo, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_hi, s_hi), active_hi, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_hi, s_lo), active_lo, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_hi, s_hi), active_hi, source_id=sid_gable)
             else:
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), active_lo, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), active_hi, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_lo), active_lo, source_id=sid_gable)
+                target_vol.set(_make_coord(axis, l_pos, y_lo, s_hi), active_hi, source_id=sid_gable)
 
         # 3. 棟の完全閉合
         if is_odd:
             s_mid = (lo_outer + hi_outer) // 2
             if last_rk == "double_step" and roof.backing and not is_gable_plane:
                 # 急勾配の左右下段フルブロックと中央棟下を隙間なく接続
-                volume.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
+                target_vol.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
             if ridge_style == "compact_slab":
                 if last_rk == "bottom_slab":
                     if roof.backing and not is_gable_plane and y_ridge - 1 >= eave_y:
-                        volume.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
-                    volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
+                        target_vol.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
+                    target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
                 else:
-                    volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
-                    volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+                    target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
+                    target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
             else:
-                volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, source_id=sid_ridge)
-                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+                target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, source_id=sid_ridge)
+                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
         else:
             s_mid_lo = lo_outer + steps - 1
             s_mid_hi = hi_outer - (steps - 1)
             if last_rk != "bottom_slab":
-                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
-                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
+                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
+                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
+
+    if locked_stairs_out is not None and tracker is not None:
+        locked_stairs_out.difference_update(tracker.written_positions)
 
     # 4. 屋根付属部品（stage_filter 指定時は該当 Stage のみ展開）
     return compile_roof_parts(
@@ -245,6 +253,8 @@ def compile_gable_roof(
         building,
         stage_filter=stage_filter,
         catalog=catalog,
+        existing_clearances=existing_clearances,
+        locked_stairs_out=locked_stairs_out,
     )
 
 
@@ -254,6 +264,8 @@ def compile_roof_parts(
     *,
     stage_filter: str | None = None,
     catalog: Mapping[str, Any] | None = None,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """屋根付属部品（軒・妻側・壁面・天井吊り）を Stage 条件に従って展開する。"""
     roof = building.roof
@@ -282,6 +294,8 @@ def compile_roof_parts(
             gable_hosts=gable_hosts,
             beam_y=beam_y,
             catalog=catalog,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=locked_stairs_out,
         )
         clearances.extend(c)
         notices.extend(n)
@@ -298,6 +312,8 @@ def _compile_roof_part(
     gable_hosts: tuple[str, str],
     beam_y: int,
     catalog: Mapping[str, Any] | None,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
@@ -308,10 +324,29 @@ def _compile_roof_part(
         for host in target_hosts:
             frame = make_wall_frame(host, building.origin, building.size, beam_y)
             span_u, _ = wall_host_span(host, building.size, 1)
-            if part.u is not None:
+            if part.part_type == "eave.compound_cornice":
+                if part.u is not None:
+                    u_clamped = max(0, min(part.u, span_u - 1))
+                    max_w = max(1, span_u - u_clamped)
+                    u_positions = (u_clamped,)
+                    sub_size: tuple[int, int] | None = (
+                        (min(part.size[0], max_w), part.size[1])
+                        if part.size is not None
+                        else (max_w, 1)
+                    )
+                elif part.size is not None:
+                    clamped_w = min(part.size[0], span_u)
+                    u_positions = (max(0, (span_u - clamped_w) // 2),)
+                    sub_size = (clamped_w, part.size[1])
+                else:
+                    u_positions = (0,)
+                    sub_size = (span_u, 1)
+            elif part.u is not None:
                 u_positions = (part.u,)
+                sub_size = part.size
             else:
                 u_positions = tuple(sorted({0, span_u // 2, span_u - 1}))
+                sub_size = part.size
             for u_pos in u_positions:
                 sub_part = NormalizedPart(
                     source_id=part.source_id,
@@ -321,19 +356,41 @@ def _compile_roof_part(
                     u=u_pos,
                     v=part.v if part.v is not None else 0,
                     w=part.w,
-                    size=part.size,
+                    size=sub_size,
                     roles=part.roles,
                     props=part.props,
                     structural=part.structural,
                     stage=part.stage,
+                    min_density=part.min_density,
+                    clearances=part.clearances,
+                    mirrored=part.mirrored,
+                    explicit_instance=part.explicit_instance,
                 )
-                c, n = compile_part(volume, sub_part, frame, (span_u, 1), catalog, default_v=0)
+                c, n = compile_part(
+                    volume,
+                    sub_part,
+                    frame,
+                    (span_u, 1),
+                    catalog,
+                    default_v=0,
+                    existing_clearances=existing_clearances,
+                    locked_stairs_out=locked_stairs_out,
+                )
                 clearances.extend(c)
                 notices.extend(n)
     elif part.host in ("north", "south", "east", "west"):
         frame = make_wall_frame(part.host, building.origin, building.size, beam_y)
         span_u, _ = wall_host_span(part.host, building.size, 1)
-        c, n = compile_part(volume, part, frame, (span_u, 1), catalog, default_v=0)
+        c, n = compile_part(
+            volume,
+            part,
+            frame,
+            (span_u, 1),
+            catalog,
+            default_v=0,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=locked_stairs_out,
+        )
         clearances.extend(c)
         notices.extend(n)
     elif part.host == "ceiling":
@@ -353,6 +410,8 @@ def _compile_roof_part(
             catalog,
             default_v=span_v // 2,
             snap_ceiling_support=True,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=locked_stairs_out,
         )
         clearances.extend(c)
         notices.extend(n)

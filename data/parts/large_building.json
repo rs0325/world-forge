@@ -364,6 +364,26 @@
         "trim_stairs": "trim_stairs"
       }
     },
+    "opening.tri_depth_window": {
+      "shortType": "tri_depth_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 3],
+      "defaultSize": [3, 3],
+      "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
+      "generator": "tri_depth_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 1, "vInset": 1, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs",
+        "wall": "wall",
+        "backing": "wall"
+      }
+    },
     "opening.slit_window": {
       "shortType": "slit_window",
       "category": "opening",
@@ -476,6 +496,23 @@
         "capital_stairs": "capital_stairs"
       }
     },
+    "joint.curved_column_capital": {
+      "shortType": "curved_column_capital",
+      "category": "joint",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 2],
+      "fallbackChain": ["joint.column_capital"],
+      "generator": "curved_column_capital",
+      "clearances": [],
+      "defaultRoles": {
+        "capital_stairs": "capital_stairs",
+        "trim": "pillar",
+        "pillar": "pillar"
+      }
+    },
     "joint.knee_brace": {
       "shortType": "knee_brace",
       "category": "joint",
@@ -506,6 +543,24 @@
       "primitiveGenerator": "rafter_tails",
       "clearances": [],
       "defaultRoles": {
+        "rafter_slab": "rafter_slab",
+        "roof_backing": "roof_backing"
+      }
+    },
+    "eave.compound_cornice": {
+      "shortType": "compound_cornice",
+      "category": "eave",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west", "eaves"],
+      "minSize": [1, 1],
+      "defaultSize": [5, 1],
+      "fallbackChain": ["eave.rafter_tails", "eave.backed_bargeboard"],
+      "generator": "compound_cornice",
+      "clearances": [],
+      "defaultRoles": {
+        "corbel_stairs": "corbel_stairs",
+        "trim_stairs": "trim_stairs",
         "rafter_slab": "rafter_slab",
         "roof_backing": "roof_backing"
       }
