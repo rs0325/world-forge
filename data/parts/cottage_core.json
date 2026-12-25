@@ -19,6 +19,8 @@
         "door_frame": "minecraft:oak_log",
         "door_hood": "minecraft:spruce_slab",
         "portico_post": "minecraft:oak_fence",
+        "arch_stone": "minecraft:stone_bricks",
+        "column_base": "minecraft:polished_andesite",
         "keystone": "minecraft:chiseled_stone_bricks",
         "impost": "minecraft:polished_andesite",
         "trim_stairs": "minecraft:oak_stairs",
@@ -140,6 +142,84 @@
       ],
       "defaultRoles": {
         "glazing": "glazing"
+      }
+    },
+    "opening.archway": {
+      "shortType": "archway",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 2],
+      "defaultSize": [3, 4],
+      "fallbackChain": ["opening.rect_archway"],
+      "generator": "rect_archway",
+      "primitiveGenerator": "archway",
+      "clearances": [
+        { "kind": "arch_opening", "uInset": 0, "vInset": 0, "wRange": [0, 0] }
+      ],
+      "defaultRoles": {
+        "arch_stone": "arch_stone",
+        "pillar": "pillar",
+        "trim_stairs": "trim_stairs",
+        "keystone": "keystone",
+        "impost": "impost",
+        "column_base": "column_base"
+      }
+    },
+    "opening.rect_archway": {
+      "shortType": "rect_archway",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 2],
+      "defaultSize": [2, 3],
+      "fallbackChain": [],
+      "generator": "rect_archway",
+      "clearances": [
+        { "kind": "arch_opening", "uInset": 0, "vInset": 0, "wRange": [0, 0] }
+      ],
+      "defaultRoles": {
+        "arch_stone": "arch_stone",
+        "pillar": "pillar",
+        "trim_stairs": "trim_stairs",
+        "impost": "impost",
+        "column_base": "column_base"
+      }
+    },
+    "structural.column": {
+      "shortType": "column",
+      "category": "structural",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west", "floor"],
+      "minSize": [1, 2],
+      "defaultSize": [1, 4],
+      "fallbackChain": [],
+      "generator": "structural_column",
+      "clearances": [],
+      "defaultRoles": {
+        "pillar": "pillar",
+        "column_base": "column_base",
+        "capital_stairs": "capital_stairs",
+        "trim_stairs": "trim_stairs"
+      }
+    },
+    "structural.beam": {
+      "shortType": "beam",
+      "category": "structural",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [5, 1],
+      "fallbackChain": [],
+      "generator": "structural_beam",
+      "clearances": [],
+      "defaultRoles": {
+        "beam": "beam",
+        "corbel_stairs": "corbel_stairs"
       }
     },
     "joint.column_capital": {
