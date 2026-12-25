@@ -1,0 +1,306 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://worldforge.local/schemas/blockdata_v3.schema.json",
+  "title": "WorldForge BlockData v3",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "minecraftVersion",
+    "dataVersion",
+    "blocks",
+    "families",
+    "physicalShapes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "worldforge.blockdata.v3"
+    },
+    "minecraftVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "dataVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "blocks": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/BlockEntryV3"
+      }
+    },
+    "families": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$"
+        }
+      }
+    },
+    "physicalShapes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/PhysicalShapeEntry"
+      }
+    }
+  },
+  "$defs": {
+    "QuantileArray": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "number"
+      }
+    },
+    "FaceColor": {
+      "type": "object",
+      "required": ["oklab", "median", "alpha", "translucent", "tinted"],
+      "additionalProperties": false,
+      "properties": {
+        "oklab": {
+          "type": "object",
+          "required": ["L", "a", "b"],
+          "additionalProperties": false,
+          "properties": {
+            "L": { "$ref": "#/$defs/QuantileArray" },
+            "a": { "$ref": "#/$defs/QuantileArray" },
+            "b": { "$ref": "#/$defs/QuantileArray" }
+          }
+        },
+        "median": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number" }
+        },
+        "alpha": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "translucent": {
+          "type": "boolean"
+        },
+        "tinted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SupportFaceFlags": {
+      "type": "object",
+      "required": ["full", "center", "rigid", "carpetSupport"],
+      "additionalProperties": false,
+      "properties": {
+        "full": { "type": "boolean" },
+        "center": { "type": "boolean" },
+        "rigid": { "type": "boolean" },
+        "carpetSupport": { "type": "boolean" }
+      }
+    },
+    "SupportProfile": {
+      "type": "object",
+      "required": ["when", "faces"],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "faces": {
+          "type": "object",
+          "required": ["up", "down", "north", "south", "east", "west"],
+          "additionalProperties": false,
+          "properties": {
+            "up": { "$ref": "#/$defs/SupportFaceFlags" },
+            "down": { "$ref": "#/$defs/SupportFaceFlags" },
+            "north": { "$ref": "#/$defs/SupportFaceFlags" },
+            "south": { "$ref": "#/$defs/SupportFaceFlags" },
+            "east": { "$ref": "#/$defs/SupportFaceFlags" },
+            "west": { "$ref": "#/$defs/SupportFaceFlags" }
+          }
+        }
+      }
+    },
+    "OxidationSpec": {
+      "type": "object",
+      "required": ["stage", "waxed", "waxedChain"],
+      "additionalProperties": false,
+      "properties": {
+        "stage": {
+          "enum": ["unaffected", "exposed", "weathered", "oxidized"]
+        },
+        "waxed": {
+          "type": "boolean"
+        },
+        "waxedChain": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_.-]+:waxed_[a-z0-9_./-]+$"
+          }
+        }
+      }
+    },
+    "Box24": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 24
+      }
+    },
+    "PhysicalShapeEntry": {
+      "type": "object",
+      "required": ["stateKey", "faceOrder", "sturdyFaces", "collisionBoxes24", "supportTags"],
+      "additionalProperties": false,
+      "properties": {
+        "stateKey": { "type": "string", "minLength": 1 },
+        "faceOrder": { "const": ["down", "up", "north", "south", "west", "east"] },
+        "sturdyFaces": {
+          "type": "array",
+          "minItems": 6,
+          "maxItems": 6,
+          "items": { "type": "boolean" }
+        },
+        "collisionBoxes24": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Box24" }
+        },
+        "openCollisionBoxes24": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Box24" }
+        },
+        "supportTags": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "BlockEntryV3": {
+      "type": "object",
+      "required": [
+        "properties",
+        "default",
+        "material",
+        "shape",
+        "contextTags",
+        "physicsFlags",
+        "supportProfiles",
+        "survivalRule"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "properties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "default": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "material": { "type": "string", "minLength": 1 },
+        "shape": { "type": "string", "minLength": 1 },
+        "subMaterial": { "type": "string" },
+        "family": { "type": "string" },
+        "weathering": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "oxidation": { "$ref": "#/$defs/OxidationSpec" },
+        "modelFlags": {
+          "type": "object",
+          "properties": {
+            "fullCube": { "type": "boolean" },
+            "cross": { "type": "boolean" },
+            "tinted": { "type": "boolean" }
+          }
+        },
+        "faces": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "down": { "$ref": "#/$defs/FaceColor" },
+            "up": { "$ref": "#/$defs/FaceColor" },
+            "north": { "$ref": "#/$defs/FaceColor" },
+            "south": { "$ref": "#/$defs/FaceColor" },
+            "west": { "$ref": "#/$defs/FaceColor" },
+            "east": { "$ref": "#/$defs/FaceColor" }
+          }
+        },
+        "contextTags": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "physicsFlags": {
+          "type": "object",
+          "required": [
+            "gravity",
+            "needsPersistent",
+            "multiblock",
+            "autoConnect",
+            "waterloggable",
+            "replaceable",
+            "autoStateKind",
+            "flags"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "gravity": { "type": "boolean" },
+            "needsPersistent": { "type": "boolean" },
+            "multiblock": { "type": "boolean" },
+            "autoConnect": { "type": "boolean" },
+            "waterloggable": { "type": "boolean" },
+            "replaceable": { "type": "boolean" },
+            "autoStateKind": { "type": "string" },
+            "flags": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "supportProfiles": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SupportProfile" }
+        },
+        "survivalRule": {
+          "type": "object",
+          "required": ["kind", "verificationStatus"],
+          "properties": {
+            "kind": { "type": "string" },
+            "face": { "type": "string" },
+            "requiredSupport": { "type": "string" },
+            "verificationStatus": { "type": "string" }
+          }
+        },
+        "multiCell": {
+          "type": "object",
+          "required": ["kind", "partProperty", "baseValue", "partnerValue", "offsetFromFacing"],
+          "properties": {
+            "kind": { "type": "string" },
+            "partProperty": { "type": "string" },
+            "baseValue": { "type": "string" },
+            "partnerValue": { "type": "string" },
+            "offset": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "integer" }
+            },
+            "offsetFromFacing": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

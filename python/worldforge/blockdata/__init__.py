@@ -1,7 +1,33 @@
-"""BlockData 基盤（Mojang JAR キャッシュ・レポート変換・16x16 VisualShape マスク抽出）。"""
+"""BlockData v3 基盤（Mojang JAR キャッシュ・二重形状・接続互換表・6面OKLab色・検索）。"""
 
 from __future__ import annotations
 
+from worldforge.blockdata.classification import (
+    COPPER_OXIDATION_STAGES,
+    MATERIALS,
+    SHAPES,
+    classify_blocks,
+    copper_oxidation_chain,
+    copper_oxidation_stage,
+)
+from worldforge.blockdata.colors import (
+    extract_faces_from_client_jar,
+    extract_models_from_client_jar,
+    extract_rgba_oklab_stats,
+    hex_to_oklab,
+    linear_to_oklab,
+    oklab_distance,
+    oklab_to_srgb,
+    rgb255_to_oklab,
+    srgb_to_oklab,
+)
+from worldforge.blockdata.generator import (
+    BLOCKDATA_V3_SCHEMA_VERSION,
+    build_blockdata_v3,
+    build_representative_blockdata_v3,
+    run_data_generator,
+    validate_blockdata_v3,
+)
 from worldforge.blockdata.geometry import (
     contact_area,
     contact_pixels,
@@ -13,6 +39,13 @@ from worldforge.blockdata.geometry import (
     transform_visual_shape,
     visual_shape_for_state,
 )
+from worldforge.blockdata.index import (
+    BlockIndex,
+    BlockRecordV3,
+    SearchCandidate,
+    SearchQuery,
+    representative_block_index,
+)
 from worldforge.blockdata.jars import (
     VERSION_MANIFEST_URL,
     cache_dir,
@@ -21,24 +54,79 @@ from worldforge.blockdata.jars import (
     read_client_entries,
     read_server_entries,
 )
+from worldforge.blockdata.physical import (
+    PhysicalShapeExtractionResult,
+    can_connect,
+    extract_physical_shapes_from_server_jar,
+    find_jdk25_tools,
+    is_passable,
+    load_physical_shapes,
+    load_physical_shapes_with_metadata,
+    physical_shape_for_state,
+    representative_physical_shapes,
+    walkable_surface_height24,
+)
 from worldforge.blockdata.reports import convert_blocks, read_data_version
+from worldforge.blockdata.sidecar import (
+    DEFAULT_EXCLUDE_TAGS,
+    build_sidecar,
+    extract_block_sidecar,
+)
 
 __all__ = [
+    "BLOCKDATA_V3_SCHEMA_VERSION",
+    "COPPER_OXIDATION_STAGES",
+    "DEFAULT_EXCLUDE_TAGS",
+    "MATERIALS",
+    "SHAPES",
     "VERSION_MANIFEST_URL",
+    "BlockIndex",
+    "BlockRecordV3",
+    "PhysicalShapeExtractionResult",
+    "SearchCandidate",
+    "SearchQuery",
+    "build_blockdata_v3",
+    "build_representative_blockdata_v3",
+    "build_sidecar",
     "cache_dir",
+    "can_connect",
+    "classify_blocks",
     "contact_area",
     "contact_pixels",
     "convert_blocks",
+    "copper_oxidation_chain",
+    "copper_oxidation_stage",
     "download_client_jar",
     "download_server_jar",
+    "extract_block_sidecar",
+    "extract_faces_from_client_jar",
+    "extract_models_from_client_jar",
+    "extract_physical_shapes_from_server_jar",
+    "extract_rgba_oklab_stats",
     "extract_visual_shape_from_blockstate",
     "extract_visual_shape_from_elements",
+    "find_jdk25_tools",
+    "hex_to_oklab",
+    "is_passable",
+    "linear_to_oklab",
+    "load_physical_shapes",
+    "load_physical_shapes_with_metadata",
     "load_visual_shapes_from_client_jar",
+    "oklab_distance",
+    "oklab_to_srgb",
+    "physical_shape_for_state",
     "read_client_entries",
     "read_data_version",
     "read_server_entries",
+    "representative_block_index",
+    "representative_physical_shapes",
     "representative_visual_shapes",
     "resolve_model_elements",
+    "rgb255_to_oklab",
+    "run_data_generator",
+    "srgb_to_oklab",
     "transform_visual_shape",
+    "validate_blockdata_v3",
     "visual_shape_for_state",
+    "walkable_surface_height24",
 ]
