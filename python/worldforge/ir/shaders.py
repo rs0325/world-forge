@@ -464,6 +464,30 @@ class MaterialShader:
 
 
 @dataclass(frozen=True, slots=True)
+class MixingNotice:
+    """カスタム MaterialShader 内の異加工度・異明度混合に対する構造化警告。"""
+
+    rule_name: str
+    block_a: str
+    block_b: str
+    score: float
+    reasons: tuple[str, ...]
+    message: str
+    severity: str = "warning"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "ruleName": self.rule_name,
+            "blockA": self.block_a,
+            "blockB": self.block_b,
+            "score": self.score,
+            "reasons": list(self.reasons),
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ShaderApplyReport:
     """MaterialShader 適用結果サマリー。"""
 
@@ -471,6 +495,74 @@ class ShaderApplyReport:
     replaced_cells: int
     skipped_incompatible: int
     diagnostics: tuple[dict[str, Any], ...] = ()
+    warnings: tuple[MixingNotice, ...] = ()
+
+
+def inspect_shader_mixing(
+    shader: MaterialShader,
+    *,
+    block_index: BlockIndex | None = None,
+) -> tuple[MixingNotice, ...]:
+    """MaterialShader 全ルールの層グループ・銅酸化連鎖を全ペア検査し、混合不適合の警告一覧を返す。"""
+    from worldforge.ir.palette_resolver import validate_layer_group_mixing
+
+    index = representative_block_index() if block_index is None else block_index
+    notices: list[MixingNotice] = []
+    for rule in shader.rules:
+        layer_ids: list[str] = []
+        for group in (rule.base_layers, rule.damp_layers, rule.top_layers):
+            for bid, _ in group:
+                layer_ids.append(bid)
+        if len(layer_ids) >= 2:
+            report = validate_layer_group_mixing(
+                layer_ids,
+                index,
+                allow_fantasy=shader.allow_fantasy,
+            )
+            for pair in report.incompatible_pairs:
+                reasons_str = ", ".join(pair.reasons)
+                notices.append(
+                    MixingNotice(
+                        rule_name=rule.name,
+                        block_a=pair.block_a,
+                        block_b=pair.block_b,
+                        score=pair.score,
+                        reasons=pair.reasons,
+                        message=(
+                            f"ルール {rule.name!r} に混合不適合ペアが含まれています: "
+                            f"{pair.block_a} x {pair.block_b} (reasons={reasons_str})"
+                        ),
+                    )
+                )
+
+        if rule.copper_oxidation is not None:
+            seen_chains: set[tuple[str, str, str, str]] = set()
+            for tb in rule.target_blocks:
+                chain = copper_oxidation_chain(tb, waxed=rule.copper_oxidation.waxed)
+                if chain is None or chain in seen_chains:
+                    continue
+                seen_chains.add(chain)
+                ox_report = validate_layer_group_mixing(
+                    chain,
+                    index,
+                    allow_fantasy=shader.allow_fantasy,
+                )
+                for pair in ox_report.incompatible_pairs:
+                    reasons_str = ", ".join(pair.reasons)
+                    notices.append(
+                        MixingNotice(
+                            rule_name=rule.name,
+                            block_a=pair.block_a,
+                            block_b=pair.block_b,
+                            score=pair.score,
+                            reasons=pair.reasons,
+                            message=(
+                                f"ルール {rule.name!r} の銅酸化連鎖に混合不適合ペアが含まれています: "
+                                f"{pair.block_a} x {pair.block_b} (reasons={reasons_str})"
+                            ),
+                        )
+                    )
+    return tuple(notices)
 
 
 def shader_required_halo(shader: MaterialShader) -> int:
@@ -605,19 +697,26 @@ def apply_material_shader(
     ground_height: int | Mapping[tuple[int, int], int] | None = None,
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
+    warnings_out: list[MixingNotice] | None = None,
 ) -> ShaderApplyReport:
     """空間相関 MaterialShader を対象領域へ適用する。
 
     ``RegionTile`` 指定時は ``volume``（core + halo）の snapshot から環境勾配を評価し、
     ``core`` 内のセルのみを世界座標決定論で更新する（タイル分割ビット完全一致）。
     ``sourceId`` および ``CellAttributes`` は 100% 保持される。
+    明示カスタムシェーダに異加工度混合が含まれる場合も適用は遮断せず、
+    構造化警告（``MixingNotice``）を ``report.warnings`` および ``warnings_out`` へ返す。
     """
+    index = representative_block_index() if block_index is None else block_index
+    mixing_warnings = inspect_shader_mixing(shader, block_index=index)
+    if warnings_out is not None and mixing_warnings:
+        warnings_out.extend(mixing_warnings)
+
     tile, source_block_vol = _to_region_tile(target)
     volume = tile.volume
     if len(volume) == 0:
-        return ShaderApplyReport(0, 0, 0)
+        return ShaderApplyReport(0, 0, 0, warnings=mixing_warnings)
 
-    index = representative_block_index() if block_index is None else block_index
     bounds = volume.region
     core = tile.core
     world_bounds = tile.world_bounds or bounds
@@ -824,6 +923,7 @@ def apply_material_shader(
         replaced_cells=len(updates),
         skipped_incompatible=skipped_incompatible,
         diagnostics=tuple(diagnostics),
+        warnings=mixing_warnings,
     )
 
 
@@ -848,6 +948,8 @@ def load_building_shader_preset(
     name: str,
     *,
     path: Path | str | None = None,
+    validate_mixing: bool = True,
+    block_index: BlockIndex | None = None,
 ) -> tuple[MaterialShader, dict[str, Any]]:
     """指定名の建築プリセットから ``(MaterialShader, weathering_config)`` を返す。"""
     presets = load_building_presets(path)
@@ -857,5 +959,12 @@ def load_building_shader_preset(
         )
     entry = presets[name]
     shader = MaterialShader.from_dict(entry["shader"])
+    if validate_mixing:
+        notices = inspect_shader_mixing(shader, block_index=block_index)
+        if notices:
+            detail = "; ".join(n.message for n in notices)
+            raise WorldForgeError(
+                f"建築プリセット {name!r} に混合不適合な層定義が含まれています: {detail}"
+            )
     weathering = dict(entry.get("weathering", {}))
     return shader, weathering

@@ -3,7 +3,7 @@
   "description": "WorldForge 建築マテリアルシェーダおよび風化プリセット定義（非 Mojang 数値・ID 定義のみ）",
   "presets": {
     "medieval_stone": {
-      "description": "中世石造建築向け（石レンガ・丸石・安山岩の低周波クラスタ混色＋基礎湿気暗色化）",
+      "description": "中世石造建築向け（同加工度の石レンガ系・粗石系を分離した低周波クラスタ混色＋基礎湿気苔化）",
       "shader": {
         "name": "medieval_stone",
         "noise": {
@@ -14,22 +14,45 @@
         },
         "rules": [
           {
-            "name": "stone_masonry",
+            "name": "stone_brick_masonry",
             "target_blocks": [
               "minecraft:stone_bricks",
-              "minecraft:cobblestone",
-              "minecraft:stone"
+              "minecraft:cracked_stone_bricks",
+              "minecraft:mossy_stone_bricks"
             ],
             "base_layers": [
-              ["minecraft:cobblestone", 0.20],
-              ["minecraft:andesite", 0.18],
-              ["minecraft:stone_bricks", 0.44],
-              ["minecraft:stone", 0.18]
+              ["minecraft:cracked_stone_bricks", 0.28],
+              ["minecraft:stone_bricks", 0.54],
+              ["minecraft:mossy_stone_bricks", 0.18]
             ],
             "damp_layers": [
-              ["minecraft:mossy_cobblestone", 0.45],
-              ["minecraft:mossy_stone_bricks", 0.40],
-              ["minecraft:cobblestone", 0.15]
+              ["minecraft:mossy_stone_bricks", 0.72],
+              ["minecraft:cracked_stone_bricks", 0.18],
+              ["minecraft:stone_bricks", 0.10]
+            ],
+            "ground_damp_weight": 0.65,
+            "ground_damp_height": 3,
+            "water_weight": 0.75,
+            "water_radius": 4,
+            "height_gradient_weight": 0.25,
+            "match_family_shapes": true
+          },
+          {
+            "name": "rough_stone_masonry",
+            "target_blocks": [
+              "minecraft:cobblestone",
+              "minecraft:stone",
+              "minecraft:andesite"
+            ],
+            "base_layers": [
+              ["minecraft:cobblestone", 0.42],
+              ["minecraft:andesite", 0.30],
+              ["minecraft:stone", 0.28]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_cobblestone", 0.65],
+              ["minecraft:cobblestone", 0.25],
+              ["minecraft:stone", 0.10]
             ],
             "ground_damp_weight": 0.65,
             "ground_damp_height": 3,
@@ -79,9 +102,8 @@
             "name": "timber_planks",
             "target_blocks": ["minecraft:oak_planks"],
             "base_layers": [
-              ["minecraft:spruce_planks", 0.25],
-              ["minecraft:oak_planks", 0.60],
-              ["minecraft:birch_planks", 0.15]
+              ["minecraft:spruce_planks", 0.30],
+              ["minecraft:oak_planks", 0.70]
             ],
             "ground_damp_weight": 0.45,
             "ground_damp_height": 2,
@@ -89,16 +111,34 @@
             "match_family_shapes": true
           },
           {
-            "name": "timber_foundation",
-            "target_blocks": ["minecraft:stone_bricks", "minecraft:cobblestone"],
+            "name": "timber_foundation_brick",
+            "target_blocks": ["minecraft:stone_bricks"],
             "base_layers": [
-              ["minecraft:cobblestone", 0.35],
-              ["minecraft:stone_bricks", 0.45],
-              ["minecraft:andesite", 0.20]
+              ["minecraft:cracked_stone_bricks", 0.26],
+              ["minecraft:stone_bricks", 0.58],
+              ["minecraft:mossy_stone_bricks", 0.16]
             ],
             "damp_layers": [
-              ["minecraft:mossy_cobblestone", 0.55],
-              ["minecraft:mossy_stone_bricks", 0.45]
+              ["minecraft:mossy_stone_bricks", 0.75],
+              ["minecraft:cracked_stone_bricks", 0.25]
+            ],
+            "ground_damp_weight": 0.60,
+            "ground_damp_height": 2,
+            "water_weight": 0.65,
+            "water_radius": 3,
+            "match_family_shapes": true
+          },
+          {
+            "name": "timber_foundation_rough",
+            "target_blocks": ["minecraft:cobblestone", "minecraft:andesite", "minecraft:stone"],
+            "base_layers": [
+              ["minecraft:cobblestone", 0.45],
+              ["minecraft:andesite", 0.30],
+              ["minecraft:stone", 0.25]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_cobblestone", 0.75],
+              ["minecraft:cobblestone", 0.25]
             ],
             "ground_damp_weight": 0.60,
             "ground_damp_height": 2,
@@ -205,9 +245,8 @@
             "name": "shikkui_plaster",
             "target_blocks": ["minecraft:white_concrete", "minecraft:white_terracotta"],
             "base_layers": [
-              ["minecraft:calcite", 0.24],
-              ["minecraft:white_concrete", 0.56],
-              ["minecraft:white_terracotta", 0.20]
+              ["minecraft:white_concrete", 0.70],
+              ["minecraft:white_terracotta", 0.30]
             ],
             "ground_damp_weight": 0.30,
             "ground_damp_height": 2,
@@ -252,7 +291,7 @@
       }
     },
     "ancient_castle_weathering": {
-      "description": "古城・遺跡向け（深層岩/石レンガの重厚クラスタ＋高経年苔・ひび・連続垂下ツタ）",
+      "description": "古城・遺跡向け（同加工度石レンガ・深層岩レンガ・粗石基壇の分離クラスタ＋高経年苔・ひび・連続垂下ツタ）",
       "shader": {
         "name": "ancient_castle_weathering",
         "noise": {
@@ -263,17 +302,66 @@
         },
         "rules": [
           {
-            "name": "castle_keep_wall",
-            "target_blocks": ["minecraft:stone_bricks", "minecraft:deepslate_bricks"],
+            "name": "castle_stone_brick_wall",
+            "target_blocks": [
+              "minecraft:stone_bricks",
+              "minecraft:cracked_stone_bricks",
+              "minecraft:mossy_stone_bricks"
+            ],
             "base_layers": [
-              ["minecraft:deepslate_bricks", 0.22],
-              ["minecraft:cobblestone", 0.24],
-              ["minecraft:stone_bricks", 0.36],
-              ["minecraft:andesite", 0.18]
+              ["minecraft:cracked_stone_bricks", 0.34],
+              ["minecraft:stone_bricks", 0.44],
+              ["minecraft:mossy_stone_bricks", 0.22]
             ],
             "damp_layers": [
-              ["minecraft:mossy_stone_bricks", 0.50],
-              ["minecraft:mossy_cobblestone", 0.50]
+              ["minecraft:mossy_stone_bricks", 0.72],
+              ["minecraft:cracked_stone_bricks", 0.28]
+            ],
+            "ground_damp_weight": 0.75,
+            "ground_damp_height": 4,
+            "water_weight": 0.80,
+            "water_radius": 5,
+            "height_gradient_weight": 0.30,
+            "match_family_shapes": true
+          },
+          {
+            "name": "castle_deepslate_brick_wall",
+            "target_blocks": [
+              "minecraft:deepslate_bricks",
+              "minecraft:cracked_deepslate_bricks",
+              "minecraft:deepslate_tiles"
+            ],
+            "base_layers": [
+              ["minecraft:deepslate_bricks", 0.50],
+              ["minecraft:cracked_deepslate_bricks", 0.28],
+              ["minecraft:deepslate_tiles", 0.22]
+            ],
+            "damp_layers": [
+              ["minecraft:deepslate_tiles", 0.55],
+              ["minecraft:cracked_deepslate_bricks", 0.45]
+            ],
+            "ground_damp_weight": 0.75,
+            "ground_damp_height": 4,
+            "water_weight": 0.80,
+            "water_radius": 5,
+            "height_gradient_weight": 0.30,
+            "match_family_shapes": true
+          },
+          {
+            "name": "castle_rough_foundation",
+            "target_blocks": [
+              "minecraft:cobblestone",
+              "minecraft:stone",
+              "minecraft:andesite"
+            ],
+            "base_layers": [
+              ["minecraft:cobblestone", 0.44],
+              ["minecraft:andesite", 0.30],
+              ["minecraft:stone", 0.26]
+            ],
+            "damp_layers": [
+              ["minecraft:mossy_cobblestone", 0.75],
+              ["minecraft:cobblestone", 0.25]
             ],
             "ground_damp_weight": 0.75,
             "ground_damp_height": 4,

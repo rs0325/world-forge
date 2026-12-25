@@ -1,0 +1,1465 @@
+"""マテリアルパレット自動解決（代替適性・混合適性の分離と動的 MaterialShader 合成）。
+
+- 代替適性（S_sub）: 既存 ``BlockIndex.select()``（9 属性＋動的重み付け）を直接利用し再実装しない。
+- 混合適性（S_mix）: 異加工度・極端明度差・異材質をハード遮断し、粗さ・模様サイズ・
+  境界目立ち差・方向性差・規則性差を連続減点で評価する（MC 26.4.1 実測数値テーブルで校正）。
+- 全ペア検査: 主材質との 1 対多だけでなく、通常層・変化層・湿潤層・上面層の全ペアを検査する。
+- MaterialPaletteResolver: 主材質・変化材質・装飾材質を一括最適化し、
+  解決済みパレットから動的 ``MaterialShader`` を自動合成する。
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+from worldforge.blockdata.classification import (
+    _material,
+    _shape_and_base,
+    copper_oxidation_chain,
+    extract_semantic_attributes,
+)
+from worldforge.blockdata.index import (
+    MATERIAL_SIMILARITY,
+    BlockIndex,
+    BlockRecordV3,
+    BlockSelectionQuery,
+    HardConstraints,
+    ScoredBlockCandidate,
+    SoftConstraints,
+    representative_block_index,
+)
+from worldforge.blockdata.texture_metrics import (
+    THEME_NAMES,
+    load_bundled_visual_attributes,
+)
+from worldforge.ir.shaders import (
+    CopperOxidationRule,
+    MaterialLayerRule,
+    MaterialShader,
+    derive_shape_variant_id,
+    is_block_excluded,
+    normalize_block_id,
+)
+from worldforge.model.errors import WorldForgeError
+
+__all__ = [
+    "DEFAULT_MIN_MIXING_SCORE",
+    "MAX_LIGHTNESS_DIFF",
+    "MAX_PROCESSING_LEVEL_DIFF",
+    "MIN_MATERIAL_PROXIMITY",
+    "LayerGroupMixingReport",
+    "MaterialPaletteResolver",
+    "MixingCompatibilityResult",
+    "PaletteIntent",
+    "PaletteResolutionError",
+    "ResolvedDecorPalette",
+    "ResolvedPalette",
+    "ResolvedSlot",
+    "SlotIntent",
+    "compute_mixing_compatibility",
+    "resolve_material_palette",
+    "validate_layer_group_mixing",
+]
+
+
+class PaletteResolutionError(WorldForgeError, ValueError):
+    """マテリアルパレット解決時に必須条件（派生形状等）を満たせない場合のエラー。"""
+
+# MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート閾値
+MAX_PROCESSING_LEVEL_DIFF: float = 0.28
+MAX_LIGHTNESS_DIFF: float = 0.165
+MIN_MATERIAL_PROXIMITY: float = 0.45
+DEFAULT_MIN_MIXING_SCORE: float = 0.45
+
+# 建築スタイル名から BlockData 9 属性の正規テーマ名への対応
+_THEME_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "medieval_cottage": "medieval",
+        "compound_cottage": "medieval",
+        "stone_keep": "medieval",
+        "grand_hall": "classical",
+        "japanese_hall": "rustic",
+        "irimoya_manor": "rustic",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _VisualProfile:
+    """混合適性・パレット評価で参照するブロック視覚プロファイル。"""
+
+    block_id: str
+    material: str
+    sub_material: str | None
+    texture: str
+    degradation_kind: str
+    degradation_stage: str
+    processing_level: float
+    pattern_regularity: float
+    surface_roughness: float
+    pattern_scale: float
+    directionality_kind: str
+    directionality_strength: float
+    visual_complexity: float
+    metallic_gloss: float
+    border_prominence: float
+    side_oklab: tuple[float, float, float] | None
+    oxidation_waxed_chain: tuple[str, str, str, str] | None
+    theme_affinity: Mapping[str, float]
+
+
+def _profile_from_record(rec: BlockRecordV3) -> _VisualProfile:
+    return _VisualProfile(
+        block_id=rec.block_id,
+        material=rec.material,
+        sub_material=rec.sub_material,
+        texture=rec.texture,
+        degradation_kind=rec.degradation_kind,
+        degradation_stage=rec.degradation_stage,
+        processing_level=rec.processing_level,
+        pattern_regularity=rec.pattern_regularity,
+        surface_roughness=rec.surface_roughness,
+        pattern_scale=rec.pattern_scale,
+        directionality_kind=rec.directionality_kind,
+        directionality_strength=rec.directionality_strength,
+        visual_complexity=rec.visual_complexity,
+        metallic_gloss=rec.metallic_gloss,
+        border_prominence=rec.border_prominence,
+        side_oklab=rec.face_oklab.get("side"),
+        oxidation_waxed_chain=rec.oxidation_waxed_chain,
+        theme_affinity=rec.theme_affinity,
+    )
+
+
+def _resolve_visual_profile(block_id: str, index: BlockIndex) -> _VisualProfile | None:
+    """BlockIndex 優先・同梱 26.4.1 数値テーブル補完で視覚プロファイルを取得する。"""
+    norm_id = normalize_block_id(block_id)
+    rec = index.get(norm_id)
+    if rec is not None:
+        return _profile_from_record(rec)
+
+    _, bundled = load_bundled_visual_attributes(index.version)
+    entry = bundled.get(norm_id)
+    if entry is None:
+        return None
+
+    path = norm_id.partition(":")[2]
+    shape, _ = _shape_and_base(path)
+    mat = _material(path, set())
+    sem = extract_semantic_attributes(
+        norm_id,
+        {"material": mat, "shape": shape},
+        minecraft_version=index.version,
+    )
+    deg = sem.get("degradation", {})
+    dir_raw = entry["directionality"]
+    return _VisualProfile(
+        block_id=norm_id,
+        material=mat,
+        sub_material=sem.get("subMaterial"),
+        texture=str(sem.get("texture", "other")),
+        degradation_kind=str(deg.get("kind", "none")),
+        degradation_stage=str(deg.get("stage", "clean")),
+        processing_level=float(entry["processingLevel"]),
+        pattern_regularity=float(entry["patternRegularity"]),
+        surface_roughness=float(entry["surfaceRoughness"]),
+        pattern_scale=float(entry["patternScale"]),
+        directionality_kind=str(dir_raw["kind"]),
+        directionality_strength=float(dir_raw["strength"]),
+        visual_complexity=float(entry["visualComplexity"]),
+        metallic_gloss=float(entry["metallicGloss"]),
+        border_prominence=float(entry["borderProminence"]),
+        side_oklab=None,
+        oxidation_waxed_chain=copper_oxidation_chain(norm_id, waxed=True),
+        theme_affinity=MappingProxyType(dict(entry["themeAffinity"])),
+    )
+
+
+def _material_prox(mat_a: str, mat_b: str) -> float:
+    if mat_a == mat_b:
+        return 1.0
+    return float(MATERIAL_SIMILARITY.get((mat_a, mat_b), 0.10))
+
+
+def _directionality_penalty(pa: _VisualProfile, pb: _VisualProfile) -> float:
+    ka, kb = pa.directionality_kind, pb.directionality_kind
+    sa, sb = pa.directionality_strength, pb.directionality_strength
+    if ka == kb:
+        return 0.0
+    if ka == "isotropic":
+        return 0.08 * sb
+    if kb == "isotropic":
+        return 0.08 * sa
+    if "grid" in (ka, kb):
+        return 0.06 * min(sa, sb)
+    return 0.16 * max(sa, sb)
+
+
+@dataclass(frozen=True, slots=True)
+class MixingCompatibilityResult:
+    """2 ブロック間の面内混合適性評価結果。"""
+
+    block_a: str
+    block_b: str
+    compatible: bool
+    score: float
+    reasons: tuple[str, ...] = ()
+    processing_diff: float | None = None
+    lightness_diff: float | None = None
+    penalties: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "blockA": self.block_a,
+            "blockB": self.block_b,
+            "compatible": self.compatible,
+            "score": self.score,
+            "reasons": list(self.reasons),
+            "processingDiff": self.processing_diff,
+            "lightnessDiff": self.lightness_diff,
+            "penalties": dict(self.penalties),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class LayerGroupMixingReport:
+    """層グループ内の全採用候補ペアワイズ混合適性レポート。"""
+
+    block_ids: tuple[str, ...]
+    compatible: bool
+    min_score: float
+    mean_score: float
+    pair_results: tuple[MixingCompatibilityResult, ...]
+    incompatible_pairs: tuple[MixingCompatibilityResult, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "blockIds": list(self.block_ids),
+            "compatible": self.compatible,
+            "minScore": self.min_score,
+            "meanScore": self.mean_score,
+            "pairCount": len(self.pair_results),
+            "incompatiblePairs": [p.to_dict() for p in self.incompatible_pairs],
+        }
+
+
+def compute_mixing_compatibility(
+    block_a: str,
+    block_b: str,
+    index: BlockIndex | None = None,
+    *,
+    min_score: float = DEFAULT_MIN_MIXING_SCORE,
+    allow_fantasy: bool = False,
+) -> MixingCompatibilityResult:
+    """2 ブロックを同一面内へ混色できるか（混合適性）を評価する。
+
+    異加工度（``|ΔprocessingLevel| > 0.28``）、極端な明度差（``|ΔL| > 0.165``）、
+    異材質（``material_proximity < 0.45``）、除外対象ブロックはハード遮断し、
+    それ以外は粗さ・模様サイズ・境界目立ち差・方向性差・規則性差を連続減点で評価する。
+    """
+    idx = representative_block_index() if index is None else index
+    id_a = normalize_block_id(block_a)
+    id_b = normalize_block_id(block_b)
+
+    if is_block_excluded(id_a, block_index=idx, allow_fantasy=allow_fantasy) or is_block_excluded(
+        id_b, block_index=idx, allow_fantasy=allow_fantasy
+    ):
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=("excluded_block",),
+        )
+
+    pa = _resolve_visual_profile(id_a, idx)
+    pb = _resolve_visual_profile(id_b, idx)
+    if pa is None or pb is None:
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=("unknown_block",),
+        )
+
+    if id_a == id_b:
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=True,
+            score=1.0,
+            reasons=(),
+            processing_diff=0.0,
+            lightness_diff=0.0,
+        )
+
+    mat_prox = _material_prox(pa.material, pb.material)
+    proc_diff = round(abs(pa.processing_level - pb.processing_level), 6)
+    if pa.side_oklab is None or pb.side_oklab is None:
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=("unknown_color",),
+            processing_diff=proc_diff,
+            lightness_diff=None,
+        )
+
+    light_diff = round(abs(pa.side_oklab[0] - pb.side_oklab[0]), 6)
+
+    hard_reasons: list[str] = []
+    if mat_prox < MIN_MATERIAL_PROXIMITY:
+        hard_reasons.append("material_mismatch")
+    if proc_diff > MAX_PROCESSING_LEVEL_DIFF:
+        hard_reasons.append("processing_level_mismatch")
+    if light_diff > MAX_LIGHTNESS_DIFF:
+        hard_reasons.append("lightness_mismatch")
+
+    if hard_reasons:
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=tuple(hard_reasons),
+            processing_diff=proc_diff,
+            lightness_diff=light_diff,
+        )
+
+    penalties: dict[str, float] = {
+        "processing_level": round((proc_diff / MAX_PROCESSING_LEVEL_DIFF) * 0.18, 6),
+        "lightness": round((light_diff / MAX_LIGHTNESS_DIFF) * 0.18, 6),
+        "roughness": round(abs(pa.surface_roughness - pb.surface_roughness) * 0.16, 6),
+        "pattern_scale": round(abs(pa.pattern_scale - pb.pattern_scale) * 0.12, 6),
+        "border_prominence": round(abs(pa.border_prominence - pb.border_prominence) * 0.14, 6),
+        "pattern_regularity": round(abs(pa.pattern_regularity - pb.pattern_regularity) * 0.10, 6),
+        "directionality": round(_directionality_penalty(pa, pb), 6),
+        "material": round((1.0 - mat_prox) * 0.12, 6),
+    }
+
+    score = round(max(0.0, min(1.0, 1.0 - sum(penalties.values()))), 6)
+    compatible = score >= min_score
+    reasons = () if compatible else ("low_mixing_score",)
+
+    return MixingCompatibilityResult(
+        block_a=id_a,
+        block_b=id_b,
+        compatible=compatible,
+        score=score,
+        reasons=reasons,
+        processing_diff=proc_diff,
+        lightness_diff=light_diff,
+        penalties=MappingProxyType(penalties),
+    )
+
+
+def validate_layer_group_mixing(
+    block_ids: Sequence[str],
+    index: BlockIndex | None = None,
+    *,
+    min_score: float = DEFAULT_MIN_MIXING_SCORE,
+    allow_fantasy: bool = False,
+) -> LayerGroupMixingReport:
+    """通常層・変化層・湿潤層・上面層など採用候補同士の全ペアを混合適性検査する。"""
+    idx = representative_block_index() if index is None else index
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in block_ids:
+        norm = normalize_block_id(raw_id)
+        if norm not in seen:
+            seen.add(norm)
+            unique_ids.append(norm)
+
+    if len(unique_ids) < 2:
+        return LayerGroupMixingReport(
+            block_ids=tuple(unique_ids),
+            compatible=True,
+            min_score=1.0,
+            mean_score=1.0,
+            pair_results=(),
+            incompatible_pairs=(),
+        )
+
+    pairs: list[MixingCompatibilityResult] = []
+    incompatible: list[MixingCompatibilityResult] = []
+    for i in range(len(unique_ids)):
+        for j in range(i + 1, len(unique_ids)):
+            res = compute_mixing_compatibility(
+                unique_ids[i],
+                unique_ids[j],
+                idx,
+                min_score=min_score,
+                allow_fantasy=allow_fantasy,
+            )
+            pairs.append(res)
+            if not res.compatible:
+                incompatible.append(res)
+
+    scores = [p.score for p in pairs]
+    return LayerGroupMixingReport(
+        block_ids=tuple(unique_ids),
+        compatible=len(incompatible) == 0,
+        min_score=round(min(scores), 6),
+        mean_score=round(sum(scores) / len(scores), 6),
+        pair_results=tuple(pairs),
+        incompatible_pairs=tuple(incompatible),
+    )
+
+
+# ---------------------------------------------------------------------------
+# MaterialPaletteResolver: Intent -> 主材質・変化材質・装飾材質 -> 動的 MaterialShader
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SlotIntent:
+    """個別部位（外壁・屋根・基礎・床・装飾）のマテリアル意図指定。"""
+
+    color: str | None = None
+    oklab: tuple[float, float, float] | None = None
+    material: str | None = None
+    sub_material: str | None = None
+    texture: str | None = None
+    processing_level: float | None = None
+    roughness: float | None = None
+    regularity: float | None = None
+    degradation: str | None = None
+    fixed_block: str | None = None
+    required_family_shapes: tuple[str, ...] | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> SlotIntent:
+        if not data:
+            return cls()
+        raw_oklab = data.get("oklab")
+        oklab: tuple[float, float, float] | None = None
+        if raw_oklab is not None:
+            oklab = (float(raw_oklab[0]), float(raw_oklab[1]), float(raw_oklab[2]))
+        has_req = "required_family_shapes" in data or "requiredFamilyShapes" in data
+        req_shapes = data.get("required_family_shapes", data.get("requiredFamilyShapes"))
+        return cls(
+            color=str(data["color"]) if data.get("color") is not None else None,
+            oklab=oklab,
+            material=str(data["material"]) if data.get("material") is not None else None,
+            sub_material=(
+                str(data.get("sub_material", data.get("subMaterial")))
+                if (data.get("sub_material") is not None or data.get("subMaterial") is not None)
+                else None
+            ),
+            texture=str(data["texture"]) if data.get("texture") is not None else None,
+            processing_level=(
+                float(data.get("processing_level", data.get("processingLevel")))
+                if (data.get("processing_level") is not None or data.get("processingLevel") is not None)
+                else None
+            ),
+            roughness=float(data["roughness"]) if data.get("roughness") is not None else None,
+            regularity=float(data["regularity"]) if data.get("regularity") is not None else None,
+            degradation=str(data["degradation"]) if data.get("degradation") is not None else None,
+            fixed_block=(
+                str(data.get("fixed_block", data.get("fixedBlock")))
+                if (data.get("fixed_block") is not None or data.get("fixedBlock") is not None)
+                else None
+            ),
+            required_family_shapes=(
+                tuple(str(s) for s in req_shapes)
+                if (has_req and req_shapes is not None)
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PaletteIntent:
+    """建築全体のマテリアルパレット解決意図。"""
+
+    theme: str = "medieval"
+    weathering: float = 0.30
+    allow_fantasy: bool = False
+    wall: SlotIntent = field(default_factory=SlotIntent)
+    roof: SlotIntent = field(default_factory=SlotIntent)
+    foundation: SlotIntent = field(default_factory=SlotIntent)
+    floor: SlotIntent = field(default_factory=SlotIntent)
+    decor: SlotIntent = field(default_factory=SlotIntent)
+    max_variations: int = 2
+    wavelength: float = 10.0
+    seed_offset: int = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.weathering) or not (0.0 <= self.weathering <= 1.0):
+            raise WorldForgeError(f"weathering は 0..1 である必要があります: {self.weathering}")
+        if self.max_variations < 0:
+            raise WorldForgeError(f"max_variations は 0 以上である必要があります: {self.max_variations}")
+        if not (6.0 <= self.wavelength <= 14.0):
+            raise WorldForgeError(f"wavelength は 6..14 である必要があります: {self.wavelength}")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PaletteIntent:
+        return cls(
+            theme=str(data.get("theme", "medieval")),
+            weathering=float(data.get("weathering", 0.30)),
+            allow_fantasy=bool(data.get("allow_fantasy", data.get("allowFantasy", False))),
+            wall=SlotIntent.from_dict(data.get("wall")),
+            roof=SlotIntent.from_dict(data.get("roof")),
+            foundation=SlotIntent.from_dict(data.get("foundation")),
+            floor=SlotIntent.from_dict(data.get("floor")),
+            decor=SlotIntent.from_dict(data.get("decor")),
+            max_variations=int(data.get("max_variations", data.get("maxVariations", 2))),
+            wavelength=float(data.get("wavelength", 10.0)),
+            seed_offset=int(data.get("seed_offset", data.get("seedOffset", 0))),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedSlot:
+    """1 部位（外壁・屋根・基礎・床）の解決済み主材質＋変化材質＋環境層。"""
+
+    slot: str
+    primary: str
+    variations: tuple[str, ...]
+    damp_layers: tuple[str, ...]
+    top_layers: tuple[str, ...]
+    family_variants: Mapping[str, str]
+    mixing_report: LayerGroupMixingReport
+    copper_oxidation_enabled: bool = False
+
+    @property
+    def all_layer_blocks(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for bid in (self.primary, *self.variations, *self.damp_layers, *self.top_layers):
+            if bid not in seen:
+                seen.append(bid)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "primary": self.primary,
+            "variations": list(self.variations),
+            "dampLayers": list(self.damp_layers),
+            "topLayers": list(self.top_layers),
+            "familyVariants": dict(self.family_variants),
+            "mixingReport": self.mixing_report.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedDecorPalette:
+    """装飾・トリム部位の解決済みパレット。"""
+
+    pillar: str
+    beam: str
+    trim: str
+    trim_stairs: str
+    trim_slab: str
+    corbel_stairs: str
+    door: str
+    accent: str
+    contrast_score: float
+    processing_advantage: float
+    theme_score: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pillar": self.pillar,
+            "beam": self.beam,
+            "trim": self.trim,
+            "trimStairs": self.trim_stairs,
+            "trimSlab": self.trim_slab,
+            "corbelStairs": self.corbel_stairs,
+            "door": self.door,
+            "accent": self.accent,
+            "contrastScore": self.contrast_score,
+            "processingAdvantage": self.processing_advantage,
+            "themeScore": self.theme_score,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPalette:
+    """建築全体の解決済みパレットと動的 MaterialShader 生成器。"""
+
+    theme: str
+    weathering: float
+    allow_fantasy: bool
+    wavelength: float
+    seed_offset: int
+    wall: ResolvedSlot
+    roof: ResolvedSlot
+    foundation: ResolvedSlot
+    floor: ResolvedSlot
+    decor: ResolvedDecorPalette
+    roles: Mapping[str, str]
+
+    def to_material_shader(
+        self,
+        *,
+        name: str | None = None,
+        wavelength: float | None = None,
+        use_target_roles: bool = False,
+    ) -> MaterialShader:
+        """解決済みパレットから論理ロール・主材質・変化材質連動の MaterialShader を動的合成する。"""
+        shader_name = name or f"palette_{self.theme}"
+        eff_wavelength = self.wavelength if wavelength is None else float(wavelength)
+
+        slot_role_map: dict[str, tuple[str, ...]] = {
+            "wall": ("wall", "gable_wall"),
+            "foundation": ("foundation", "plinth"),
+            "roof": ("roof", "roof_stairs", "roof_backing", "roof_slab"),
+            "floor": ("floor",),
+        }
+
+        ordered_slots = (self.wall, self.foundation, self.roof, self.floor)
+        primary_counts: dict[str, int] = {}
+        for s in ordered_slots:
+            primary_counts[s.primary] = primary_counts.get(s.primary, 0) + 1
+
+        rules: list[MaterialLayerRule] = []
+        for resolved_slot in ordered_slots:
+            # 同一主材質が複数部位に跨る場合は target_roles で区別し、部位別の湿潤・上面設定を保持する
+            needs_role_scope = use_target_roles or primary_counts[resolved_slot.primary] > 1
+            target_roles = slot_role_map[resolved_slot.slot] if needs_role_scope else ()
+            if resolved_slot.copper_oxidation_enabled:
+                rules.append(
+                    MaterialLayerRule(
+                        name=f"{resolved_slot.slot}_copper_patina",
+                        target_blocks=(resolved_slot.primary,),
+                        target_roles=target_roles,
+                        match_family_shapes=True,
+                        copper_oxidation=CopperOxidationRule(
+                            intensity=max(0.15, min(0.85, 0.25 + 0.55 * self.weathering)),
+                            waxed=True,
+                            top_exposure_boost=0.22 if resolved_slot.slot == "roof" else 0.12,
+                            water_boost=0.25,
+                            water_radius=4,
+                            height_boost=0.10,
+                            noise_weight=0.40,
+                        ),
+                    )
+                )
+                continue
+
+            base_layers = _build_base_weights(resolved_slot.primary, resolved_slot.variations, self.weathering)
+            damp_layers = _build_secondary_weights(resolved_slot.damp_layers, resolved_slot.primary)
+            top_layers = _build_secondary_weights(resolved_slot.top_layers, resolved_slot.primary)
+
+            ground_damp_w = 0.0
+            ground_damp_h = 0
+            water_w = 0.0
+            water_r = 0
+            if damp_layers and self.weathering > 0.0:
+                if resolved_slot.slot == "foundation":
+                    ground_damp_w = round(min(0.80, 0.35 + 0.45 * self.weathering), 4)
+                    ground_damp_h = 2
+                    water_w = round(min(0.85, 0.40 + 0.40 * self.weathering), 4)
+                    water_r = 4
+                elif resolved_slot.slot == "wall":
+                    ground_damp_w = round(min(0.75, 0.25 + 0.45 * self.weathering), 4)
+                    ground_damp_h = 3
+                    water_w = round(min(0.80, 0.30 + 0.45 * self.weathering), 4)
+                    water_r = 4
+
+            top_w = (
+                round(min(0.55, 0.15 + 0.35 * self.weathering), 4)
+                if (top_layers and self.weathering > 0.0)
+                else 0.0
+            )
+            height_w = 0.22 if resolved_slot.slot == "wall" else 0.10
+
+            rules.append(
+                MaterialLayerRule(
+                    name=f"{resolved_slot.slot}_material",
+                    target_blocks=(resolved_slot.primary,),
+                    target_roles=target_roles,
+                    base_layers=base_layers,
+                    damp_layers=damp_layers,
+                    top_layers=top_layers,
+                    ground_damp_weight=ground_damp_w,
+                    ground_damp_height=ground_damp_h,
+                    water_weight=water_w,
+                    water_radius=water_r,
+                    top_exposure_weight=top_w,
+                    height_gradient_weight=height_w,
+                    match_family_shapes=True,
+                )
+            )
+
+        return MaterialShader(
+            name=shader_name,
+            rules=tuple(rules),
+            wavelength=eff_wavelength,
+            allow_fantasy=self.allow_fantasy,
+            seed_offset=self.seed_offset,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "theme": self.theme,
+            "weathering": self.weathering,
+            "wall": self.wall.to_dict(),
+            "roof": self.roof.to_dict(),
+            "foundation": self.foundation.to_dict(),
+            "floor": self.floor.to_dict(),
+            "decor": self.decor.to_dict(),
+            "roles": dict(self.roles),
+        }
+
+
+def _build_base_weights(
+    primary: str,
+    variations: tuple[str, ...],
+    weathering: float,
+) -> tuple[tuple[str, float], ...]:
+    if not variations:
+        return ((primary, 1.0),)
+    var_total = min(0.48, 0.22 + 0.26 * weathering)
+    primary_w = round(1.0 - var_total, 4)
+    # 変化材質は優先順に緩やかな減衰重みを付与
+    raw_weights = [1.0 / (idx + 1.0) for idx in range(len(variations))]
+    raw_sum = sum(raw_weights)
+    layers: list[tuple[str, float]] = [(primary, primary_w)]
+    for bid, rw in zip(variations, raw_weights, strict=True):
+        layers.append((bid, round(var_total * (rw / raw_sum), 4)))
+    return tuple(layers)
+
+
+def _build_secondary_weights(
+    secondary: tuple[str, ...],
+    primary: str,
+) -> tuple[tuple[str, float], ...]:
+    if not secondary:
+        return ()
+    if len(secondary) == 1:
+        return ((secondary[0], 0.72), (primary, 0.28))
+    raw_weights = [1.0 / (idx + 1.0) for idx in range(len(secondary))]
+    raw_sum = sum(raw_weights)
+    return tuple(
+        (bid, round(0.85 * (rw / raw_sum), 4)) for bid, rw in zip(secondary, raw_weights, strict=True)
+    ) + ((primary, 0.15),)
+
+
+# テーマ別の既定 SoftConstraints 雛形（BlockIndex.select へ渡す意図）
+_THEME_SLOT_DEFAULTS: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingProxyType(
+    {
+        "medieval": MappingProxyType(
+            {
+                "wall": {"material": "stone", "target_color": "gray", "texture": "brick", "processing_level": 0.78},
+                "roof": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "foundation": {"material": "stone", "texture": "cobbled", "processing_level": 0.22},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "wood", "processing_level": 0.65},
+            }
+        ),
+        "gothic": MappingProxyType(
+            {
+                "wall": {"material": "stone", "sub_material": "deepslate", "texture": "brick", "processing_level": 0.80},
+                "roof": {"material": "stone", "sub_material": "blackstone", "texture": "brick", "processing_level": 0.78},
+                "foundation": {"material": "stone", "sub_material": "deepslate", "texture": "cobbled", "processing_level": 0.25},
+                "floor": {"material": "stone", "sub_material": "deepslate", "texture": "tile", "processing_level": 0.78},
+                "decor": {"material": "stone", "processing_level": 0.85},
+            }
+        ),
+        "modern": MappingProxyType(
+            {
+                "wall": {"material": "concrete", "target_color": "white", "processing_level": 0.60, "roughness": 0.08},
+                "roof": {"material": "stone", "texture": "brick", "processing_level": 0.80},
+                "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.78},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "stone", "processing_level": 0.85},
+            }
+        ),
+        "rustic": MappingProxyType(
+            {
+                "wall": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "roof": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "foundation": {"material": "stone", "texture": "cobbled", "processing_level": 0.22},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "wood", "processing_level": 0.65},
+            }
+        ),
+        "classical": MappingProxyType(
+            {
+                "wall": {"material": "mineral", "target_color": "white", "processing_level": 0.90},
+                "roof": {"material": "brick", "texture": "brick", "processing_level": 0.78},
+                "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.80},
+                "floor": {"material": "stone", "texture": "brick", "processing_level": 0.78},
+                "decor": {"material": "stone", "processing_level": 0.85},
+            }
+        ),
+        "industrial": MappingProxyType(
+            {
+                "wall": {"material": "brick", "texture": "brick", "processing_level": 0.78},
+                "roof": {"material": "metal", "sub_material": "copper", "processing_level": 0.75},
+                "foundation": {"material": "stone", "sub_material": "deepslate", "texture": "brick", "processing_level": 0.80},
+                "floor": {"material": "stone", "texture": "brick", "processing_level": 0.78},
+                "decor": {"material": "metal", "processing_level": 0.75},
+            }
+        ),
+        "organic": MappingProxyType(
+            {
+                "wall": {"material": "stone", "texture": "cobbled", "processing_level": 0.20},
+                "roof": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "foundation": {"material": "stone", "texture": "rough", "processing_level": 0.10},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "wood", "processing_level": 0.62},
+            }
+        ),
+        "coastal": MappingProxyType(
+            {
+                "wall": {"material": "concrete", "target_color": "white", "processing_level": 0.60},
+                "roof": {"material": "metal", "sub_material": "copper", "degradation": "weathered", "processing_level": 0.76},
+                "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.78},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "wood", "processing_level": 0.62},
+            }
+        ),
+    }
+)
+
+
+def _normalize_theme(raw_theme: str) -> str:
+    key = raw_theme.strip().lower().replace("-", "_").replace(" ", "_")
+    key = _THEME_ALIASES.get(key, key)
+    if key in THEME_NAMES:
+        return key
+    raise WorldForgeError(
+        f"未対応のパレットテーマです: {raw_theme!r}（利用可能: {THEME_NAMES}）"
+    )
+
+
+def _oklab_chroma(lab: tuple[float, float, float] | None) -> float:
+    if lab is None:
+        return 0.0
+    return math.hypot(lab[1], lab[2])
+
+
+def _apply_color_arg(kwargs: dict[str, Any], slot_intent: SlotIntent) -> None:
+    if slot_intent.oklab is not None:
+        kwargs.pop("target_color", None)
+        kwargs.pop("target_hex", None)
+        kwargs["target_oklab"] = slot_intent.oklab
+    elif slot_intent.color is not None:
+        c = slot_intent.color.strip()
+        if c.startswith("#"):
+            kwargs.pop("target_color", None)
+            kwargs["target_hex"] = c
+        else:
+            kwargs.pop("target_hex", None)
+            kwargs["target_color"] = c
+
+
+class MaterialPaletteResolver:
+    """``BlockIndex.select()`` と混合適性評価を組み合わせた建築パレット自動解決器。"""
+
+    def __init__(
+        self,
+        index: BlockIndex | None = None,
+        *,
+        min_mixing_score: float = DEFAULT_MIN_MIXING_SCORE,
+    ) -> None:
+        self._index = representative_block_index() if index is None else index
+        self._min_mixing_score = float(min_mixing_score)
+
+    @property
+    def index(self) -> BlockIndex:
+        return self._index
+
+    def resolve(self, intent: PaletteIntent | Mapping[str, Any]) -> ResolvedPalette:
+        """``PaletteIntent`` から主材質・変化材質・装飾材質・論理ロールを一括最適化する。"""
+        parsed = intent if isinstance(intent, PaletteIntent) else PaletteIntent.from_dict(intent)
+        theme = _normalize_theme(parsed.theme)
+
+        wall = self._resolve_surface_slot("wall", parsed.wall, theme, parsed, default_req_shapes=())
+        roof = self._resolve_surface_slot(
+            "roof", parsed.roof, theme, parsed, default_req_shapes=("stairs", "slab")
+        )
+        foundation = self._resolve_surface_slot(
+            "foundation", parsed.foundation, theme, parsed, default_req_shapes=()
+        )
+        floor = self._resolve_surface_slot("floor", parsed.floor, theme, parsed, default_req_shapes=())
+        decor = self._resolve_decor(wall, roof, foundation, parsed.decor, theme, parsed)
+
+        roof_stairs = roof.family_variants.get("stairs", roof.primary)
+        roof_slab = roof.family_variants.get("slab", roof.primary)
+        foundation_slab = foundation.family_variants.get("slab", foundation.primary)
+
+        roles: dict[str, str] = {
+            "wall": wall.primary,
+            "gable_wall": wall.primary,
+            "foundation": foundation.primary,
+            "floor": floor.primary,
+            "roof": roof.primary,
+            "roof_stairs": roof_stairs,
+            "roof_backing": roof_stairs,
+            "roof_slab": roof_slab,
+            "roof_ridge_cap": roof_slab,
+            "roof_ridge_beam": decor.beam,
+            "pillar": decor.pillar,
+            "beam": decor.beam,
+            "trim": decor.trim,
+            "trim_stairs": decor.trim_stairs,
+            "trim_slab": decor.trim_slab,
+            "corbel_stairs": decor.corbel_stairs,
+            "capital_stairs": decor.trim_stairs,
+            "door": decor.door,
+            "door_frame": decor.pillar,
+            "door_step": foundation_slab,
+            "door_hood": decor.trim_slab,
+            "accent": decor.accent,
+        }
+
+        return ResolvedPalette(
+            theme=theme,
+            weathering=parsed.weathering,
+            allow_fantasy=parsed.allow_fantasy,
+            wavelength=parsed.wavelength,
+            seed_offset=parsed.seed_offset,
+            wall=wall,
+            roof=roof,
+            foundation=foundation,
+            floor=floor,
+            decor=decor,
+            roles=MappingProxyType(roles),
+        )
+
+    def _missing_required_shapes(
+        self,
+        block_id: str,
+        required_shapes: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        if not required_shapes:
+            return ()
+        rec = self._index.get(block_id)
+        if rec is None:
+            return required_shapes
+        missing: list[str] = []
+        for shp in required_shapes:
+            if shp in rec.family_variants:
+                continue
+            if derive_shape_variant_id(block_id, shp, block_index=self._index) is None:
+                missing.append(shp)
+        return tuple(missing)
+
+    def _resolve_primary(
+        self,
+        slot: str,
+        slot_intent: SlotIntent,
+        theme: str,
+        intent: PaletteIntent,
+        *,
+        default_req_shapes: tuple[str, ...],
+    ) -> str:
+        req_shapes = (
+            default_req_shapes
+            if slot_intent.required_family_shapes is None
+            else slot_intent.required_family_shapes
+        )
+
+        if slot_intent.fixed_block is not None:
+            fixed_id = normalize_block_id(slot_intent.fixed_block)
+            if is_block_excluded(fixed_id, block_index=self._index, allow_fantasy=intent.allow_fantasy):
+                raise PaletteResolutionError(f"除外対象ブロックは主材質に指定できません: {fixed_id}")
+            if self._index.get(fixed_id) is None:
+                raise PaletteResolutionError(f"BlockIndex に存在しないブロックです: {fixed_id}")
+            missing = self._missing_required_shapes(fixed_id, req_shapes)
+            if missing:
+                raise PaletteResolutionError(
+                    f"部位 {slot!r} の固定主材質 {fixed_id} は必須派生形状 {missing} を満たしません"
+                )
+            return fixed_id
+
+        defaults = dict(_THEME_SLOT_DEFAULTS[theme][slot])
+        soft_kwargs: dict[str, Any] = {
+            "usage": slot,
+            "theme": theme,
+            "prefer_waxed": True,
+            **defaults,
+        }
+        if slot_intent.material is not None:
+            soft_kwargs["material"] = slot_intent.material
+            soft_kwargs.pop("sub_material", None)
+        if slot_intent.sub_material is not None:
+            soft_kwargs["sub_material"] = slot_intent.sub_material
+        if slot_intent.texture is not None:
+            soft_kwargs["texture"] = slot_intent.texture
+        if slot_intent.processing_level is not None:
+            soft_kwargs["processing_level"] = slot_intent.processing_level
+        if slot_intent.roughness is not None:
+            soft_kwargs["roughness"] = slot_intent.roughness
+        if slot_intent.regularity is not None:
+            soft_kwargs["regularity"] = slot_intent.regularity
+        if slot_intent.degradation is not None:
+            soft_kwargs["degradation"] = slot_intent.degradation
+        elif "degradation" not in soft_kwargs:
+            soft_kwargs["degradation"] = "clean"
+        _apply_color_arg(soft_kwargs, slot_intent)
+
+        candidates = self._index.select(
+            BlockSelectionQuery(
+                hard=HardConstraints(
+                    shapes=("full",),
+                    allow_fantasy=intent.allow_fantasy,
+                ),
+                soft=SoftConstraints(**soft_kwargs),
+                limit=50,
+            )
+        )
+        if not candidates:
+            raise PaletteResolutionError(f"部位 {slot!r} の主材質候補が見つかりません")
+
+        if req_shapes:
+            exact = [
+                c
+                for c in candidates
+                if not self._missing_required_shapes(c.block_id, req_shapes)
+            ]
+            if not exact:
+                raise PaletteResolutionError(
+                    f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
+                )
+            return exact[0].block_id
+
+        return candidates[0].block_id
+
+    def _resolve_surface_slot(
+        self,
+        slot: str,
+        slot_intent: SlotIntent,
+        theme: str,
+        intent: PaletteIntent,
+        *,
+        default_req_shapes: tuple[str, ...],
+    ) -> ResolvedSlot:
+        primary = self._resolve_primary(
+            slot, slot_intent, theme, intent, default_req_shapes=default_req_shapes
+        )
+        primary_rec = self._index.get(primary)
+        assert primary_rec is not None
+
+        family_variants: dict[str, str] = dict(primary_rec.family_variants)
+        for shp in ("stairs", "slab", "wall", "fence", "door", "trapdoor"):
+            if shp not in family_variants:
+                derived = derive_shape_variant_id(primary, shp, block_index=self._index)
+                if derived is not None:
+                    family_variants[shp] = derived
+
+        # 銅系は 4 段階酸化連鎖の全ペア混合適性を検証し、不適合時は単一主材質へフォールバックする
+        if primary_rec.oxidation_waxed_chain is not None:
+            ox_report = validate_layer_group_mixing(
+                primary_rec.oxidation_waxed_chain,
+                self._index,
+                min_score=self._min_mixing_score,
+                allow_fantasy=intent.allow_fantasy,
+            )
+            if ox_report.compatible:
+                return ResolvedSlot(
+                    slot=slot,
+                    primary=primary,
+                    variations=(),
+                    damp_layers=(),
+                    top_layers=(),
+                    family_variants=MappingProxyType(family_variants),
+                    mixing_report=ox_report,
+                    copper_oxidation_enabled=True,
+                )
+            single_report = validate_layer_group_mixing(
+                (primary,),
+                self._index,
+                min_score=self._min_mixing_score,
+                allow_fantasy=intent.allow_fantasy,
+            )
+            return ResolvedSlot(
+                slot=slot,
+                primary=primary,
+                variations=(),
+                damp_layers=(),
+                top_layers=(),
+                family_variants=MappingProxyType(family_variants),
+                mixing_report=single_report,
+                copper_oxidation_enabled=False,
+            )
+
+        # 1. 変化材質候補を BlockIndex.select() から収集
+        side_oklab = primary_rec.face_oklab.get("side")
+        var_candidates: list[ScoredBlockCandidate] = list(
+            self._index.select(
+                BlockSelectionQuery(
+                    hard=HardConstraints(
+                        shapes=("full",),
+                        allow_fantasy=intent.allow_fantasy,
+                    ),
+                    soft=SoftConstraints(
+                        target_oklab=side_oklab,
+                        material=primary_rec.material,
+                        processing_level=primary_rec.processing_level,
+                        roughness=primary_rec.surface_roughness,
+                        theme=theme,
+                        prefer_waxed=True,
+                    ),
+                    limit=30,
+                )
+            )
+        )
+        if intent.weathering > 0.0:
+            for deg_kind in ("cracked", "mossy"):
+                var_candidates.extend(
+                    self._index.select(
+                        BlockSelectionQuery(
+                            hard=HardConstraints(
+                                shapes=("full",),
+                                allow_fantasy=intent.allow_fantasy,
+                            ),
+                            soft=SoftConstraints(
+                                target_oklab=side_oklab,
+                                material=primary_rec.material,
+                                processing_level=primary_rec.processing_level,
+                                degradation=deg_kind,
+                                prefer_waxed=True,
+                            ),
+                            limit=10,
+                        )
+                    )
+                )
+
+        # 候補の重複排除（最高 select スコアを保持）
+        best_select_score: dict[str, float] = {}
+        for c in var_candidates:
+            if c.block_id == primary:
+                continue
+            prev = best_select_score.get(c.block_id, -1.0)
+            if c.score > prev:
+                best_select_score[c.block_id] = c.score
+
+        # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出
+        ranked_vars: list[tuple[float, str]] = []
+        for cand_id, sel_score in best_select_score.items():
+            mix = compute_mixing_compatibility(
+                primary,
+                cand_id,
+                self._index,
+                min_score=self._min_mixing_score,
+                allow_fantasy=intent.allow_fantasy,
+            )
+            if not mix.compatible:
+                continue
+            combined = 0.55 * mix.score + 0.45 * sel_score
+            ranked_vars.append((combined, cand_id))
+        ranked_vars.sort(key=lambda item: (-item[0], item[1]))
+
+        selected_variations: list[str] = []
+        accepted_group: list[str] = [primary]
+        for _, cand_id in ranked_vars:
+            if len(selected_variations) >= intent.max_variations:
+                break
+            if all(
+                compute_mixing_compatibility(
+                    existing,
+                    cand_id,
+                    self._index,
+                    min_score=self._min_mixing_score,
+                    allow_fantasy=intent.allow_fantasy,
+                ).compatible
+                for existing in accepted_group
+            ):
+                selected_variations.append(cand_id)
+                accepted_group.append(cand_id)
+
+        # 3. 湿潤層（damp_layers）: 全採用候補ペアワイズ混合適性を満たす苔/湿潤派生のみ採用
+        selected_damp: list[str] = []
+        if intent.weathering > 0.0 and slot in ("wall", "foundation"):
+            damp_candidates = self._index.select(
+                BlockSelectionQuery(
+                    hard=HardConstraints(
+                        shapes=("full",),
+                        allow_fantasy=intent.allow_fantasy,
+                    ),
+                    soft=SoftConstraints(
+                        target_oklab=side_oklab,
+                        material=primary_rec.material,
+                        processing_level=primary_rec.processing_level,
+                        degradation="mossy",
+                        prefer_waxed=True,
+                    ),
+                    limit=15,
+                )
+            )
+            for c in damp_candidates:
+                if c.block_id == primary or c.block_id in selected_damp:
+                    continue
+                cand_rec = self._index.get(c.block_id)
+                if cand_rec is None or cand_rec.degradation_kind != "mossy":
+                    continue
+                if all(
+                    compute_mixing_compatibility(
+                        existing,
+                        c.block_id,
+                        self._index,
+                        min_score=self._min_mixing_score,
+                        allow_fantasy=intent.allow_fantasy,
+                    ).compatible
+                    for existing in accepted_group
+                ):
+                    selected_damp.append(c.block_id)
+                    if c.block_id not in accepted_group:
+                        accepted_group.append(c.block_id)
+                    if len(selected_damp) >= 2:
+                        break
+
+        # 4. 上面層（top_layers）: 風化が強い場合に全ペア適合なひび/微差候補を任意選出
+        selected_top: list[str] = []
+        if intent.weathering >= 0.35 and slot in ("wall", "roof"):
+            for cand_id in selected_variations:
+                cand_rec = self._index.get(cand_id)
+                if cand_rec is not None and cand_rec.degradation_kind == "cracked":
+                    selected_top.append(cand_id)
+                    break
+
+        mixing_report = validate_layer_group_mixing(
+            accepted_group,
+            self._index,
+            min_score=self._min_mixing_score,
+            allow_fantasy=intent.allow_fantasy,
+        )
+
+        return ResolvedSlot(
+            slot=slot,
+            primary=primary,
+            variations=tuple(selected_variations),
+            damp_layers=tuple(selected_damp),
+            top_layers=tuple(selected_top),
+            family_variants=MappingProxyType(family_variants),
+            mixing_report=mixing_report,
+        )
+
+    def _resolve_decor(
+        self,
+        wall: ResolvedSlot,
+        roof: ResolvedSlot,
+        foundation: ResolvedSlot,
+        decor_intent: SlotIntent,
+        theme: str,
+        intent: PaletteIntent,
+    ) -> ResolvedDecorPalette:
+        wall_rec = self._index.get(wall.primary)
+        assert wall_rec is not None
+        wall_lab = wall_rec.face_oklab.get("side")
+        wall_L = wall_lab[0] if wall_lab is not None else 0.55
+        wall_chroma = _oklab_chroma(wall_lab)
+
+        defaults = dict(_THEME_SLOT_DEFAULTS[theme]["decor"])
+        soft_kwargs: dict[str, Any] = {
+            "usage": "trim",
+            "theme": theme,
+            "prefer_waxed": True,
+            **defaults,
+        }
+        if decor_intent.material is not None:
+            soft_kwargs["material"] = decor_intent.material
+            soft_kwargs.pop("sub_material", None)
+        if decor_intent.sub_material is not None:
+            soft_kwargs["sub_material"] = decor_intent.sub_material
+        if decor_intent.texture is not None:
+            soft_kwargs["texture"] = decor_intent.texture
+        if decor_intent.processing_level is not None:
+            soft_kwargs["processing_level"] = decor_intent.processing_level
+        _apply_color_arg(soft_kwargs, decor_intent)
+
+        trim_pool = self._index.select(
+            BlockSelectionQuery(
+                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                soft=SoftConstraints(**soft_kwargs),
+                limit=40,
+            )
+        )
+
+        def _score_decor_candidate(
+            cand: ScoredBlockCandidate,
+            *,
+            require_shapes: tuple[str, ...] = (),
+            prefer_high_chroma: bool = False,
+        ) -> tuple[float, float, float, float]:
+            rec = self._index.get(cand.block_id)
+            if rec is None:
+                return (-1.0, 0.0, 0.0, 0.0)
+            lab = rec.face_oklab.get("side")
+            dL = abs((lab[0] if lab is not None else 0.55) - wall_L)
+            # 明度対比: 0.15..0.38 が最適帯
+            if dL < 0.06:
+                contrast = dL / 0.06 * 0.25
+            elif dL <= 0.38:
+                contrast = 0.25 + 0.75 * min(1.0, (dL - 0.06) / 0.18)
+            else:
+                contrast = max(0.45, 1.0 - (dL - 0.38) * 0.8)
+
+            # 加工度優位: 粗壁に対して切石・レンガ・磨石・板材トリムを優遇
+            proc_adv = rec.processing_level - wall_rec.processing_level
+            proc_score = max(0.0, min(1.0, 0.55 + 0.75 * proc_adv))
+
+            # 面積彩度反比例: 小面積装飾は壁よりやや高い彩度を許容・優遇
+            c_val = _oklab_chroma(lab)
+            if prefer_high_chroma:
+                chroma_score = min(1.0, 0.45 + c_val * 3.5)
+            else:
+                # 壁が低彩度なら中彩度まで許容、壁が高彩度なら装飾は抑える
+                target_c = 0.06 if wall_chroma < 0.04 else 0.03
+                chroma_score = max(0.2, 1.0 - abs(c_val - target_c) * 4.0)
+
+            theme_score = float(rec.theme_affinity.get(theme, 0.25))
+            shape_bonus = 0.18 if (require_shapes and all(s in rec.family_variants for s in require_shapes)) else 0.0
+            same_penalty = -0.35 if cand.block_id == wall.primary else 0.0
+
+            total = (
+                0.30 * contrast
+                + 0.24 * proc_score
+                + 0.14 * chroma_score
+                + 0.18 * theme_score
+                + 0.14 * cand.score
+                + shape_bonus
+                + same_penalty
+            )
+            return (total, dL, proc_adv, theme_score)
+
+        # トリム主材（必須派生形状を厳格保証: 既定は stairs / slab）
+        trim_req_shapes = (
+            ("stairs", "slab")
+            if decor_intent.required_family_shapes is None
+            else decor_intent.required_family_shapes
+        )
+        if decor_intent.fixed_block is not None:
+            trim_id = normalize_block_id(decor_intent.fixed_block)
+            if self._index.get(trim_id) is None or is_block_excluded(
+                trim_id, block_index=self._index, allow_fantasy=intent.allow_fantasy
+            ):
+                raise PaletteResolutionError(f"無効または除外対象の装飾ブロックです: {trim_id}")
+            missing_trim = self._missing_required_shapes(trim_id, trim_req_shapes)
+            if missing_trim:
+                raise PaletteResolutionError(
+                    f"固定装飾トリム {trim_id} は必須派生形状 {missing_trim} を満たしません"
+                )
+            trim_rec = self._index.get(trim_id)
+            assert trim_rec is not None
+            trim_lab = trim_rec.face_oklab.get("side")
+            best_dL = abs((trim_lab[0] if trim_lab is not None else 0.55) - wall_L)
+            best_proc_adv = trim_rec.processing_level - wall_rec.processing_level
+            best_theme_score = float(trim_rec.theme_affinity.get(theme, 0.25))
+        else:
+            eligible_trims = [
+                c
+                for c in trim_pool
+                if not self._missing_required_shapes(c.block_id, trim_req_shapes)
+            ]
+            if not eligible_trims:
+                raise PaletteResolutionError(
+                    f"必須派生形状 {trim_req_shapes} を満たす装飾トリム候補が見つかりません"
+                )
+            scored_trims = [
+                (_score_decor_candidate(c, require_shapes=trim_req_shapes), c.block_id)
+                for c in eligible_trims
+            ]
+            scored_trims.sort(key=lambda item: (-item[0][0], item[1]))
+            (best_total, best_dL, best_proc_adv, best_theme_score), trim_id = scored_trims[0]
+            _ = best_total
+
+        trim_rec = self._index.get(trim_id)
+        assert trim_rec is not None
+        trim_stairs = (
+            trim_rec.family_variants.get("stairs")
+            or derive_shape_variant_id(trim_id, "stairs", block_index=self._index)
+            or trim_id
+        )
+        trim_slab = (
+            trim_rec.family_variants.get("slab")
+            or derive_shape_variant_id(trim_id, "slab", block_index=self._index)
+            or trim_id
+        )
+
+        # 柱・梁（log または構造性・加工度の高い軸材を優先）
+        pillar_candidates = self._index.select(
+            BlockSelectionQuery(
+                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                soft=SoftConstraints(
+                    usage="trim",
+                    theme=theme,
+                    directionality="vertical",
+                    material="wood" if theme in ("medieval", "rustic", "organic") else None,
+                    prefer_waxed=True,
+                ),
+                limit=20,
+            )
+        )
+        pillar_id = trim_id
+        for c in pillar_candidates:
+            if c.block_id != wall.primary:
+                pillar_id = c.block_id
+                break
+        beam_id = pillar_id
+
+        # 扉（shape="door" から明度対比とテーマ適合で選出）
+        door_candidates = self._index.select(
+            BlockSelectionQuery(
+                hard=HardConstraints(
+                    shapes=("door",),
+                    require_self_supporting=False,
+                    allow_fantasy=intent.allow_fantasy,
+                ),
+                soft=SoftConstraints(theme=theme, prefer_waxed=True),
+                limit=15,
+            )
+        )
+        if door_candidates:
+            scored_doors = [
+                (_score_decor_candidate(c, prefer_high_chroma=False)[0], c.block_id)
+                for c in door_candidates
+            ]
+            scored_doors.sort(key=lambda item: (-item[0], item[1]))
+            door_id = scored_doors[0][1]
+        else:
+            door_id = "minecraft:oak_door"
+
+        # 小面積アクセント（高彩度・高対比・高加工度を許容）
+        accent_pool = self._index.select(
+            BlockSelectionQuery(
+                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                soft=SoftConstraints(usage="decor", theme=theme, prefer_waxed=True),
+                limit=30,
+            )
+        )
+        accent_id = trim_id
+        if accent_pool:
+            scored_accents = [
+                (_score_decor_candidate(c, prefer_high_chroma=True)[0], c.block_id)
+                for c in accent_pool
+                if c.block_id not in (wall.primary, foundation.primary)
+            ]
+            if scored_accents:
+                scored_accents.sort(key=lambda item: (-item[0], item[1]))
+                accent_id = scored_accents[0][1]
+
+        return ResolvedDecorPalette(
+            pillar=pillar_id,
+            beam=beam_id,
+            trim=trim_id,
+            trim_stairs=trim_stairs,
+            trim_slab=trim_slab,
+            corbel_stairs=trim_stairs,
+            door=door_id,
+            accent=accent_id,
+            contrast_score=round(best_dL, 6),
+            processing_advantage=round(best_proc_adv, 6),
+            theme_score=round(best_theme_score, 6),
+        )
+
+
+def resolve_material_palette(
+    intent: PaletteIntent | Mapping[str, Any],
+    *,
+    index: BlockIndex | None = None,
+    min_mixing_score: float = DEFAULT_MIN_MIXING_SCORE,
+) -> ResolvedPalette:
+    """1 呼び出しでマテリアルパレットを解決する公開エントリーポイント。"""
+    return MaterialPaletteResolver(index=index, min_mixing_score=min_mixing_score).resolve(intent)

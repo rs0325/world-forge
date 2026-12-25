@@ -179,6 +179,7 @@ _REPRESENTATIVE_BLOCKS_SPEC: tuple[tuple[str, dict[str, list[str]], dict[str, st
     ("minecraft:cobblestone_wall", {"up": ["true", "false"], "north": ["none", "low", "tall"], "south": ["none", "low", "tall"], "east": ["none", "low", "tall"], "west": ["none", "low", "tall"]}, {"up": "true", "north": "none", "south": "none", "east": "none", "west": "none"}, (127, 127, 127), {}),
     ("minecraft:andesite", {}, {}, (136, 136, 136), {}),
     ("minecraft:deepslate_bricks", {}, {}, (70, 70, 71), {}),
+    ("minecraft:cracked_deepslate_bricks", {}, {}, (64, 64, 65), {}),
     ("minecraft:deepslate_tiles", {}, {}, (54, 54, 55), {}),
     ("minecraft:cobbled_deepslate", {}, {}, (77, 77, 80), {}),
     ("minecraft:blackstone", {}, {}, (42, 36, 41), {}),
@@ -194,6 +195,7 @@ _REPRESENTATIVE_BLOCKS_SPEC: tuple[tuple[str, dict[str, list[str]], dict[str, st
     ("minecraft:snow_block", {}, {}, (249, 254, 254), {}),
     ("minecraft:quartz_block", {}, {}, (235, 229, 222), {}),
     ("minecraft:white_concrete", {}, {}, (207, 213, 214), {}),
+    ("minecraft:light_gray_concrete", {}, {}, (125, 125, 115), {}),
     ("minecraft:white_terracotta", {}, {}, (209, 178, 161), {}),
     ("minecraft:white_wool", {}, {}, (233, 236, 236), {}),
     ("minecraft:orange_wool", {}, {}, (240, 118, 19), {}),
@@ -207,6 +209,8 @@ _REPRESENTATIVE_BLOCKS_SPEC: tuple[tuple[str, dict[str, list[str]], dict[str, st
     ("minecraft:oak_fence_gate", {"facing": ["north", "south", "east", "west"], "open": ["true", "false"], "in_wall": ["true", "false"]}, {"facing": "north", "open": "false", "in_wall": "false"}, (162, 130, 78), {}),
     ("minecraft:oak_door", {"facing": ["north", "south", "east", "west"], "half": ["lower", "upper"], "hinge": ["left", "right"], "open": ["true", "false"]}, {"facing": "north", "half": "lower", "hinge": "left", "open": "false"}, (145, 111, 61), {}),
     ("minecraft:spruce_planks", {}, {}, (114, 84, 48), {}),
+    ("minecraft:birch_planks", {}, {}, (192, 175, 121), {}),
+    ("minecraft:dark_oak_planks", {}, {}, (66, 43, 20), {}),
     ("minecraft:spruce_trapdoor", {"facing": ["north", "south", "east", "west"], "half": ["bottom", "top"], "open": ["true", "false"]}, {"facing": "north", "half": "bottom", "open": "false"}, (104, 78, 46), {}),
     ("minecraft:grass_block", {}, {}, (127, 108, 72), {"overrides": {"up": (121, 192, 90), "down": (134, 96, 67)}}),
     ("minecraft:white_carpet", {}, {}, (233, 236, 236), {}),
@@ -278,6 +282,11 @@ def build_representative_blockdata_v3(
         for wax in ("", "waxed_"):
             for stage in ("", "exposed_", "weathered_", "oxidized_"):
                 copper = "copper_block" if not stage else f"{stage}copper"
+                blocks[f"minecraft:{wax}{stage}cut_copper"] = {
+                    "properties": {},
+                    "default": {},
+                    "faces": blocks[f"minecraft:{wax}{copper}"]["faces"],
+                }
                 blocks[f"minecraft:{wax}{stage}cut_copper_{shape}"] = {
                     **template, "faces": blocks[f"minecraft:{wax}{copper}"]["faces"],
                 }
