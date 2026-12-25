@@ -573,6 +573,21 @@ class AutoStateLinker:
         return updates
 
 
+def filter_locked_stair_positions(
+    volume: Volume,
+    positions: Collection[Vec3],
+) -> frozenset[Vec3]:
+    """指定座標集合のうち Volume 上で実際に階段ブロックである座標のみを返す。
+
+    フェンスや壁など自動接続が必要な非階段セルを誤ってロックしないための安全フィルタ。
+    """
+    return frozenset(
+        pos
+        for pos in positions
+        if (st := volume.get(pos)) is not None and _auto_kind(st) == "stairs"
+    )
+
+
 def apply_auto_state(
     volume: Volume,
     *,
@@ -582,7 +597,12 @@ def apply_auto_state(
     locked_positions: Collection[Vec3] | None = None,
     target_bounds: AABB | None = None,
 ) -> AutoStateResult:
-    """``AutoStateLinker`` の簡易エントリポイント。"""
+    """``AutoStateLinker`` の簡易エントリポイント。
+
+    ``locked_positions`` に指定された座標（彫刻階段など）は ``CellAttributes.reserved`` を
+    流用せず ``shape``/``facing``/``half`` を完全保持し、隣接する非ロックのフェンス・壁・
+    階段の自動接続には干渉しない。
+    """
     linker = AutoStateLinker(
         runtime_shapes=runtime_shapes,
         halo_margin=halo_margin,
