@@ -43,6 +43,7 @@ from worldforge.ir.normalizer import (
     normalize_authoring_ir,
     wall_host_span,
 )
+from worldforge.ir.palette_resolver import MaterialPaletteResolver
 from worldforge.ir.parts import (
     _WriteTrackingVolume,
     compile_part,
@@ -868,13 +869,26 @@ def compile_authoring_ir(
 
     if _should_stage_run("props_weathering", resolved_stage):
         _apply_stage4_shader_and_weather(volume, normalized, physical_shapes)
-        if resolved_decor_by_building:
+        palette_shaders_by_building: dict[str, MaterialShader] = {}
+        if normalized.material_shader is None:
+            palette_resolver: MaterialPaletteResolver | None = None
+            for building in normalized.buildings:
+                eff_palette = building.palette if building.palette is not None else normalized.palette
+                if eff_palette is not None:
+                    if palette_resolver is None:
+                        palette_resolver = MaterialPaletteResolver()
+                    resolved_palette = palette_resolver.resolve(eff_palette)
+                    palette_shaders_by_building[building.id] = resolved_palette.to_material_shader(
+                        use_target_roles=True
+                    )
+        if resolved_decor_by_building or palette_shaders_by_building:
             apply_building_density_shader_and_weather(
                 volume,
                 normalized,
                 resolved_decor_by_building,
                 clearances,
                 physical_shapes,
+                palette_shaders_by_building=palette_shaders_by_building,
             )
 
     final_locked_stairs = filter_locked_stair_positions(volume, locked_stairs)
@@ -1072,6 +1086,7 @@ def patch_part(
                 decoration_density=building.decoration_density,
                 defs=copy.deepcopy(building.defs),
                 ops=building.ops,
+                palette=building.palette,
             )
         )
 
@@ -1103,4 +1118,5 @@ def patch_part(
         weathering=copy.deepcopy(ir.weathering),
         decoration_density=ir.decoration_density,
         defs=copy.deepcopy(ir.defs),
+        palette=ir.palette,
     )

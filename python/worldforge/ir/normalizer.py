@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import Any
 
 from worldforge.ir.compound_roof import RoofWing, wing_footprint
+from worldforge.ir.palette_resolver import MaterialPaletteResolver, PaletteIntent
 from worldforge.ir.parts import resolve_part_template
 from worldforge.ir.schema import (
     AUTHORING_IR_VERSION,
@@ -225,6 +226,16 @@ def _merge_roles(base: Mapping[str, str], override: Mapping[str, Any] | None) ->
         # 役割の別名参照（例: glazing -> tinted_pane）を既定ロール辞書から解決する
         merged[str(key)] = merged.get(val_str, val_str)
     return merged
+
+
+def _parse_palette_intent(raw: Any, label: str) -> PaletteIntent | None:
+    if raw is None:
+        return None
+    if isinstance(raw, PaletteIntent):
+        return raw
+    if isinstance(raw, Mapping):
+        return PaletteIntent.from_dict(raw)
+    raise WorldForgeError(f"{label} はオブジェクトである必要があります: {type(raw).__name__}")
 
 
 def _short_type_of(part_type: str, catalog_parts: Mapping[str, Any]) -> str:
@@ -1134,7 +1145,16 @@ def normalize_authoring_ir(
     style_preset = styles[style]
     catalog_parts = resolved_catalog.get("parts", {})
 
-    global_roles = _merge_roles(style_preset.get("roles", {}), ir_data.get("roles"))
+    style_roles = style_preset.get("roles", {})
+    root_palette = _parse_palette_intent(ir_data.get("palette"), "palette")
+    palette_resolver = MaterialPaletteResolver() if root_palette is not None else None
+    if root_palette is not None:
+        assert palette_resolver is not None
+        resolved_root_palette = palette_resolver.resolve(root_palette)
+        root_base_roles = _merge_roles(style_roles, resolved_root_palette.roles)
+    else:
+        root_base_roles = dict(style_roles)
+    global_roles = _merge_roles(root_base_roles, ir_data.get("roles"))
     root_defs = _parse_defs(ir_data.get("defs"), "defs")
     seed_seq: dict[str, int] = {}
     existing_seq = (
@@ -1178,7 +1198,16 @@ def normalize_authoring_ir(
         if facing not in CARDINAL_HOSTS:
             raise WorldForgeError(f"建物 {b_id} の facing が不正です: {facing!r}")
 
-        b_roles = _merge_roles(global_roles, raw_b.get("roles"))
+        b_palette = _parse_palette_intent(raw_b.get("palette"), f"建物 {b_id} の palette")
+        if b_palette is not None:
+            if palette_resolver is None:
+                palette_resolver = MaterialPaletteResolver()
+            resolved_b_palette = palette_resolver.resolve(b_palette)
+            b_base_roles = _merge_roles(style_roles, resolved_b_palette.roles)
+            b_with_root_explicit = _merge_roles(b_base_roles, ir_data.get("roles"))
+            b_roles = _merge_roles(b_with_root_explicit, raw_b.get("roles"))
+        else:
+            b_roles = _merge_roles(global_roles, raw_b.get("roles"))
         b_defs = _parse_defs(raw_b.get("defs"), f"{b_id}.defs")
         effective_defs: dict[str, dict[str, Any]] = {**root_defs, **b_defs}
         raw_b_ops = raw_b.get("ops", ())
@@ -1663,6 +1692,7 @@ def normalize_authoring_ir(
                 decoration_density=b_decoration_density,
                 defs=b_defs,
                 ops=b_ops_stored,
+                palette=b_palette,
             )
         )
 
@@ -1702,6 +1732,7 @@ def normalize_authoring_ir(
         weathering=weathering,
         decoration_density=root_decoration_density,
         defs=root_defs,
+        palette=root_palette,
     )
     _validate_unique_source_ids(result)
     return result
