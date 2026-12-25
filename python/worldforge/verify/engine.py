@@ -1,25 +1,38 @@
 """WorldForge 検証エンジン統合オーケストレータ (VerificationEngine)。
 
-面接触・辺/点のみ擬似浮遊・``csgraph`` 接地連結・二段外皮ピンホール・クリアランス検査を
-一括実行し、決定論的な ``V1, V2, ...`` バッジ番号と自動 ``SuggestedCamera`` を付与した
-``ViolationReport`` を返す。
+WF-14a（面接触・擬似浮遊・``csgraph`` 接地連結・二段外皮ピンホール・クリアランス）に加え、
+WF-14b（Dijkstra 片持ち・柱直下支持・スウィープ通行性・Stage 0 ``contextPolicy``・
+Stage 4 バニラ生存条件・累積 Stage 0〜4 ゲート）を統合実行し、決定論的な ``V1, V2, ...``
+バッジ番号と自動 ``SuggestedCamera`` を付与した ``ViolationReport`` を返す。
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
+from worldforge.blockdata.geometry import (
+    extract_visual_shape_from_elements,
+    visual_shape_for_state,
+)
+from worldforge.blockdata.physical import physical_shape_for_state
 from worldforge.contracts.types import (
     BlockPhysicalShape,
+    BlockVisualShape,
     SuggestedCamera,
     ViolationItem,
     ViolationReport,
 )
-from worldforge.ir.schema import NormalizedIR
+from worldforge.ir.schema import STAGE_INDEX, NormalizedIR
+from worldforge.model.block import BlockState
+from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.storage.volume import Volume
+from worldforge.verify.cantilever import (
+    analyze_cantilever,
+    detect_cantilever_and_column_violations,
+)
 from worldforge.verify.clearance import ClearanceInput, detect_clearance_intrusions
 from worldforge.verify.connectivity import analyze_connectivity, detect_ungrounded_components
 from worldforge.verify.contact import (
@@ -31,12 +44,22 @@ from worldforge.verify.contact import (
     extract_non_air_cells,
 )
 from worldforge.verify.pinhole import detect_envelope_pinholes
+from worldforge.verify.semantic import (
+    detect_forbidden_blocks,
+    detect_vanilla_survival_violations,
+)
+from worldforge.verify.traversal import detect_traversal_unreachable
 
 _CODE_ORDER: dict[str, int] = {
     "UNGROUNDED_COMPONENT": 0,
     "EDGE_OR_POINT_ONLY_CONTACT": 1,
     "ENVELOPE_GAP": 2,
     "CLEARANCE_INTRUSION": 3,
+    "FORBIDDEN_BLOCK_POLICY": 4,
+    "UNSUPPORTED_COLUMN": 5,
+    "CANTILEVER_OVERLIMIT": 6,
+    "TRAVERSAL_UNREACHABLE": 7,
+    "VANILLA_SURVIVAL_VIOLATION": 8,
 }
 
 # 自動カメラ候補方向（手前斜め俯瞰 → 四方斜め → 仰角の順で決定論的に優先）
@@ -131,8 +154,34 @@ def suggest_camera_for_violation(
     return SuggestedCamera(target=target, position=position, clip_box=clip_box)
 
 
+def _default_visual_shape_resolver(state: BlockState) -> BlockVisualShape:
+    """代表 VisualShape 未登録ブロック（禁止ブロック等）を PhysicalShape 由来でフォールバック解決する。"""
+    try:
+        return visual_shape_for_state(state)
+    except WorldForgeError:
+        phys = physical_shape_for_state(state)
+        boxes = [
+            (
+                float(min(16, x0)),
+                float(min(16, y0)),
+                float(min(16, z0)),
+                float(min(16, x1)),
+                float(min(16, y1)),
+                float(min(16, z1)),
+            )
+            for x0, y0, z0, x1, y1, z1 in phys.collision_boxes24
+            if min(16, x1) > min(16, x0)
+            and min(16, y1) > min(16, y0)
+            and min(16, z1) > min(16, z0)
+        ]
+        if not boxes:
+            boxes = [(0.0, 0.0, 0.0, 16.0, 16.0, 16.0)]
+        elements = [{"from": [b[0], b[1], b[2]], "to": [b[3], b[4], b[5]]} for b in boxes]
+        return extract_visual_shape_from_elements(state.to_string(), elements)
+
+
 class VerificationEngine:
-    """M1前半（Track B1）統合幾何・連結・外皮・クリアランス検証エンジン。"""
+    """M1 完成仕様（Track B1）統合幾何・連結・外皮・片持ち・通行・意味/生存・累積 Stage ゲート検証エンジン。"""
 
     def __init__(
         self,
@@ -156,64 +205,150 @@ class VerificationEngine:
         physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
         normalized_ir: NormalizedIR | None = None,
         stage: str | None = None,
+        structural_source_ids: Collection[str] | None = None,
+        column_source_ids: Collection[str] | None = None,
+        cantilever_limits: Mapping[str, float] | None = None,
+        entry_anchor: Vec3 | None = None,
+        traversal_targets: Sequence[Vec3] | None = None,
+        exclude_tags: Collection[str] | None = None,
     ) -> ViolationReport:
-        """全検証を実行し、決定論的バッジ ``V1..`` と自動 ``SuggestedCamera`` 付きレポートを返す。"""
-        shape_cache = VisualShapeCache(self._shape_resolver)
-        cells = extract_non_air_cells(volume, shape_cache)
-        states, _shapes = cells
+        """累積 Stage 0〜4 ゲートまたは全検証を実行し、決定論的バッジ ``V1..`` 付きレポートを返す。"""
+        if stage is not None and stage not in STAGE_INDEX:
+            raise WorldForgeError(f"未対応の stage です: {stage!r}")
 
-        contact_analysis = analyze_contacts(
-            volume,
-            ground_y=ground_y,
-            min_contact_pixels=self._min_contact_pixels,
-            shape_cache=shape_cache,
-            cells=cells,
-        )
-        connectivity_analysis = analyze_connectivity(
-            volume,
-            ground_y=ground_y,
-            min_contact_pixels=self._min_contact_pixels,
-            shape_cache=shape_cache,
-            contact_analysis=contact_analysis,
-        )
+        stage_idx: int | None = STAGE_INDEX[stage] if stage is not None else None
+        run_stage0 = stage_idx is None or stage_idx >= 0
+        run_stage1 = stage_idx is None or stage_idx >= 1
+        run_stage2 = stage_idx is None or stage_idx >= 2
+        run_stage3 = stage_idx is None or stage_idx >= 3
+        run_stage4 = stage_idx is None or stage_idx >= 4
+
+        shape_cache = VisualShapeCache(self._shape_resolver or _default_visual_shape_resolver)
+        occupied_positions: set[Vec3]
+        cells: tuple[dict[Vec3, BlockState], dict[Vec3, BlockVisualShape]] | None = None
+        if run_stage1:
+            cells = extract_non_air_cells(volume, shape_cache)
+            occupied_positions = set(cells[0].keys())
+        else:
+            occupied_positions = {pos for pos, st in volume if st.id.partition(":")[2] not in ("air", "cave_air", "void_air")}
 
         raw_violations: list[ViolationItem] = []
-        raw_violations.extend(
-            detect_ungrounded_components(
+
+        # Stage 0: contextPolicy 検証
+        if run_stage0:
+            raw_violations.extend(
+                detect_forbidden_blocks(
+                    volume,
+                    exclude_tags=exclude_tags,
+                    normalized_ir=normalized_ir,
+                )
+            )
+
+        # Stage 1+: 面接触・擬似浮遊・接地連結性・柱直下支持 (Stage 2+ で片持ち上限も累積実行)
+        if run_stage1:
+            contact_analysis = analyze_contacts(
                 volume,
                 ground_y=ground_y,
                 min_contact_pixels=self._min_contact_pixels,
-                shape_cache=shape_cache,
-                contact_analysis=contact_analysis,
-                connectivity_analysis=connectivity_analysis,
-                suppress_pseudo_floating_only=True,
-            )
-        )
-        raw_violations.extend(
-            detect_edge_or_point_only_contacts(
-                volume,
-                ground_y=ground_y,
-                min_contact_pixels=self._min_contact_pixels,
-                shape_cache=shape_cache,
-                contact_analysis=contact_analysis,
-            )
-        )
-        raw_violations.extend(
-            detect_envelope_pinholes(
-                volume,
                 shape_cache=shape_cache,
                 cells=cells,
-                normalized_ir=normalized_ir,
-                stage=stage,
             )
-        )
-        raw_violations.extend(
-            detect_clearance_intrusions(
+            connectivity_analysis = analyze_connectivity(
                 volume,
-                clearances,
-                physical_shapes=physical_shapes,
+                ground_y=ground_y,
+                min_contact_pixels=self._min_contact_pixels,
+                shape_cache=shape_cache,
+                contact_analysis=contact_analysis,
             )
+            raw_violations.extend(
+                detect_ungrounded_components(
+                    volume,
+                    ground_y=ground_y,
+                    min_contact_pixels=self._min_contact_pixels,
+                    shape_cache=shape_cache,
+                    contact_analysis=contact_analysis,
+                    connectivity_analysis=connectivity_analysis,
+                    suppress_pseudo_floating_only=True,
+                )
+            )
+            raw_violations.extend(
+                detect_edge_or_point_only_contacts(
+                    volume,
+                    ground_y=ground_y,
+                    min_contact_pixels=self._min_contact_pixels,
+                    shape_cache=shape_cache,
+                    contact_analysis=contact_analysis,
+                )
+            )
+            cantilever_analysis = analyze_cantilever(
+                volume,
+                ground_y=ground_y,
+                min_contact_pixels=self._min_contact_pixels,
+                shape_cache=shape_cache,
+                contact_analysis=contact_analysis,
+                normalized_ir=normalized_ir,
+                structural_source_ids=structural_source_ids,
+                column_source_ids=column_source_ids,
+                role_limits=cantilever_limits,
+            )
+            raw_violations.extend(
+                detect_cantilever_and_column_violations(
+                    volume,
+                    cantilever_analysis=cantilever_analysis,
+                    check_cantilever=run_stage2,
+                    check_columns=True,
+                )
+            )
+
+        # Stage 2+: 二段外皮ピンホール検査
+        if run_stage2:
+            raw_violations.extend(
+                detect_envelope_pinholes(
+                    volume,
+                    shape_cache=shape_cache,
+                    cells=cells,
+                    normalized_ir=normalized_ir,
+                    stage=stage,
+                )
+            )
+
+        # Stage 3+: クリアランス侵入検査
+        if run_stage3:
+            raw_violations.extend(
+                detect_clearance_intrusions(
+                    volume,
+                    clearances,
+                    physical_shapes=physical_shapes,
+                )
+            )
+
+        # Stage 1 / 3 / 4 (または明示ターゲット指定時): スウィープ通行性検査
+        # ※ Stage 2 (envelope_roof) は外壁生成済みかつ扉未設置 (Stage 3) のため、
+        #   自動 IR ターゲット検査は Stage 3 以降で実扉開通後に実施する。
+        explicit_traversal = entry_anchor is not None or traversal_targets is not None
+        should_run_traversal = run_stage1 and (
+            explicit_traversal
+            or (normalized_ir is not None and stage_idx != STAGE_INDEX["envelope_roof"])
         )
+        if should_run_traversal:
+            raw_violations.extend(
+                detect_traversal_unreachable(
+                    volume,
+                    entry_anchor=entry_anchor,
+                    targets=traversal_targets,
+                    physical_shapes=physical_shapes,
+                    normalized_ir=normalized_ir,
+                )
+            )
+
+        # Stage 4: バニラ生存条件検査
+        if run_stage4:
+            raw_violations.extend(
+                detect_vanilla_survival_violations(
+                    volume,
+                    physical_shapes=physical_shapes,
+                )
+            )
 
         raw_violations.sort(
             key=lambda item: (
@@ -226,7 +361,6 @@ class VerificationEngine:
             )
         )
 
-        occupied_positions = set(states.keys())
         volume_bounds = AABB.from_points(occupied_positions) if occupied_positions else None
 
         final_violations: list[ViolationItem] = []

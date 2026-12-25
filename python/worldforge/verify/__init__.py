@@ -1,5 +1,16 @@
-"""WorldForge 検証エンジン (WF-14a: 面接触・擬似浮遊・接地連結・二段ピンホール・クリアランス)。"""
+"""WorldForge 検証エンジン (WF-14a + WF-14b: 接触・連結・ピンホール・片持ち・通行・意味/生存・累積 Stage ゲート)。"""
 
+from worldforge.verify.cantilever import (
+    DEFAULT_CANTILEVER_LIMIT,
+    DEFAULT_EAVE_CANTILEVER_LIMIT,
+    HANGING_SUPPORT_WEIGHT,
+    HORIZONTAL_STEP_WEIGHT,
+    STRUCTURAL_CORBEL_WEIGHT,
+    VERTICAL_SUPPORT_WEIGHT,
+    CantileverAnalysis,
+    analyze_cantilever,
+    detect_cantilever_and_column_violations,
+)
 from worldforge.verify.clearance import (
     ClearanceInput,
     ClearanceReservation,
@@ -26,24 +37,53 @@ from worldforge.verify.contact import (
 )
 from worldforge.verify.engine import VerificationEngine, suggest_camera_for_violation
 from worldforge.verify.pinhole import PinholeCandidate, detect_envelope_pinholes
+from worldforge.verify.semantic import (
+    detect_forbidden_blocks,
+    detect_vanilla_survival_violations,
+)
+from worldforge.verify.traversal import (
+    MAX_STEP_DOWN_16,
+    MAX_STEP_UP_16,
+    TraversalAnalysis,
+    WalkNode,
+    analyze_traversal,
+    detect_traversal_unreachable,
+)
 
 __all__ = [
+    "CantileverAnalysis",
     "ClearanceInput",
     "ClearanceReservation",
     "ConnectivityAnalysis",
     "ContactAnalysis",
+    "DEFAULT_CANTILEVER_LIMIT",
     "DEFAULT_CONTACT_PIXEL_THRESHOLD",
+    "DEFAULT_EAVE_CANTILEVER_LIMIT",
     "FENCE_RAIL_CONTACT_MIN_PIXELS",
+    "HANGING_SUPPORT_WEIGHT",
+    "HORIZONTAL_STEP_WEIGHT",
+    "MAX_STEP_DOWN_16",
+    "MAX_STEP_UP_16",
     "PinholeCandidate",
+    "STRUCTURAL_CORBEL_WEIGHT",
     "ShapeResolver",
+    "TraversalAnalysis",
+    "VERTICAL_SUPPORT_WEIGHT",
     "VerificationEngine",
     "VisualShapeCache",
+    "WalkNode",
+    "analyze_cantilever",
     "analyze_connectivity",
     "analyze_contacts",
+    "analyze_traversal",
+    "detect_cantilever_and_column_violations",
     "detect_clearance_intrusions",
     "detect_edge_or_point_only_contacts",
     "detect_envelope_pinholes",
+    "detect_forbidden_blocks",
+    "detect_traversal_unreachable",
     "detect_ungrounded_components",
+    "detect_vanilla_survival_violations",
     "extract_non_air_cells",
     "face_contact_pixels",
     "has_canonical_support",
