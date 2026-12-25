@@ -53,6 +53,30 @@
         "axis": "x",
         "overhang": 1,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "medieval_stone",
+        "shaderMix": [0.0, 0.30, 0.65, 0.90, 1.0],
+        "weatheringScale": [0.0, 0.15, 0.50, 0.85, 1.0],
+        "baySpacing": 3,
+        "corbelStep": 2,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "plinth": 0.15,
+          "beamCorbel": 0.18,
+          "beltCourse": 0.25,
+          "columnBase": 0.30,
+          "columnCapital": 0.35,
+          "wallLantern": 0.45,
+          "bargeboard": 0.50,
+          "kneeBrace": 0.55,
+          "rafterTails": 0.60,
+          "ridgeFinial": 0.65,
+          "wallTrim": 0.70,
+          "shutter": 0.85,
+          "denseBand": 0.88,
+          "planterBox": 0.90
+        }
       }
     },
     "grand_hall": {
@@ -107,6 +131,30 @@
         "axis": "x",
         "overhang": 1,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "medieval_stone",
+        "shaderMix": [0.0, 0.25, 0.60, 0.88, 1.0],
+        "weatheringScale": [0.0, 0.05, 0.35, 0.70, 0.95],
+        "baySpacing": 4,
+        "corbelStep": 2,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "beamCorbel": 0.20,
+          "plinth": 0.25,
+          "columnBase": 0.25,
+          "columnCapital": 0.25,
+          "beltCourse": 0.35,
+          "wallLantern": 0.35,
+          "bargeboard": 0.35,
+          "rafterTails": 0.45,
+          "ridgeFinial": 0.50,
+          "shutter": 0.55,
+          "planterBox": 0.60,
+          "kneeBrace": 0.65,
+          "wallTrim": 0.75,
+          "denseBand": 0.90
+        }
       }
     },
     "japanese_hall": {
@@ -164,6 +212,30 @@
         "axis": "x",
         "overhang": 2,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "japanese_plaster_cedar",
+        "shaderMix": [0.0, 0.15, 0.45, 0.72, 0.90],
+        "weatheringScale": [0.0, 0.0, 0.10, 0.30, 0.55],
+        "baySpacing": 4,
+        "corbelStep": 2,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "rafterTails": 0.15,
+          "ridgeFinial": 0.18,
+          "bargeboard": 0.20,
+          "beamCorbel": 0.25,
+          "kneeBrace": 0.35,
+          "columnCapital": 0.35,
+          "wallLantern": 0.40,
+          "plinth": 0.45,
+          "columnBase": 0.50,
+          "beltCourse": 0.75,
+          "wallTrim": 0.75,
+          "planterBox": 0.90,
+          "denseBand": 0.90,
+          "shutter": 0.95
+        }
       }
     }
   },

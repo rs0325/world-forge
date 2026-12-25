@@ -28,6 +28,30 @@
         "axis": "x",
         "overhang": 1,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "timber_cottage",
+        "shaderMix": [0.0, 0.22, 0.58, 0.88, 1.0],
+        "weatheringScale": [0.0, 0.0, 0.28, 0.62, 0.92],
+        "baySpacing": 4,
+        "corbelStep": 3,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "beamCorbel": 0.20,
+          "bargeboard": 0.25,
+          "ridgeFinial": 0.30,
+          "shutter": 0.32,
+          "rafterTails": 0.35,
+          "columnCapital": 0.35,
+          "wallLantern": 0.40,
+          "plinth": 0.45,
+          "planterBox": 0.50,
+          "beltCourse": 0.60,
+          "columnBase": 0.65,
+          "kneeBrace": 0.70,
+          "wallTrim": 0.75,
+          "denseBand": 0.90
+        }
       }
     },
     "irimoya_manor": {
@@ -57,6 +81,30 @@
         "axis": "x",
         "overhang": 1,
         "backing": true
+      },
+      "decorationProfile": {
+        "shaderPreset": "japanese_plaster_cedar",
+        "shaderMix": [0.0, 0.18, 0.50, 0.78, 0.95],
+        "weatheringScale": [0.0, 0.0, 0.12, 0.35, 0.60],
+        "baySpacing": 4,
+        "corbelStep": 2,
+        "thresholds": {
+          "windowTrim": 0.15,
+          "rafterTails": 0.15,
+          "ridgeFinial": 0.18,
+          "bargeboard": 0.20,
+          "beamCorbel": 0.25,
+          "plinth": 0.35,
+          "kneeBrace": 0.35,
+          "columnCapital": 0.35,
+          "wallLantern": 0.40,
+          "columnBase": 0.45,
+          "beltCourse": 0.70,
+          "wallTrim": 0.75,
+          "planterBox": 0.85,
+          "denseBand": 0.90,
+          "shutter": 0.92
+        }
       }
     }
   },

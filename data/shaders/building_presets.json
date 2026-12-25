@@ -56,6 +56,12 @@
         "missing_blocks": 0.0,
         "vegetation": 0.15,
         "vine_max_length": 4
+      },
+      "decorationScaling": {
+        "lockMissingBlocksZero": true,
+        "maxVegetation": 0.55,
+        "mossScale": 1.0,
+        "crackScale": 1.0
       }
     },
     "timber_cottage": {
@@ -118,6 +124,12 @@
         "missing_blocks": 0.0,
         "vegetation": 0.10,
         "vine_max_length": 3
+      },
+      "decorationScaling": {
+        "lockMissingBlocksZero": true,
+        "maxVegetation": 0.45,
+        "mossScale": 1.0,
+        "crackScale": 0.8
       }
     },
     "copper_roof": {
@@ -170,6 +182,12 @@
         "cracks": { "amount": 0.0 },
         "missing_blocks": 0.0,
         "vegetation": 0.0
+      },
+      "decorationScaling": {
+        "lockMissingBlocksZero": true,
+        "maxVegetation": 0.0,
+        "mossScale": 0.0,
+        "crackScale": 0.0
       }
     },
     "japanese_plaster_cedar": {
@@ -225,6 +243,12 @@
         "missing_blocks": 0.0,
         "vegetation": 0.05,
         "vine_max_length": 3
+      },
+      "decorationScaling": {
+        "lockMissingBlocksZero": true,
+        "maxVegetation": 0.20,
+        "mossScale": 0.75,
+        "crackScale": 0.50
       }
     },
     "ancient_castle_weathering": {
@@ -283,6 +307,12 @@
         "missing_blocks": 0.08,
         "vegetation": 0.35,
         "vine_max_length": 5
+      },
+      "decorationScaling": {
+        "lockMissingBlocksZero": true,
+        "maxVegetation": 0.65,
+        "mossScale": 1.0,
+        "crackScale": 1.0
       }
     }
   }

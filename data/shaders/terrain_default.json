@@ -100,6 +100,72 @@
       ["minecraft:stone_slab[type=bottom]", 0.42],
       ["minecraft:andesite_slab[type=bottom]", 0.34],
       ["minecraft:cobblestone_slab[type=bottom]", 0.24]
+    ],
+    "decor_flora": [
+      ["minecraft:short_grass", 0.52],
+      ["minecraft:fern", 0.20],
+      ["minecraft:dandelion", 0.10],
+      ["minecraft:poppy", 0.08],
+      ["minecraft:oxeye_daisy", 0.05],
+      ["minecraft:cornflower", 0.05]
+    ],
+    "decor_pebble": [
+      ["minecraft:stone_slab[type=bottom]", 0.40],
+      ["minecraft:andesite_slab[type=bottom]", 0.35],
+      ["minecraft:cobblestone_slab[type=bottom]", 0.25]
+    ],
+    "decor_boulder": [
+      ["minecraft:cobblestone", 0.38],
+      ["minecraft:andesite", 0.32],
+      ["minecraft:mossy_cobblestone", 0.18],
+      ["minecraft:stone", 0.12]
     ]
+  },
+  "decorationProfiles": {
+    "plain": {
+      "enableSlabsAt": 0.20,
+      "enableSnowLayersAt": 0.20,
+      "enableTreesAt": 0.18,
+      "treeMinDistance": [999.0, 15.0, 10.0, 7.0, 5.2],
+      "floraCoverRate": [0.0, 0.08, 0.22, 0.45, 0.68],
+      "pebbleCoverRate": [0.0, 0.005, 0.015, 0.035, 0.06],
+      "boulderRate": [0.0, 0.001, 0.003, 0.007, 0.012]
+    },
+    "hill": {
+      "enableSlabsAt": 0.15,
+      "enableSnowLayersAt": 0.15,
+      "enableTreesAt": 0.15,
+      "treeMinDistance": [999.0, 13.5, 9.0, 6.2, 4.6],
+      "floraCoverRate": [0.0, 0.06, 0.18, 0.38, 0.58],
+      "pebbleCoverRate": [0.0, 0.015, 0.04, 0.08, 0.13],
+      "boulderRate": [0.0, 0.002, 0.006, 0.013, 0.022]
+    },
+    "mountain_ridge": {
+      "enableSlabsAt": 0.15,
+      "enableSnowLayersAt": 0.15,
+      "enableTreesAt": 0.25,
+      "treeMinDistance": [999.0, 16.0, 11.0, 7.8, 6.0],
+      "floraCoverRate": [0.0, 0.02, 0.06, 0.14, 0.22],
+      "pebbleCoverRate": [0.0, 0.035, 0.09, 0.18, 0.28],
+      "boulderRate": [0.0, 0.005, 0.015, 0.030, 0.048]
+    },
+    "valley": {
+      "enableSlabsAt": 0.15,
+      "enableSnowLayersAt": 0.15,
+      "enableTreesAt": 0.15,
+      "treeMinDistance": [999.0, 13.0, 8.5, 6.0, 4.5],
+      "floraCoverRate": [0.0, 0.07, 0.20, 0.42, 0.62],
+      "pebbleCoverRate": [0.0, 0.02, 0.05, 0.10, 0.16],
+      "boulderRate": [0.0, 0.003, 0.009, 0.018, 0.030]
+    },
+    "coastal": {
+      "enableSlabsAt": 0.15,
+      "enableSnowLayersAt": 0.15,
+      "enableTreesAt": 0.20,
+      "treeMinDistance": [999.0, 14.5, 9.5, 6.8, 5.2],
+      "floraCoverRate": [0.0, 0.04, 0.12, 0.26, 0.42],
+      "pebbleCoverRate": [0.0, 0.025, 0.07, 0.14, 0.22],
+      "boulderRate": [0.0, 0.002, 0.007, 0.015, 0.025]
+    }
   }
 }

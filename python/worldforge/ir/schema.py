@@ -180,6 +180,7 @@ class NormalizedPart:
     structural: bool
     stage: str
     id: str | None = None
+    min_density: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -197,12 +198,15 @@ class NormalizedPart:
         }
         if self.id is not None:
             result["id"] = self.id
+        if self.min_density is not None:
+            result["minDensity"] = self.min_density
         return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedPart:
         size_raw = data.get("size")
         size = (int(size_raw[0]), int(size_raw[1])) if size_raw is not None else None
+        raw_min_d = data.get("minDensity", data.get("min_density"))
         return cls(
             source_id=str(data["sourceId"]),
             id=data.get("id"),
@@ -216,6 +220,7 @@ class NormalizedPart:
             props=dict(data.get("props", {})),
             structural=bool(data.get("structural", False)),
             stage=str(data.get("stage", "openings_trims")),
+            min_density=float(raw_min_d) if raw_min_d is not None else None,
         )
 
 
@@ -488,6 +493,7 @@ class NormalizedBuilding:
     plinth: PlinthSpec | None = None
     secondary_masses: tuple[SecondaryMassSpec, ...] = ()
     chimneys: tuple[ChimneySpec, ...] = ()
+    decoration_density: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -510,6 +516,8 @@ class NormalizedBuilding:
             result["secondaryMasses"] = [m.to_dict() for m in self.secondary_masses]
         if self.chimneys:
             result["chimneys"] = [c.to_dict() for c in self.chimneys]
+        if self.decoration_density is not None:
+            result["decorationDensity"] = self.decoration_density
         return result
 
     @classmethod
@@ -519,6 +527,7 @@ class NormalizedBuilding:
         plinth_raw = data.get("plinth")
         masses_raw = data.get("secondaryMasses", data.get("secondary_masses", ()))
         chimneys_raw = data.get("chimneys", ())
+        raw_dd = data.get("decorationDensity", data.get("decoration_density"))
         return cls(
             id=str(data["id"]),
             source_id=str(data["sourceId"]),
@@ -552,6 +561,7 @@ class NormalizedBuilding:
                 c if isinstance(c, ChimneySpec) else ChimneySpec.from_dict(c)
                 for c in chimneys_raw
             ),
+            decoration_density=float(raw_dd) if raw_dd is not None else None,
         )
 
 
@@ -568,6 +578,7 @@ class NormalizedIR:
     next_part_seq: dict[str, int] = field(default_factory=dict)
     material_shader: dict[str, Any] | str | None = None
     weathering: dict[str, Any] | None = None
+    decoration_density: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -587,6 +598,8 @@ class NormalizedIR:
             )
         if self.weathering is not None:
             result["weathering"] = dict(self.weathering)
+        if self.decoration_density is not None:
+            result["decorationDensity"] = self.decoration_density
         return result
 
     @classmethod
@@ -601,6 +614,7 @@ class NormalizedIR:
             material_shader = None
         raw_weather = data.get("weathering")
         weathering = dict(raw_weather) if isinstance(raw_weather, Mapping) else None
+        raw_dd = data.get("decorationDensity", data.get("decoration_density"))
         return cls(
             ir_version=str(data.get("irVersion", NORMALIZED_IR_VERSION)),
             style=str(data["style"]),
@@ -611,6 +625,7 @@ class NormalizedIR:
             next_part_seq={str(k): int(v) for k, v in data.get("nextPartSeq", {}).items()},
             material_shader=material_shader,
             weathering=weathering,
+            decoration_density=float(raw_dd) if raw_dd is not None else None,
         )
 
 

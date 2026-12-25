@@ -350,3 +350,36 @@ def test_boundary_trunk_without_crossing_canopy_is_natural(tmp_path):
         left.set(Vec3(15, y, 8), BlockState.of("minecraft:oak_log"), source_id="vegetation.tree.oak.15_8.trunk")
     spool = _write_two_tiles_spool(tmp_path / "natural.spool", left, right)
     assert verify_tile_boundary_continuity(spool, tile_x=16, tile_z=16).ok
+
+
+def test_boundary_checker_detects_partial_canopy_severance_with_same_tree_id(tmp_path: Path) -> None:
+    """同一 tree_id が反対側境界の別高さ（根元）に存在しても、樹冠の部分欠落を SEVERED_TREE として検出すること。"""
+    left_box = AABB(Vec3(0, 0, 0), Vec3(15, 31, 15))
+    right_box = AABB(Vec3(16, 0, 0), Vec3(31, 31, 15))
+    left = RegionVolume(left_box)
+    right = RegionVolume(right_box)
+    dirt = BlockState.parse("minecraft:dirt")
+    leaves = BlockState.of("minecraft:oak_leaves", persistent="true")
+    log = BlockState.of("minecraft:oak_log", axis="y")
+
+    left.set_box(AABB(Vec3(0, 0, 0), Vec3(15, 4, 15)), (dirt,), None, source_id="terrain.strata.subsoil")
+    right.set_box(AABB(Vec3(16, 0, 0), Vec3(31, 4, 15)), (dirt,), None, source_id="terrain.strata.subsoil")
+
+    prefix = "vegetation.tree.oak.15_8"
+    # 低い位置 (y=5..7) では境界両側 (x=15, x=16) に同一 tree_id の根元が存在する
+    for y in range(5, 8):
+        left.set(Vec3(15, y, 8), log, source_id=f"{prefix}.root")
+        right.set(Vec3(16, y, 8), log, source_id=f"{prefix}.root")
+
+    # 上部の樹冠 (y=14..18, z=6..10) は左タイル (x=14, x=15) だけ存在し、右タイル (x=16) で丸ごと欠落
+    for y in range(14, 19):
+        for z in range(6, 11):
+            left.set(Vec3(14, y, z), leaves, source_id=f"{prefix}.leaves")
+            left.set(Vec3(15, y, z), leaves, source_id=f"{prefix}.leaves")
+
+    spool = _write_two_tiles_spool(tmp_path / "partial_severed_tree.spool", left, right)
+    report = verify_tile_boundary_continuity(spool, tile_x=16, tile_z=16)
+
+    assert not report.ok
+    assert report.severed_trees >= 1
+    assert any(i.kind == "SEVERED_TREE" for i in report.issues)
