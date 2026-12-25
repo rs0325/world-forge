@@ -11,7 +11,15 @@ import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
-from worldforge.ir.parts import resolve_role_block
+from worldforge.ir.parts import (
+    _derive_variant_id,
+    _is_empty_cell,
+    _is_solid_cell,
+    _make_glazing_state,
+    _place_around_column,
+    _resolve_derived_slab,
+    resolve_role_block,
+)
 from worldforge.ir.schema import ClearanceReservation, LocalFrame, NormalizedPart
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -98,6 +106,30 @@ def _cross(a: Vec3, b: Vec3) -> Vec3:
         a.z * b.x - a.x * b.z,
         a.x * b.y - a.y * b.x,
     )
+
+
+_OPPOSITE: dict[str, str] = {
+    "north": "south",
+    "south": "north",
+    "east": "west",
+    "west": "east",
+}
+
+
+def _vec_to_direction(vec: Vec3) -> str:
+    for name, dvec in DIRECTIONS.items():
+        if dvec == vec:
+            return name
+    raise WorldForgeError(f"単位方位ベクトルではありません: {vec}")
+
+
+def _is_wood_block(block_id: str) -> bool:
+    wood_tokens = (
+        "oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
+        "mangrove", "cherry", "bamboo", "crimson", "warped", "pale_oak",
+        "_planks", "_log", "_wood", "_fence",
+    )
+    return any(tok in block_id for tok in wood_tokens)
 
 
 def _disc_offsets(radius: float) -> set[tuple[int, int]]:
@@ -347,6 +379,11 @@ def generate_arch(
     spring_height: int = 0,
     carve_opening: bool = True,
     include_spandrel: bool = False,
+    smooth_intrados: bool = False,
+    stair_block: BlockState | str | None = None,
+    slab_block: BlockState | str | None = None,
+    keystone_block: BlockState | str | None = None,
+    impost_block: BlockState | str | None = None,
 ) -> PrimitiveResult:
     """半円・尖頭・欠円アーチを生成し、全アーチ部材の面接触と内側開口の自動 carve を保証する。
 
@@ -369,6 +406,8 @@ def generate_arch(
         raise WorldForgeError(f"normal は north/south/east/west のいずれかが必要です: {normal!r}")
 
     state = _to_block_state(block)
+    keystone_state = _to_block_state(keystone_block) if keystone_block is not None else None
+    impost_state = _to_block_state(impost_block) if impost_block is not None else None
     w_axis = DIRECTIONS[normal]
     v_axis = Vec3(0, 1, 0)
     u_axis = _cross(v_axis, w_axis)
@@ -401,6 +440,59 @@ def generate_arch(
                 if (u, v) not in opening_2d:
                     ring_2d.add((u, v))
 
+    # 要石（クラウン頂点）と起拱受け（spring_height - 1 の左右脚部）座標集合
+    crown_v = max_open_v + 1
+    keystone_coords: set[tuple[int, int]] = set()
+    if keystone_state is not None:
+        if span % 2 == 1:
+            keystone_coords.add((span // 2, crown_v))
+        else:
+            keystone_coords.add((span // 2 - 1, crown_v))
+            keystone_coords.add((span // 2, crown_v))
+    impost_coords: set[tuple[int, int]] = set()
+    if impost_state is not None:
+        impost_v = max(0, spring_height - 1)
+        impost_coords.add((-1, impost_v))
+        impost_coords.add((span, impost_v))
+
+    # 内周曲線平滑化（逆さ階段＋クラウン直下上付きスラブ）
+    intrados_cells: dict[tuple[int, int], BlockState] = {}
+    if smooth_intrados:
+        resolved_stair = (
+            _to_block_state(stair_block)
+            if stair_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
+        )
+        resolved_slab = (
+            _to_block_state(slab_block)
+            if slab_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "slab", "minecraft:stone_brick_slab"))
+        )
+        dir_neg_u = _vec_to_direction(Vec3(-u_axis.x, 0, -u_axis.z))
+        dir_pos_u = _vec_to_direction(Vec3(u_axis.x, 0, u_axis.z))
+        min_smooth_v = max(1, spring_height)
+        for u, v in sorted(opening_2d, key=lambda p: (p[1], p[0])):
+            if v < min_smooth_v:
+                continue
+            if (u, v + 1) not in ring_2d:
+                continue
+            left_ring = (u - 1, v) in ring_2d
+            right_ring = (u + 1, v) in ring_2d
+            if left_ring and not right_ring:
+                intrados_cells[(u, v)] = (
+                    resolved_stair.with_property("facing", dir_neg_u)
+                    .with_property("half", "top")
+                    .with_property("shape", "straight")
+                )
+            elif right_ring and not left_ring:
+                intrados_cells[(u, v)] = (
+                    resolved_stair.with_property("facing", dir_pos_u)
+                    .with_property("half", "top")
+                    .with_property("shape", "straight")
+                )
+            elif not left_ring and not right_ring and v == max_open_v:
+                intrados_cells[(u, v)] = resolved_slab.with_property("type", "top")
+
     placed: list[Vec3] = []
     carved: list[Vec3] = []
 
@@ -408,10 +500,21 @@ def generate_arch(
         w_offset = w_axis * (-depth_idx)
         for u, v in sorted(ring_2d, key=lambda p: (p[1], p[0])):
             pos = origin + (u_axis * u) + (v_axis * v) + w_offset
-            volume.set(pos, state, source_id=source_id)
+            cell_state = state
+            if keystone_state is not None and (u, v) in keystone_coords:
+                cell_state = keystone_state
+            elif impost_state is not None and (u, v) in impost_coords:
+                cell_state = impost_state
+            volume.set(pos, cell_state, source_id=source_id)
+            placed.append(pos)
+        for (u, v), smooth_state in sorted(intrados_cells.items(), key=lambda item: (item[0][1], item[0][0])):
+            pos = origin + (u_axis * u) + (v_axis * v) + w_offset
+            volume.set(pos, smooth_state, source_id=source_id)
             placed.append(pos)
         if carve_opening:
             for u, v in sorted(opening_2d, key=lambda p: (p[1], p[0])):
+                if (u, v) in intrados_cells:
+                    continue
                 pos = origin + (u_axis * u) + (v_axis * v) + w_offset
                 volume.set(pos, _AIR, source_id=source_id)
                 carved.append(pos)
@@ -456,6 +559,9 @@ def generate_stairs(
     source_id: str = "primitive.stairs",
     headroom: int = 3,
     fill_under: bool = True,
+    handrail: bool = False,
+    handrail_block: BlockState | str = "minecraft:oak_fence",
+    open_under: bool = False,
 ) -> PrimitiveResult:
     """直線階段および踊り場付き L字階段を生成し、全段・踊り場の頭上 ``headroom`` マスを自動 carve する。"""
     if direction not in HORIZONTAL:
@@ -474,12 +580,14 @@ def generate_stairs(
     base_stair = _to_block_state(stair_block)
     landing_state = _to_block_state(landing_block)
     support_state = _to_block_state(support_block) if support_block is not None else landing_state
+    handrail_state = _to_block_state(handrail_block)
 
     placed: list[Vec3] = []
     carved: list[Vec3] = []
     landings: list[Vec3] = []
     carved_set: set[Vec3] = set()
     placed_set: set[Vec3] = set()
+    handrail_candidates: list[tuple[Vec3, BlockState]] = []
 
     def _carve_above(pos: Vec3) -> None:
         for dy in range(1, headroom + 1):
@@ -490,7 +598,20 @@ def generate_stairs(
                     carved_set.add(cpos)
                     carved.append(cpos)
 
-    def _place_support(pos: Vec3) -> None:
+    def _place_support(pos: Vec3, step_dir: str | None = None) -> None:
+        if open_under:
+            if pos.y > start.y and step_dir is not None:
+                spos = Vec3(pos.x, pos.y - 1, pos.z)
+                if spos not in placed_set:
+                    stringer = (
+                        base_stair.with_property("facing", _OPPOSITE[step_dir])
+                        .with_property("half", "top")
+                        .with_property("shape", "straight")
+                    )
+                    volume.set(spos, stringer, source_id=source_id)
+                    placed_set.add(spos)
+                    placed.append(spos)
+            return
         if not fill_under:
             return
         for y in range(start.y, pos.y):
@@ -499,6 +620,15 @@ def generate_stairs(
                 volume.set(spos, support_state, source_id=source_id)
                 placed_set.add(spos)
                 placed.append(spos)
+
+    def _flush_handrails() -> None:
+        if not handrail:
+            return
+        for hpos, hstate in handrail_candidates:
+            if hpos not in placed_set and hpos not in carved_set:
+                volume.set(hpos, hstate, source_id=source_id)
+                placed_set.add(hpos)
+                placed.append(hpos)
 
     fwd1 = DIRECTIONS[direction]
     lat1 = DIRECTIONS[_CW[direction]]
@@ -509,13 +639,18 @@ def generate_stairs(
         for step in range(height):
             for w in range(width):
                 pos = start + (fwd1 * step) + (lat1 * w) + Vec3(0, step, 0)
-                _place_support(pos)
+                _place_support(pos, direction)
                 volume.set(pos, stair_state, source_id=source_id)
                 placed_set.add(pos)
                 placed.append(pos)
                 _carve_above(pos)
+                if handrail and w == width - 1:
+                    outer = pos + lat1
+                    handrail_candidates.append((outer, landing_state))
+                    handrail_candidates.append((Vec3(outer.x, outer.y + 1, outer.z), handrail_state))
                 if step == height - 1 and w == 0:
                     end_pos = pos
+        _flush_handrails()
         clearances = (
             (
                 ClearanceReservation(
@@ -544,11 +679,15 @@ def generate_stairs(
     for step in range(split):
         for w in range(width):
             pos = start + (fwd1 * step) + (lat1 * w) + Vec3(0, step, 0)
-            _place_support(pos)
+            _place_support(pos, direction)
             volume.set(pos, stair_state1, source_id=source_id)
             placed_set.add(pos)
             placed.append(pos)
             _carve_above(pos)
+            if handrail and w == width - 1:
+                outer = pos + lat1
+                handrail_candidates.append((outer, landing_state))
+                handrail_candidates.append((Vec3(outer.x, outer.y + 1, outer.z), handrail_state))
 
     # 踊り場（高さ = start.y + split - 1 の水平面を width × width で配置）
     landing_y = start.y + split - 1
@@ -557,7 +696,7 @@ def generate_stairs(
     for dl in range(width):
         for w in range(width):
             lpos = landing_origin + (fwd1 * dl) + (lat1 * w)
-            _place_support(lpos)
+            _place_support(lpos, None)
             volume.set(lpos, landing_state, source_id=source_id)
             placed_set.add(lpos)
             placed.append(lpos)
@@ -578,14 +717,19 @@ def generate_stairs(
     for idx, step in enumerate(range(split, height)):
         for w in range(width):
             pos = second_origin + (fwd2 * idx) + (lat2 * w) + Vec3(0, idx + 1, 0)
-            _place_support(pos)
+            _place_support(pos, dir2)
             volume.set(pos, stair_state2, source_id=source_id)
             placed_set.add(pos)
             placed.append(pos)
             _carve_above(pos)
+            if handrail and w == width - 1:
+                outer = pos + lat2
+                handrail_candidates.append((outer, landing_state))
+                handrail_candidates.append((Vec3(outer.x, outer.y + 1, outer.z), handrail_state))
             if step == height - 1 and w == 0:
                 end_pos = pos
 
+    _flush_handrails()
     clearances = (
         (
             ClearanceReservation(
@@ -620,6 +764,9 @@ def generate_spiral_stairs(
     source_id: str = "primitive.spiral_stairs",
     headroom: int = 3,
     start_step: int = 0,
+    handrail: bool = False,
+    handrail_block: BlockState | str = "minecraft:oak_fence",
+    light_steps: bool = False,
 ) -> PrimitiveResult:
     """中心柱付き螺旋階段を生成し、全段・踊り場の頭上 ``headroom`` マスを自動 carve する。
 
@@ -636,13 +783,24 @@ def generate_spiral_stairs(
 
     pillar_state = _to_block_state(pillar_block)
     base_stair = _to_block_state(stair_block)
-    landing_state = _to_block_state(landing_block)
+    raw_landing = _to_block_state(landing_block)
+    if light_steps:
+        slab_id = (
+            raw_landing.id
+            if raw_landing.id.endswith("_slab")
+            else _derive_variant_id(raw_landing.id, "slab", "minecraft:oak_slab")
+        )
+        landing_state = BlockState.of(slab_id, type="top")
+    else:
+        landing_state = raw_landing
+    handrail_state = _to_block_state(handrail_block)
     ring = _SPIRAL_RING_CW if clockwise else _SPIRAL_RING_CCW
 
     placed: list[Vec3] = []
     carved: list[Vec3] = []
     landings: list[Vec3] = []
     step_cells: list[tuple[Vec3, BlockState, bool]] = []
+    handrail_positions: list[Vec3] = []
 
     # 1. 中心柱を底面から最上段+headroom まで連続構築（接地連結のアンカー）
     pillar_top_y = center.y + height + headroom - 1
@@ -678,6 +836,8 @@ def generate_spiral_stairs(
                 for rz in range(1, radius + 1):
                     pos = Vec3(center.x + dx * rx, y, center.z + dz * rz)
                     step_cells.append((pos, state, True))
+                    if handrail and rx == radius and rz == radius:
+                        handrail_positions.append(Vec3(pos.x, pos.y + 1, pos.z))
                     if idx == total_steps - 1 and rx == 1 and rz == 1:
                         end_pos = pos
         else:
@@ -688,24 +848,29 @@ def generate_spiral_stairs(
                     end_pos = pos
 
     occupied_steps = {pos for pos, _, _ in step_cells} | pillar_positions
+    valid_handrails = [p for p in handrail_positions if p not in occupied_steps]
+    occupied_all = occupied_steps | set(valid_handrails)
 
-    # 3. 頭上 headroom マスを carve（ただし他段・中心柱は保護）
+    # 3. 頭上 headroom マスを carve（ただし他段・中心柱・手すりは保護）
     carved_set: set[Vec3] = set()
     for pos, _, _ in step_cells:
         for h in range(1, headroom + 1):
             cpos = Vec3(pos.x, pos.y + h, pos.z)
-            if cpos not in occupied_steps:
+            if cpos not in occupied_all:
                 volume.set(cpos, _AIR, source_id=source_id)
                 if cpos not in carved_set:
                     carved_set.add(cpos)
                     carved.append(cpos)
 
-    # 4. 階段・踊り場を配置
+    # 4. 階段・踊り場・手すりを配置
     for pos, state, is_landing in step_cells:
         volume.set(pos, state, source_id=source_id)
         placed.append(pos)
         if is_landing:
             landings.append(pos)
+    for hpos in valid_handrails:
+        volume.set(hpos, handrail_state, source_id=source_id)
+        placed.append(hpos)
 
     clearances = (
         (
@@ -755,11 +920,14 @@ def expand_large_building_part(
 
     if ptype == "opening.arch_window":
         arch_type = str(part.props.get("archType", "semicircular"))
+        smooth_intrados = bool(part.props.get("smoothIntrados", True))
         arch_block = resolve_role_block(roles, "arch_stone", "minecraft:stone_bricks")
-        glazing = resolve_role_block(roles, "glazing", "minecraft:glass_pane")
+        glazing = _make_glazing_state(roles)
+        normal = frame.host if frame.host in HORIZONTAL else "south"
         origin = frame.to_world(u0 + 1, v0, w0)
         inner_span = max(3, width - 2)
         inner_h = max(2, height - 1)
+        # 壁内 w0 はフルブロックリング＋全面ガラスで気密 (ENVELOPE_GAP=0) を確保
         res = generate_arch(
             volume,
             origin,
@@ -767,13 +935,58 @@ def expand_large_building_part(
             height=inner_h,
             thickness=1,
             arch_type=arch_type,
-            normal=frame.host if frame.host in HORIZONTAL else "south",
+            normal=normal,
             block=arch_block,
             source_id=sid,
             carve_opening=True,
+            smooth_intrados=False,
         )
         for pos in res.carved_cells:
             volume.set(pos, frame.transform_state(glazing), source_id=sid)
+
+        # 外周 w0+1 に平滑アーチ額縁（逆さ階段内周・要石・起拱受け）と突出窓台を重ねる
+        if smooth_intrados:
+            keystone = (
+                resolve_role_block(roles, "keystone", "minecraft:chiseled_stone_bricks")
+                if "keystone" in roles
+                else None
+            )
+            impost = (
+                resolve_role_block(roles, "impost", "minecraft:polished_andesite")
+                if "impost" in roles
+                else None
+            )
+            stair_block = (
+                resolve_role_block(roles, "trim_stairs", "minecraft:stone_brick_stairs")
+                if "trim_stairs" in roles
+                else None
+            )
+            origin_front = frame.to_world(u0 + 1, v0, w0 + 1)
+            generate_arch(
+                volume,
+                origin_front,
+                span=inner_span,
+                height=inner_h,
+                thickness=1,
+                arch_type=arch_type,
+                normal=normal,
+                block=arch_block,
+                source_id=sid,
+                carve_opening=False,
+                smooth_intrados=True,
+                stair_block=stair_block,
+                keystone_block=keystone,
+                impost_block=impost,
+            )
+
+        sill_slab = _resolve_derived_slab(
+            roles, "window_sill_slab", "arch_stone", "minecraft:stone_brick_slab", slab_type="top",
+        )
+        for u in range(u0, u0 + width):
+            sill_pos = frame.to_world(u, v0 - 1, w0 + 1)
+            if _is_empty_cell(volume, sill_pos):
+                _put(u, v0 - 1, w0 + 1, sill_slab)
+
         return [
             ClearanceReservation(
                 owner_id=sid,
@@ -787,23 +1000,72 @@ def expand_large_building_part(
         ]
 
     if ptype == "opening.portico_entry":
-        pillar = resolve_role_block(roles, "pillar", "minecraft:stone_bricks")
-        roof_slab = resolve_role_block(roles, "portico_slab", "minecraft:stone_brick_slab", type="top")
+        pillar_ref = resolve_role_block(roles, "pillar", "minecraft:stone_bricks")
+        foundation = resolve_role_block(roles, "foundation", roles.get("column_base", "minecraft:stone_bricks"))
+        col_base = resolve_role_block(roles, "column_base", foundation.id)
+        if "portico_post" in roles:
+            post = resolve_role_block(roles, "portico_post", "minecraft:stone_brick_wall")
+        elif _is_wood_block(pillar_ref.id):
+            post = BlockState.of(_derive_variant_id(pillar_ref.id, "fence", "minecraft:oak_fence"))
+        else:
+            post = BlockState.of(_derive_variant_id(pillar_ref.id, "wall", "minecraft:stone_brick_wall"))
+        capital = resolve_role_block(
+            roles, "capital_stairs", roles.get("trim_stairs", "minecraft:stone_brick_stairs"),
+            facing="north", half="top", shape="straight",
+        )
+        roof_slab = resolve_role_block(roles, "portico_slab", "minecraft:stone_brick_slab", type="bottom")
+        eave_left = resolve_role_block(
+            roles, "trim_stairs", "minecraft:stone_brick_stairs",
+            facing="east", half="bottom", shape="straight",
+        )
+        eave_right = resolve_role_block(
+            roles, "trim_stairs", "minecraft:stone_brick_stairs",
+            facing="west", half="bottom", shape="straight",
+        )
+        lintel = resolve_role_block(
+            roles, "trim_stairs", "minecraft:stone_brick_stairs",
+            facing="north", half="top", shape="straight",
+        )
         door_lo = resolve_role_block(roles, "door", "minecraft:oak_door", facing="north", half="lower", hinge="left", open="false")
         door_hi = resolve_role_block(roles, "door", "minecraft:oak_door", facing="north", half="upper", hinge="left", open="false")
+
         mid = u0 + width // 2
         _put(mid, v0, w0, door_lo)
         _put(mid, v0 + 1, w0, door_hi)
-        for v in range(v0 - 1, v0 + height):
-            _put(u0, v, w0 + 1, pillar)
-            _put(u0 + width - 1, v, w0 + 1, pillar)
+        _put(mid, v0 + 2, w0, lintel)
+
+        # 奥行 w0+1..w0+2 のポーチ石床接地（v0-1）
         for u in range(u0, u0 + width):
-            _put(u, v0 + height, w0 + 1, roof_slab)
+            _put(u, v0 - 1, w0 + 1, foundation)
+            _put(u, v0 - 1, w0 + 2, foundation)
+
+        # 前縁 w0+2 の両端にのみ細身3段柱（礎石 -> 細身ポスト -> 逆さ階段柱頭）を配置し w0+1 側面を開放
+        for u_side in (u0, u0 + width - 1):
+            _put(u_side, v0, w0 + 2, col_base)
+            for v in range(v0 + 1, v0 + height - 1):
+                _put(u_side, v, w0 + 2, post)
+            _put(u_side, v0 + height - 1, w0 + 2, capital)
+
+        # 切妻ペディメント庇 (w0+1..w0+2, v0+height)
+        for dw in (1, 2):
+            for u in range(u0, u0 + width):
+                if u == u0:
+                    _put(u, v0 + height, w0 + dw, eave_left)
+                elif u == u0 + width - 1:
+                    _put(u, v0 + height, w0 + dw, eave_right)
+                else:
+                    _put(u, v0 + height, w0 + dw, roof_slab)
+
+        # height >= 4 時は天井裏 (mid, v0+height-1, w0+1) に吊りランタン
+        if height >= 4:
+            lantern = resolve_role_block(roles, "lantern", "minecraft:lantern", hanging="true")
+            _put(mid, v0 + height - 1, w0 + 1, lantern)
+
         return [
             ClearanceReservation(
                 owner_id=sid,
                 kind="portico_passage",
-                bounds=frame.to_world_aabb((mid, mid), (v0, v0 + 1), (w0 + 1, w0 + 1)),
+                bounds=frame.to_world_aabb((mid, mid), (v0, v0 + 1), (w0 + 1, w0 + 2)),
             )
         ]
 
@@ -826,21 +1088,69 @@ def expand_large_building_part(
         ]
 
     if ptype == "joint.column_base":
+        corner_slab = _resolve_derived_slab(
+            roles, "column_base_slab", "column_base", "minecraft:stone_brick_slab", slab_type="bottom",
+        )
         plinth = resolve_role_block(roles, "column_base", "minecraft:polished_andesite")
         for u in range(u0, u0 + width):
-            _put(u, v0, w0 + 1, plinth)
+            _place_around_column(
+                volume,
+                frame,
+                u,
+                v0,
+                w0,
+                roles,
+                "capital_stairs",
+                "minecraft:stone_brick_stairs",
+                is_base=True,
+                source_id=sid,
+                corner_slab=corner_slab,
+            )
+            under_front = frame.to_world(u, v0 - 1, w0 + 1)
+            if _is_empty_cell(volume, under_front):
+                _put(u, v0 - 1, w0 + 1, plinth)
         return []
 
     if ptype == "joint.knee_brace":
-        brace = resolve_role_block(roles, "brace_stairs", "minecraft:spruce_stairs", facing="north", half="top", shape="straight")
+        brace = resolve_role_block(
+            roles, "brace_stairs", "minecraft:spruce_stairs",
+            facing="north", half="top", shape="straight",
+        )
+        if "knee_brace_post" in roles:
+            post = resolve_role_block(roles, "knee_brace_post", "minecraft:spruce_fence")
+        elif _is_wood_block(brace.id):
+            post = BlockState.of(_derive_variant_id(brace.id, "fence", "minecraft:spruce_fence"))
+        else:
+            post = BlockState.of(_derive_variant_id(brace.id, "wall", "minecraft:stone_brick_wall"))
+        top_slab = _resolve_derived_slab(
+            roles, "rafter_slab", "brace_stairs", "minecraft:spruce_slab", slab_type="top",
+        )
         for u in range(u0, u0 + width):
+            # 垂直受け材 (v0-1, w0+1)
+            if _is_empty_cell(volume, frame.to_world(u, v0 - 1, w0 + 1)):
+                _put(u, v0 - 1, w0 + 1, post)
+            # 斜め方杖 (v0, w0+1)
             _put(u, v0, w0 + 1, brace)
+            # 上段受けスラブ: 軒裏 (v0+1, w0+1) がソリッドなら先端 (v0+1, w0+2)、空きなら直上 (v0+1, w0+1) へ面接触配置
+            if _is_solid_cell(volume, frame.to_world(u, v0 + 1, w0 + 1)):
+                if _is_empty_cell(volume, frame.to_world(u, v0 + 1, w0 + 2)):
+                    _put(u, v0 + 1, w0 + 2, top_slab)
+            else:
+                _put(u, v0 + 1, w0 + 1, top_slab)
         return []
 
     if ptype == "eave.rafter_tails":
-        rafter = resolve_role_block(roles, "rafter_slab", "minecraft:spruce_slab", type="top")
-        for u in range(u0, u0 + width, 2):
-            _put(u, v0, w0 + 1, rafter)
+        rafter_stair = resolve_role_block(
+            roles, "roof_backing", "minecraft:spruce_stairs",
+            facing="north", half="top", shape="straight",
+        )
+        rafter_slab = resolve_role_block(roles, "rafter_slab", "minecraft:spruce_slab", type="top")
+        for idx, u in enumerate(range(u0, u0 + width)):
+            if idx % 2 == 0:
+                _put(u, v0, w0 + 1, rafter_stair)
+                _put(u, v0, w0 + 2, rafter_slab)
+            else:
+                _put(u, v0, w0 + 1, rafter_slab)
         return []
 
     if ptype == "trim.belt_course_mitered":
@@ -851,19 +1161,84 @@ def expand_large_building_part(
 
     if ptype == "prop.bookshelf_wall":
         shelf = resolve_role_block(roles, "bookshelf", "minecraft:bookshelf")
-        for u in range(u0, u0 + width):
-            for v in range(v0, v0 + height):
-                _put(u, v, w0, shelf)
+        pilaster = resolve_role_block(roles, "pillar", "minecraft:spruce_log")
+        if pilaster.id.endswith("_log") or pilaster.id.endswith("_wood"):
+            pilaster = pilaster.with_defaults({"axis": "y"})
+        cornice_stair = resolve_role_block(
+            roles, "trim_stairs", "minecraft:spruce_stairs",
+            facing="north", half="top", shape="straight",
+        )
+        cornice_slab = _resolve_derived_slab(
+            roles, "table_top", "trim_stairs", "minecraft:spruce_slab", slab_type="bottom",
+        )
+        baseboard = _resolve_derived_slab(
+            roles, "table_top", "trim_stairs", "minecraft:spruce_slab", slab_type="bottom",
+        )
+
+        if frame.host in HORIZONTAL:
+            for u in range(u0, u0 + width):
+                is_edge = width >= 3 and u in (u0, u0 + width - 1)
+                for v in range(v0, v0 + height):
+                    _put(u, v, w0, pilaster if is_edge else shelf)
+                # 上冠コーニス (v0 + height が空きのとき)
+                if _is_empty_cell(volume, frame.to_world(u, v0 + height, w0)):
+                    _put(u, v0 + height, w0, cornice_stair if is_edge else cornice_slab)
+                # 下部巾木トリム (v0, w0+1 が空きのとき)
+                if _is_empty_cell(volume, frame.to_world(u, v0, w0 + 1)):
+                    _put(u, v0, w0 + 1, baseboard)
+        else:
+            # floor ホスト時: w0 に本棚＋両端ピラスター、w0+1 に上冠スラブ
+            for u in range(u0, u0 + width):
+                is_edge = width >= 3 and u in (u0, u0 + width - 1)
+                for v in range(v0, v0 + height):
+                    _put(u, v, w0, pilaster if is_edge else shelf)
+                    if _is_empty_cell(volume, frame.to_world(u, v, w0 + 1)):
+                        _put(u, v, w0 + 1, cornice_slab)
         return []
 
     if ptype == "prop.dining_table_set":
-        table = resolve_role_block(roles, "table_top", "minecraft:spruce_slab", type="top")
+        table_slab = resolve_role_block(roles, "table_top", "minecraft:spruce_slab", type="top")
         leg = resolve_role_block(roles, "table_leg", "minecraft:spruce_fence")
-        chair = resolve_role_block(roles, "chair_stairs", "minecraft:oak_stairs", facing="south", half="bottom", shape="straight")
+        cap = resolve_role_block(
+            roles, "shutter", "minecraft:spruce_trapdoor",
+            facing="south", half="bottom", open="false",
+        )
+        # floor フレーム (facing="south" 基準): v 軸は北 (-Z)、w 軸は上 (+Y)
+        # v_table の北側 (v_table + 1) の椅子は背もたれ北 (facing="north") でテーブル向き
+        # v_table の南側 (v_table - 1) の椅子は背もたれ南 (facing="south") でテーブル向き
+        chair_north_side = resolve_role_block(
+            roles, "chair_stairs", "minecraft:oak_stairs",
+            facing="north", half="bottom", shape="straight",
+        )
+        chair_south_side = resolve_role_block(
+            roles, "chair_stairs", "minecraft:oak_stairs",
+            facing="south", half="bottom", shape="straight",
+        )
+
+        depth = height
+        v_table = v0 + 1 if depth >= 3 else v0
+
+        # 全幅連続天板: 両端に脚 (w0) + 脚上フラット天板キャップ (w0+1)、中間に上付きスラブ (w0)
         for u in range(u0, u0 + width):
-            _put(u, v0, w0, leg if u in (u0, u0 + width - 1) else table)
-        if height >= 2:
-            _put(u0 + width // 2, v0 + 1, w0, chair)
+            if u in (u0, u0 + width - 1):
+                _put(u, v_table, w0, leg)
+                _put(u, v_table, w0 + 1, cap)
+            else:
+                _put(u, v_table, w0, table_slab)
+
+        # 椅子は必ず床上 w0 のテーブル側面へテーブル向きで配置
+        chair_us = (
+            list(range(u0 + 1, u0 + width - 1))
+            if width >= 3
+            else [u0 + width // 2]
+        )
+        if depth >= 3:
+            for u in chair_us:
+                _put(u, v0, w0, chair_south_side)
+                _put(u, v0 + 2, w0, chair_north_side)
+        elif depth == 2:
+            for u in chair_us:
+                _put(u, v0 + 1, w0, chair_north_side)
         return []
 
     if ptype == "prop.wall_lantern":

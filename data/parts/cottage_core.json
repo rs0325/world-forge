@@ -16,6 +16,11 @@
         "roof_ridge_cap": "minecraft:spruce_slab",
         "door": "minecraft:oak_door",
         "door_step": "minecraft:stone_brick_slab",
+        "door_frame": "minecraft:oak_log",
+        "door_hood": "minecraft:spruce_slab",
+        "portico_post": "minecraft:oak_fence",
+        "keystone": "minecraft:chiseled_stone_bricks",
+        "impost": "minecraft:polished_andesite",
         "trim_stairs": "minecraft:oak_stairs",
         "corbel_stairs": "minecraft:oak_stairs",
         "capital_stairs": "minecraft:oak_stairs",
@@ -53,6 +58,8 @@
       ],
       "defaultRoles": {
         "door": "door",
+        "door_frame": "door_frame",
+        "door_hood": "door_hood",
         "trim_stairs": "trim_stairs",
         "door_step": "door_step"
       }

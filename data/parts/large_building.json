@@ -16,6 +16,11 @@
         "belt_stairs": "minecraft:stone_brick_stairs",
         "rafter_slab": "minecraft:dark_oak_slab",
         "portico_slab": "minecraft:stone_brick_slab",
+        "portico_post": "minecraft:stone_brick_wall",
+        "door_frame": "minecraft:deepslate_bricks",
+        "door_hood": "minecraft:stone_brick_slab",
+        "keystone": "minecraft:chiseled_stone_bricks",
+        "impost": "minecraft:polished_andesite",
         "roof_stairs": "minecraft:deepslate_tile_stairs",
         "roof_backing": "minecraft:deepslate_tile_stairs",
         "roof_ridge_beam": "minecraft:deepslate_bricks",
@@ -65,6 +70,11 @@
         "belt_stairs": "minecraft:stone_brick_stairs",
         "rafter_slab": "minecraft:spruce_slab",
         "portico_slab": "minecraft:stone_brick_slab",
+        "portico_post": "minecraft:stone_brick_wall",
+        "door_frame": "minecraft:spruce_log",
+        "door_hood": "minecraft:spruce_slab",
+        "keystone": "minecraft:chiseled_stone_bricks",
+        "impost": "minecraft:polished_andesite",
         "roof_stairs": "minecraft:spruce_stairs",
         "roof_backing": "minecraft:spruce_stairs",
         "roof_ridge_beam": "minecraft:spruce_log",
@@ -114,6 +124,11 @@
         "belt_stairs": "minecraft:dark_oak_stairs",
         "rafter_slab": "minecraft:dark_oak_slab",
         "portico_slab": "minecraft:dark_oak_slab",
+        "portico_post": "minecraft:dark_oak_fence",
+        "door_frame": "minecraft:dark_oak_log",
+        "door_hood": "minecraft:dark_oak_slab",
+        "keystone": "minecraft:polished_andesite",
+        "impost": "minecraft:andesite",
         "engawa_deck": "minecraft:spruce_planks",
         "engawa_rail": "minecraft:dark_oak_fence",
         "shoji": "minecraft:white_stained_glass_pane",
@@ -184,7 +199,9 @@
       "defaultRoles": {
         "arch_stone": "arch_stone",
         "glazing": "glazing",
-        "trim_stairs": "trim_stairs"
+        "trim_stairs": "trim_stairs",
+        "keystone": "keystone",
+        "impost": "impost"
       }
     },
     "opening.portico_entry": {
@@ -205,7 +222,12 @@
       "defaultRoles": {
         "door": "door",
         "pillar": "pillar",
+        "portico_post": "portico_post",
         "portico_slab": "portico_slab",
+        "column_base": "column_base",
+        "capital_stairs": "capital_stairs",
+        "foundation": "foundation",
+        "lantern": "lantern",
         "trim_stairs": "trim_stairs",
         "door_step": "door_step"
       }
@@ -311,7 +333,7 @@
       "structural": true,
       "allowedHosts": ["north", "south", "east", "west", "eaves"],
       "minSize": [1, 1],
-      "defaultSize": [1, 1],
+      "defaultSize": [1, 2],
       "fallbackChain": [],
       "generator": "beam_corbel",
       "primitiveGenerator": "knee_brace",
