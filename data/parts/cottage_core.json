@@ -1,0 +1,194 @@
+{
+  "catalogVersion": "worldforge.parts.v1",
+  "styles": {
+    "medieval_cottage": {
+      "description": "中世風小住宅の既定材質役割プリセット",
+      "roles": {
+        "foundation": "minecraft:stone_bricks",
+        "floor": "minecraft:oak_planks",
+        "pillar": "minecraft:oak_log",
+        "beam": "minecraft:oak_log",
+        "wall": "minecraft:oak_planks",
+        "gable_wall": "minecraft:oak_planks",
+        "roof_stairs": "minecraft:spruce_stairs",
+        "roof_backing": "minecraft:spruce_stairs",
+        "roof_ridge_beam": "minecraft:oak_log",
+        "roof_ridge_cap": "minecraft:spruce_slab",
+        "door": "minecraft:oak_door",
+        "door_step": "minecraft:stone_brick_slab",
+        "trim_stairs": "minecraft:oak_stairs",
+        "corbel_stairs": "minecraft:oak_stairs",
+        "capital_stairs": "minecraft:oak_stairs",
+        "glazing": "minecraft:glass_pane",
+        "tinted_pane": "minecraft:tinted_glass",
+        "shutter": "minecraft:spruce_trapdoor",
+        "lantern": "minecraft:lantern",
+        "hearth_base": "minecraft:cobblestone",
+        "hearth_trim": "minecraft:stone_brick_stairs",
+        "hearth_slab": "minecraft:stone_brick_slab",
+        "hearth_fire": "minecraft:campfire"
+      },
+      "defaultRoof": {
+        "type": "gable",
+        "axis": "x",
+        "overhang": 1,
+        "backing": true
+      }
+    }
+  },
+  "parts": {
+    "opening.framed_door": {
+      "shortType": "framed_door",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 3],
+      "defaultSize": [1, 3],
+      "fallbackChain": [],
+      "generator": "framed_door",
+      "clearances": [
+        { "kind": "door_exterior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [1, 1] },
+        { "kind": "door_interior", "uRange": [0, 0], "vRange": [0, 1], "wRange": [-1, -1] }
+      ],
+      "defaultRoles": {
+        "door": "door",
+        "trim_stairs": "trim_stairs",
+        "door_step": "door_step"
+      }
+    },
+    "opening.shuttered_window": {
+      "shortType": "shuttered_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [3, 3],
+      "defaultSize": [3, 3],
+      "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
+      "generator": "shuttered_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 1, "vInset": 1, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs",
+        "shutter": "shutter"
+      }
+    },
+    "opening.recessed_window": {
+      "shortType": "recessed_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [2, 2],
+      "defaultSize": [2, 2],
+      "fallbackChain": ["opening.slit_window"],
+      "generator": "recessed_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 0, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing",
+        "trim_stairs": "trim_stairs"
+      }
+    },
+    "opening.slit_window": {
+      "shortType": "slit_window",
+      "category": "opening",
+      "stage": "openings_trims",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 2],
+      "defaultSize": [1, 2],
+      "fallbackChain": [],
+      "generator": "slit_window",
+      "clearances": [
+        { "kind": "daylight", "uInset": 0, "vInset": 0, "wRange": [1, 1] }
+      ],
+      "defaultRoles": {
+        "glazing": "glazing"
+      }
+    },
+    "joint.column_capital": {
+      "shortType": "column_capital",
+      "category": "joint",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "column_capital",
+      "clearances": [],
+      "defaultRoles": {
+        "capital_stairs": "capital_stairs",
+        "pillar": "pillar"
+      }
+    },
+    "joint.beam_corbel": {
+      "shortType": "beam_corbel",
+      "category": "joint",
+      "stage": "envelope_roof",
+      "structural": true,
+      "allowedHosts": ["north", "south", "east", "west", "eaves"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "beam_corbel",
+      "clearances": [],
+      "defaultRoles": {
+        "corbel_stairs": "corbel_stairs"
+      }
+    },
+    "eave.backed_bargeboard": {
+      "shortType": "backed_bargeboard",
+      "category": "eave",
+      "stage": "envelope_roof",
+      "structural": false,
+      "allowedHosts": ["north", "south", "east", "west", "gable", "eaves"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "backed_bargeboard",
+      "clearances": [],
+      "defaultRoles": {
+        "roof_backing": "roof_backing"
+      }
+    },
+    "prop.hanging_lantern": {
+      "shortType": "hanging_lantern",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["ceiling"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "fallbackChain": [],
+      "generator": "hanging_lantern",
+      "clearances": [],
+      "defaultRoles": {
+        "lantern": "lantern"
+      }
+    },
+    "prop.hearth_assembly": {
+      "shortType": "hearth_assembly",
+      "category": "prop",
+      "stage": "props_weathering",
+      "structural": false,
+      "allowedHosts": ["floor"],
+      "minSize": [1, 1],
+      "defaultSize": [3, 2],
+      "fallbackChain": [],
+      "generator": "hearth_assembly",
+      "clearances": [],
+      "defaultRoles": {
+        "hearth_base": "hearth_base",
+        "hearth_trim": "hearth_trim",
+        "hearth_slab": "hearth_slab",
+        "hearth_fire": "hearth_fire"
+      }
+    }
+  }
+}

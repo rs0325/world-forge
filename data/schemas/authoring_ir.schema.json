@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://worldforge.local/schemas/authoring_ir.schema.json",
+  "title": "WorldForge Authoring IR v1",
+  "type": "object",
+  "required": ["irVersion", "buildings"],
+  "additionalProperties": false,
+  "properties": {
+    "irVersion": {
+      "const": "worldforge.authoring.v1"
+    },
+    "style": {
+      "type": "string",
+      "minLength": 1,
+      "default": "medieval_cottage"
+    },
+    "roles": {
+      "$ref": "#/$defs/RoleOverrides"
+    },
+    "buildings": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Building" }
+    }
+  },
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,96}$"
+    },
+    "CardinalFacing": {
+      "enum": ["north", "south", "east", "west"]
+    },
+    "HostName": {
+      "enum": ["north", "south", "east", "west", "floor", "ceiling", "eaves", "gable"]
+    },
+    "IntPair": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "integer", "minimum": 1 }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "IntVec2": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer" },
+        { "type": "integer" }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "IntVec3": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "integer" },
+        { "type": "integer" },
+        { "type": "integer" }
+      ],
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "RoleOverrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "PartNode": {
+      "type": "object",
+      "required": ["host", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "host": { "$ref": "#/$defs/HostName" },
+        "type": { "type": "string", "minLength": 1 },
+        "u": { "type": "integer" },
+        "v": { "type": "integer" },
+        "w": { "type": "integer", "default": 0 },
+        "size": { "$ref": "#/$defs/IntPair" },
+        "roles": { "$ref": "#/$defs/RoleOverrides" },
+        "props": { "type": "object" }
+      }
+    },
+    "Story": {
+      "type": "object",
+      "required": ["id", "height"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "height": { "type": "integer", "minimum": 2 },
+        "roles": { "$ref": "#/$defs/RoleOverrides" },
+        "parts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PartNode" },
+          "default": []
+        }
+      }
+    },
+    "Roof": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["gable"] },
+        "axis": { "enum": ["x", "z"], "default": "x" },
+        "overhang": { "type": "integer", "minimum": 0, "default": 1 },
+        "backing": { "type": "boolean", "default": true },
+        "roles": { "$ref": "#/$defs/RoleOverrides" },
+        "parts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PartNode" },
+          "default": []
+        }
+      }
+    },
+    "Building": {
+      "type": "object",
+      "required": ["id", "size", "stories"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "size": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 3 },
+            { "type": "integer", "minimum": 3 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "origin": { "$ref": "#/$defs/IntVec2" },
+        "baseY": { "type": "integer", "default": 0 },
+        "facing": { "$ref": "#/$defs/CardinalFacing", "default": "south" },
+        "entryAnchor": { "$ref": "#/$defs/IntVec3" },
+        "roles": { "$ref": "#/$defs/RoleOverrides" },
+        "stories": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Story" }
+        },
+        "roof": { "$ref": "#/$defs/Roof" }
+      }
+    }
+  }
+}
