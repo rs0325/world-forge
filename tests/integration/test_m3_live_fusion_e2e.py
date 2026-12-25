@@ -944,6 +944,57 @@ def test_m3_live_vanilla_server_26_4_1_e2e(tmp_path: Path) -> None:
             # Undo で大容量チェスト撤去 -> クリーン復元確認
             large_undo = mgr1.undo(large_apply.tx_id)
             assert large_undo.status == "undone", large_undo.partial_failures
+
+            # ---------------------------------------------------------------
+            # Part 1c (Issue #8): 実公式サーバー上で空 BlockEntity 群を nbt=None 設置・読戻し・Undo
+            # ---------------------------------------------------------------
+            empty_be_states = [
+                BlockState.of("minecraft:campfire", facing="north", lit="true"),
+                BlockState.of("minecraft:soul_campfire", facing="north", lit="true"),
+                BlockState.of("minecraft:furnace", facing="north"),
+                BlockState.of("minecraft:smoker", facing="north"),
+                BlockState.of("minecraft:blast_furnace", facing="north"),
+                BlockState.of("minecraft:barrel", facing="up"),
+                BlockState.of("minecraft:hopper", facing="down"),
+                BlockState.of("minecraft:brewing_stand"),
+                BlockState.of("minecraft:chiseled_bookshelf", facing="north"),
+                BlockState.of("minecraft:decorated_pot", facing="north"),
+                BlockState.of("minecraft:lectern", facing="north"),
+                BlockState.of("minecraft:jukebox"),
+                BlockState.of("minecraft:beacon"),
+                BlockState.of("minecraft:bell", facing="north"),
+                BlockState.of("minecraft:crafter", orientation="north_up"),
+                BlockState.of("minecraft:copper_golem_statue", facing="north"),
+            ]
+            be_z = bz + 4
+            be_bounds = AABB(
+                Vec3(bx, by, be_z),
+                Vec3(bx + len(empty_be_states) - 1, by + 1, be_z),
+            )
+            be_vol = BlockVolume()
+            for idx, st in enumerate(empty_be_states):
+                be_vol.set(Vec3(bx + idx, by, be_z), stone)
+                be_vol.set(Vec3(bx + idx, by + 1, be_z), st)
+
+            be_apply = mgr1.apply_volume(be_vol, bounds=be_bounds)
+            assert be_apply.status == "applied", be_apply.partial_failures
+            assert be_apply.partial_failures == ()
+
+            be_readback = bridge.read_region(be_bounds)
+            for idx, st in enumerate(empty_be_states):
+                pos = Vec3(bx + idx, by + 1, be_z)
+                assert be_readback.state_at(pos) == bridge.canonicalize_state(st)
+                assert bridge.nbt_matches(be_readback.nbt_at(pos), None) is True
+
+            be_undo = mgr1.undo(be_apply.tx_id)
+            assert be_undo.status == "undone", (
+                f"status={be_undo.status}, conflicts={be_undo.conflict_cells}, "
+                f"deferred={be_undo.deferred_cells}, failures={be_undo.partial_failures}"
+            )
+            assert be_undo.conflict_cells == ()
+            be_after_undo = bridge.read_region(be_bounds)
+            for idx in range(len(empty_be_states)):
+                assert be_after_undo.state_at(Vec3(bx + idx, by + 1, be_z)) == _AIR
             journal1.close()
 
             # ---------------------------------------------------------------

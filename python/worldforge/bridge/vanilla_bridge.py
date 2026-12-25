@@ -215,24 +215,73 @@ def parse_forceload_query_messages(messages: Sequence[SystemChatMessage]) -> set
     return chunks
 
 
+_EMPTY_LIST_DEFAULT_KEYS = frozenset({"Items", "bees", "cursors"})
+_EMPTY_COMPOUND_DEFAULT_KEYS = frozenset({"components", "RecipesUsed"})
+_ZERO_BYTE_DEFAULT_KEYS = frozenset({"is_waxed", "align_items_to_bottom"})
+_ZERO_INT_DEFAULT_KEYS = frozenset(
+    {
+        "lit_time_remaining",
+        "lit_total_time",
+        "cooking_time_spent",
+        "cooking_total_time",
+        "TransferCooldown",
+        "BrewTime",
+        "Fuel",
+        "Levels",
+        "crafting_ticks_remaining",
+        "triggered",
+        "OutputSignal",
+        "last_vibration_frequency",
+        "warning_level",
+    }
+)
+_FIXED_INT_DEFAULT_VALUES: dict[str, int] = {
+    "last_interacted_slot": -1,
+    "total_brew_time": 400,
+    "total_fuel": 20,
+}
+
+
 def _is_empty_server_default_entry(key: str, val: Any) -> bool:
     """MC 26.4.1 が空 BE へ自動生成する既定値エントリかどうかを判定する。"""
-    from nbtlib import Byte, Compound, List, String
+    from nbtlib import Byte, Compound, Float, Int, IntArray, List, Long, Short, String
 
-    if key == "components" and isinstance(val, Compound) and len(val) == 0:
-        return True
-    if key == "Items" and isinstance(val, List) and len(val) == 0:
-        return True
-    if key == "is_waxed" and isinstance(val, Byte) and int(val) == 0:
-        return True
+    if key in _EMPTY_COMPOUND_DEFAULT_KEYS:
+        return isinstance(val, Compound) and len(val) == 0
+    if key in _EMPTY_LIST_DEFAULT_KEYS:
+        return isinstance(val, List) and len(val) == 0
+    if key in _ZERO_BYTE_DEFAULT_KEYS:
+        return isinstance(val, Byte) and int(val) == 0
+    if key in _ZERO_INT_DEFAULT_KEYS:
+        return isinstance(val, (Byte, Short, Int)) and int(val) == 0
+    if key in _FIXED_INT_DEFAULT_VALUES:
+        return isinstance(val, Int) and int(val) == _FIXED_INT_DEFAULT_VALUES[key]
+    if key == "speed_multiplier":
+        return isinstance(val, Float) and float(val) == 1.0
+    if key in ("CookingTimes", "CookingTotalTimes"):
+        return isinstance(val, IntArray) and all(int(v) == 0 for v in val)
+    if key == "disabled_slots":
+        return isinstance(val, IntArray) and len(val) == 0
     if key in ("front_text", "back_text") and isinstance(val, Compound):
         msgs = val.get("messages")
-        if (
-            isinstance(msgs, List)
+        return (
+            set(val.keys()) <= {"messages", "color", "has_glowing_text"}
+            and isinstance(msgs, List)
             and all(isinstance(m, String) and str(m) == "" for m in msgs)
             and int(val.get("has_glowing_text", 0)) == 0
-        ):
-            return True
+            and str(val.get("color", "black")) == "black"
+        )
+    if key == "listener" and isinstance(val, Compound):
+        selector = val.get("selector")
+        return (
+            set(val.keys()) <= {"event_delay", "selector"}
+            and isinstance(val.get("event_delay"), Int)
+            and int(val["event_delay"]) == 0
+            and isinstance(selector, Compound)
+            and set(selector.keys()) == {"tick"}
+            and isinstance(selector["tick"], Long)
+            and int(selector["tick"]) == -1
+        )
     return False
 
 
@@ -244,9 +293,10 @@ def _be_nbt_matches_expected(
 
     - ``expected`` に含まれる全キーは ``actual`` に同一型・同一値で完全一致することを要求する。
     - ``actual`` 側に追加で存在するキーは MC 26.4.1 の空既定値（``components:{}`` / ``Items:[]`` /
-      ``is_waxed:0b`` / 空の ``front_text``・``back_text``）のみ許容し、残留アイテム等は不一致として検出する。
+      ``CookingTimes:[I;0,0,0,0]`` / ``RecipesUsed:{}`` / ``is_waxed:0b`` / 空の ``front_text``・
+      ``back_text`` 等）のみ許容し、残留アイテムや非ゼロ調理時間等は不一致として検出する。
     """
-    from worldforge.bridge.nbt_codec import coerce_to_be_compound
+    from worldforge.bridge.nbt_codec import coerce_to_be_compound, serialize_canonical_snbt
 
     actual_comp = coerce_to_be_compound(actual, strip_metadata=True)
     expected_comp = coerce_to_be_compound(expected, strip_metadata=True)
@@ -260,7 +310,10 @@ def _be_nbt_matches_expected(
         return False
 
     for key, exp_val in expected_comp.items():
-        if key not in actual_comp or actual_comp[key] != exp_val:
+        if (
+            key not in actual_comp
+            or serialize_canonical_snbt(actual_comp[key]) != serialize_canonical_snbt(exp_val)
+        ):
             return False
 
     for key, act_val in actual_comp.items():

@@ -15,7 +15,7 @@ DEFAULT_NAMESPACE = "minecraft"
 
 BLOCK_PATTERN = re.compile(
     r"^(?:(?P<namespace>[a-z0-9_.-]+):)?(?P<id>[a-z0-9_./-]+)"
-    r"(?:\[(?P<props>[a-z_]+=[a-z0-9_]+(?:,[a-z_]+=[a-z0-9_]+)*)\])?$"
+    r"(?:\[(?P<props>[a-z0-9_]+=[a-z0-9_]+(?:,[a-z0-9_]+=[a-z0-9_]+)*)\])?$"
 )
 
 
