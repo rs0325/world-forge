@@ -9,19 +9,22 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
-from worldforge.blockdata.classification import copper_oxidation_chain
+from worldforge.blockdata.classification import (
+    copper_oxidation_chain,
+    extract_semantic_attributes,
+)
 from worldforge.blockdata.colors import hex_to_oklab
 from worldforge.blockdata.generator import build_representative_blockdata_v3
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.physical import can_connect, physical_shape_for_state
-from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS
+from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, extract_block_sidecar
 from worldforge.contracts.types import (
     FACE_ORDER,
     BlockPhysicalShape,
@@ -35,6 +38,126 @@ VALID_QUERY_FACES: frozenset[str] = frozenset((*FACE_ORDER, "top", "bottom", "si
 SIDE_FACES: tuple[str, ...] = ("north", "south", "west", "east")
 FANTASY_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
 MAX_LIMIT = 50
+
+SupportLevel = Literal["full", "center", "rigid", "carpetSupport"]
+AvailableSupport = Literal["any", "none", "center_down", "rigid_down", "full_side"]
+
+VALID_SUPPORT_LEVELS: frozenset[str] = frozenset({"full", "center", "rigid", "carpetSupport"})
+VALID_AVAILABLE_SUPPORTS: frozenset[str] = frozenset(
+    {"any", "none", "center_down", "rigid_down", "full_side"}
+)
+
+# よく使う色名プリセット（sRGB 16 進コード）
+COLOR_PRESETS: Mapping[str, str] = MappingProxyType(
+    {
+        "white": "#FFFFFF",
+        "black": "#18181B",
+        "dark_gray": "#464648",
+        "dark_grey": "#464648",
+        "gray": "#808080",
+        "grey": "#808080",
+        "light_gray": "#B8B8B8",
+        "light_grey": "#B8B8B8",
+        "silver": "#D0D4D8",
+        "red": "#B02E26",
+        "orange": "#D87F33",
+        "yellow": "#FED83D",
+        "gold": "#F6D03D",
+        "green": "#5E7C16",
+        "cyan": "#169C9C",
+        "blue": "#3C44AA",
+        "brown": "#835432",
+        "copper": "#C06B4F",
+        "verdigris": "#52A284",
+        "cream": "#EDE4D3",
+        "beige": "#D8C8A8",
+    }
+)
+
+_DEFAULT_MATERIAL_SIMILARITY = 0.10
+_DEFAULT_TEXTURE_SIMILARITY = 0.10
+_CHROMA_DISTANCE_SCALE = 2.0
+_DEFAULT_COLOR_SIGMA = 0.16
+
+
+def _build_symmetric_matrix(
+    pairs: Sequence[tuple[str, str, float]],
+) -> Mapping[tuple[str, str], float]:
+    table: dict[tuple[str, str], float] = {}
+    for a, b, score in pairs:
+        val = float(score)
+        table[(a, b)] = val
+        table[(b, a)] = val
+    return MappingProxyType(table)
+
+
+MATERIAL_SIMILARITY: Mapping[tuple[str, str], float] = _build_symmetric_matrix(
+    (
+        ("stone", "brick", 0.85),
+        ("stone", "mineral", 0.70),
+        ("stone", "concrete", 0.60),
+        ("stone", "terracotta", 0.55),
+        ("stone", "plaster", 0.50),
+        ("stone", "metal", 0.45),
+        ("stone", "wool", 0.05),
+        ("brick", "terracotta", 0.65),
+        ("brick", "concrete", 0.50),
+        ("brick", "mineral", 0.50),
+        ("brick", "plaster", 0.45),
+        ("brick", "wool", 0.05),
+        ("metal", "mineral", 0.55),
+        ("metal", "concrete", 0.45),
+        ("metal", "terracotta", 0.35),
+        ("metal", "plaster", 0.35),
+        ("metal", "wool", 0.05),
+        ("concrete", "plaster", 0.85),
+        ("concrete", "terracotta", 0.75),
+        ("concrete", "mineral", 0.50),
+        ("concrete", "wool", 0.25),
+        ("terracotta", "plaster", 0.75),
+        ("terracotta", "wool", 0.25),
+        ("plaster", "wool", 0.25),
+        ("wood", "plaster", 0.30),
+        ("wood", "plant", 0.30),
+        ("glass", "ice_snow", 0.55),
+        ("soil", "sand", 0.65),
+    )
+)
+
+TEXTURE_SIMILARITY: Mapping[tuple[str, str], float] = _build_symmetric_matrix(
+    (
+        ("brick", "tile", 0.80),
+        ("brick", "chiseled", 0.65),
+        ("brick", "cut", 0.60),
+        ("brick", "polished", 0.55),
+        ("brick", "cobbled", 0.50),
+        ("tile", "polished", 0.65),
+        ("tile", "cut", 0.65),
+        ("polished", "cut", 0.80),
+        ("polished", "chiseled", 0.75),
+        ("polished", "matte", 0.60),
+        ("polished", "metallic", 0.55),
+        ("cut", "chiseled", 0.75),
+        ("cut", "metallic", 0.75),
+        ("cobbled", "rough", 0.80),
+        ("planks", "log", 0.70),
+        ("metallic", "matte", 0.45),
+        ("matte", "fabric", 0.25),
+        ("metallic", "fabric", 0.05),
+    )
+)
+
+
+def _material_proximity(target: str, actual: str) -> float:
+    if target == actual:
+        return 1.0
+    return MATERIAL_SIMILARITY.get((target, actual), _DEFAULT_MATERIAL_SIMILARITY)
+
+
+def _texture_proximity(target: str, actual: str) -> float:
+    if target == actual:
+        return 1.0
+    return TEXTURE_SIMILARITY.get((target, actual), _DEFAULT_TEXTURE_SIMILARITY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +177,114 @@ class BlockRecordV3:
     oxidation_waxed_chain: tuple[str, str, str, str] | None
     family_variants: Mapping[str, str]
     is_self_supporting: bool
+    support_profiles: tuple[Mapping[str, Any], ...] = ()
+    survival_rule: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({"kind": "none", "verificationStatus": "verified"})
+    )
+    physics_flags: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    sub_material: str | None = None
+    texture: str = "other"
+    usages: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+    degradation_kind: str = "none"
+    degradation_stage: str = "clean"
+    degradation_level: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class HardConstraints:
+    """候補を厳格に絞り込む必須条件（Hard Constraints）。"""
+
+    shapes: tuple[str, ...] | None = None
+    required_provided_support: Mapping[str, SupportLevel] | None = None
+    available_support: AvailableSupport = "any"
+    require_self_supporting: bool = True
+    forbid_gravity: bool = True
+    forbid_replaceable: bool = True
+    forbid_multiblock: bool = False
+    required_properties: tuple[str, ...] | None = None
+    allow_translucent: bool = False
+    only_translucent: bool = False
+    include_tags: tuple[str, ...] | None = None
+    exclude_tags: tuple[str, ...] | None = None
+    allow_fantasy: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SoftWeights:
+    """Soft Constraints 各評価軸の重み。指定された軸の合計重みで正規化される。"""
+
+    color: float = 0.45
+    material: float = 0.35
+    texture: float = 0.15
+    usage: float = 0.15
+    degradation: float = 0.20
+
+
+@dataclass(frozen=True, slots=True)
+class SoftConstraints:
+    """重み付き総合スコアで優先順位付けする評価条件（Soft Constraints）。"""
+
+    target_oklab: tuple[float, float, float] | None = None
+    target_hex: str | None = None
+    target_color: str | None = None
+    face: str = "side"
+    material: str | None = None
+    sub_material: str | None = None
+    texture: str | None = None
+    usage: str | None = None
+    degradation: str | None = None
+    prefer_waxed: bool = True
+    weights: SoftWeights = field(default_factory=SoftWeights)
+    color_sigma: float = _DEFAULT_COLOR_SIGMA
+
+
+@dataclass(frozen=True, slots=True)
+class BlockSelectionQuery:
+    """Hard Constraints × Soft Constraints の統合ブロック選択クエリ。"""
+
+    hard: HardConstraints = field(default_factory=HardConstraints)
+    soft: SoftConstraints = field(default_factory=SoftConstraints)
+    limit: int = 12
+
+
+@dataclass(frozen=True, slots=True)
+class ScoredBlockCandidate:
+    """``BlockIndex.select()`` が返すスコア付きブロック候補。"""
+
+    block_id: str
+    score: float
+    score_breakdown: Mapping[str, float]
+    family: str | None
+    shape: str
+    material: str
+    sub_material: str | None
+    texture: str
+    median_oklab: tuple[float, float, float] | None
+    color_distance: float | None
+    translucent: bool
+    context_tags: tuple[str, ...]
+    family_variants: Mapping[str, str]
+    oxidation_waxed_chain: tuple[str, str, str, str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "blockId": self.block_id,
+            "score": self.score,
+            "scoreBreakdown": dict(self.score_breakdown),
+            "family": self.family,
+            "shape": self.shape,
+            "material": self.material,
+            "subMaterial": self.sub_material,
+            "texture": self.texture,
+            "medianOklab": list(self.median_oklab) if self.median_oklab is not None else None,
+            "colorDistance": self.color_distance,
+            "translucent": self.translucent,
+            "contextTags": list(self.context_tags),
+            "familyVariants": dict(self.family_variants),
+            "oxidationWaxedChain": (
+                list(self.oxidation_waxed_chain) if self.oxidation_waxed_chain is not None else None
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +453,15 @@ class BlockIndex:
             pf = raw.get("physicsFlags", {})
             sr = raw.get("survivalRule", {})
             tags = tuple(str(t) for t in raw.get("contextTags", ()))
+            attrs = raw.get("attributes")
+            if not isinstance(attrs, Mapping):
+                attrs = extract_semantic_attributes(block_id, raw, families)
+                if "NETHER" in tags:
+                    refreshed_tags = tuple(
+                        str(t) for t in extract_block_sidecar(block_id, raw).get("contextTags", ())
+                    )
+                    if refreshed_tags and "NETHER" not in refreshed_tags:
+                        tags = refreshed_tags
             is_self_supporting = (
                 sr.get("kind") == "none"
                 and not bool(pf.get("gravity", False))
@@ -236,6 +476,24 @@ class BlockIndex:
             )
             family = raw.get("family")
             variants = families.get(family, {}) if family else {}
+            deg_raw = attrs.get("degradation", {})
+            usages_raw = attrs.get("usages", {})
+            sp_raw = raw.get("supportProfiles", ())
+            frozen_profiles = tuple(
+                MappingProxyType(
+                    {
+                        "when": MappingProxyType(dict(prof.get("when", {}))),
+                        "faces": MappingProxyType(
+                            {
+                                d: MappingProxyType(dict(flags))
+                                for d, flags in prof.get("faces", {}).items()
+                            }
+                        ),
+                    }
+                )
+                for prof in sp_raw
+                if isinstance(prof, Mapping)
+            )
             records.append(
                 BlockRecordV3(
                     block_id=block_id,
@@ -251,6 +509,15 @@ class BlockIndex:
                     oxidation_waxed_chain=ox_chain,  # type: ignore[arg-type]
                     family_variants=MappingProxyType(dict(variants)),
                     is_self_supporting=is_self_supporting,
+                    support_profiles=frozen_profiles,
+                    survival_rule=MappingProxyType(dict(sr)),
+                    physics_flags=MappingProxyType(dict(pf)),
+                    sub_material=attrs.get("subMaterial"),
+                    texture=str(attrs.get("texture", "other")),
+                    usages=MappingProxyType({str(k): float(v) for k, v in usages_raw.items()}),
+                    degradation_kind=str(deg_raw.get("kind", "none")),
+                    degradation_stage=str(deg_raw.get("stage", "clean")),
+                    degradation_level=float(deg_raw.get("level", 0.0)),
                 )
             )
 
@@ -378,6 +645,355 @@ class BlockIndex:
             )
 
         return tuple(self._build_candidate(int(idx), q.face, None) for idx in indices[: q.limit])
+
+    def select(
+        self, query: BlockSelectionQuery | None = None
+    ) -> tuple[ScoredBlockCandidate, ...]:
+        """必須条件（Hard Constraints）で絞り込み、重み付き評価条件（Soft Constraints）で順位付けする。"""
+        q = BlockSelectionQuery() if query is None else query
+        hard = q.hard
+        soft = q.soft
+
+        if soft.face not in VALID_QUERY_FACES:
+            raise WorldForgeError(f"未対応の face 指定です: {soft.face!r}")
+        if not 1 <= q.limit <= MAX_LIMIT:
+            raise WorldForgeError(f"limit は 1〜{MAX_LIMIT} の範囲で指定してください: {q.limit}")
+        if hard.available_support not in VALID_AVAILABLE_SUPPORTS:
+            raise WorldForgeError(f"未対応の available_support 指定です: {hard.available_support!r}")
+        two_sigma_sq = 2.0 * soft.color_sigma * soft.color_sigma
+        if (
+            not math.isfinite(soft.color_sigma)
+            or soft.color_sigma <= 0.0
+            or not math.isfinite(two_sigma_sq)
+            or two_sigma_sq <= 0.0
+        ):
+            raise WorldForgeError(
+                "color_sigma は二乗がアンダーフロー/オーバーフローしない正の有限数値である必要があります: "
+                f"{soft.color_sigma}"
+            )
+
+        color_specs = sum(
+            x is not None for x in (soft.target_oklab, soft.target_hex, soft.target_color)
+        )
+        if color_specs > 1:
+            raise WorldForgeError(
+                "target_oklab / target_hex / target_color は同時に 1 つだけ指定してください"
+            )
+        target_vec: tuple[float, float, float] | None = None
+        if soft.target_oklab is not None:
+            if len(soft.target_oklab) != 3 or not all(
+                math.isfinite(float(v)) for v in soft.target_oklab
+            ):
+                raise WorldForgeError("target_oklab は長さ 3 の有限数値である必要があります")
+            target_vec = (
+                float(soft.target_oklab[0]),
+                float(soft.target_oklab[1]),
+                float(soft.target_oklab[2]),
+            )
+        elif soft.target_hex is not None:
+            target_vec = hex_to_oklab(soft.target_hex)
+        elif soft.target_color is not None:
+            preset_key = soft.target_color.strip().lower().replace(" ", "_").replace("-", "_")
+            preset_hex = COLOR_PRESETS.get(preset_key)
+            if preset_hex is None:
+                raise WorldForgeError(f"未対応の target_color プリセットです: {soft.target_color!r}")
+            target_vec = hex_to_oklab(preset_hex)
+
+        if hard.required_provided_support is not None:
+            for direction, level in hard.required_provided_support.items():
+                if direction not in FACE_ORDER:
+                    raise WorldForgeError(f"未対応の支持方向です: {direction!r}")
+                if level not in VALID_SUPPORT_LEVELS:
+                    raise WorldForgeError(f"未対応の支持レベルです: {level!r}")
+
+        weights = soft.weights
+        for w_name, w_val in (
+            ("color", weights.color),
+            ("material", weights.material),
+            ("texture", weights.texture),
+            ("usage", weights.usage),
+            ("degradation", weights.degradation),
+        ):
+            if not math.isfinite(w_val) or w_val < 0.0:
+                raise WorldForgeError(f"weights.{w_name} は 0 以上の有限数値である必要があります: {w_val}")
+
+        # --- Stage 1: Hard Constraints による候補絞込み ---
+        count = len(self._records)
+        mask = np.ones(count, dtype=bool)
+
+        effective_excludes = (
+            set(DEFAULT_EXCLUDE_TAGS) if hard.exclude_tags is None else set(hard.exclude_tags)
+        )
+        if hard.allow_fantasy:
+            effective_excludes -= FANTASY_TAGS
+        if hard.include_tags is not None:
+            effective_excludes -= set(hard.include_tags)
+
+        for tag in effective_excludes:
+            tag_mask = self._tag_masks.get(tag)
+            if tag_mask is not None:
+                mask &= ~tag_mask
+
+        if hard.include_tags is not None:
+            inc_union = np.zeros(count, dtype=bool)
+            for tag in hard.include_tags:
+                tag_mask = self._tag_masks.get(tag)
+                if tag_mask is not None:
+                    inc_union |= tag_mask
+            mask &= inc_union
+
+        if hard.shapes is not None:
+            shape_union = np.zeros(count, dtype=bool)
+            for shape in hard.shapes:
+                m = self._shape_masks.get(shape)
+                if m is not None:
+                    shape_union |= m
+            mask &= shape_union
+
+        if hard.only_translucent:
+            mask &= self._translucent_mask
+        elif not hard.allow_translucent:
+            mask &= ~self._translucent_mask
+
+        if hard.require_self_supporting:
+            mask &= self._self_supporting_mask
+
+        candidate_indices = np.flatnonzero(mask)
+        if candidate_indices.size == 0:
+            return ()
+
+        filtered_indices: list[int] = []
+        for idx_np in candidate_indices:
+            idx = int(idx_np)
+            rec = self._records[idx]
+            if hard.forbid_gravity and bool(rec.physics_flags.get("gravity", False)):
+                continue
+            if hard.forbid_replaceable and bool(rec.physics_flags.get("replaceable", False)):
+                continue
+            if hard.forbid_multiblock and bool(rec.physics_flags.get("multiblock", False)):
+                continue
+            if hard.required_properties is not None and not all(
+                prop in rec.properties for prop in hard.required_properties
+            ):
+                continue
+            if hard.available_support != "any" and not self._matches_available_support(
+                rec, hard.available_support
+            ):
+                continue
+            if hard.required_provided_support is not None and not self._provides_required_support(
+                rec, hard.required_provided_support
+            ):
+                continue
+            filtered_indices.append(idx)
+
+        if not filtered_indices:
+            return ()
+
+        # --- Stage 2: Soft Constraints による重み付き総合スコアリング ---
+        has_material_term = soft.material is not None or soft.sub_material is not None
+        active_axes: list[tuple[str, float]] = []
+        if target_vec is not None and weights.color > 0.0:
+            active_axes.append(("color", float(weights.color)))
+        if has_material_term and weights.material > 0.0:
+            active_axes.append(("material", float(weights.material)))
+        if soft.texture is not None and weights.texture > 0.0:
+            active_axes.append(("texture", float(weights.texture)))
+        if soft.usage is not None and weights.usage > 0.0:
+            active_axes.append(("usage", float(weights.usage)))
+        if soft.degradation is not None and weights.degradation > 0.0:
+            active_axes.append(("degradation", float(weights.degradation)))
+
+        total_weight = sum(w for _, w in active_axes)
+
+        scored: list[tuple[float, str, ScoredBlockCandidate]] = []
+        for idx in filtered_indices:
+            rec = self._records[idx]
+            breakdown: dict[str, float] = {}
+            weighted_sum = 0.0
+            raw_color_dist: float | None = None
+
+            if target_vec is not None:
+                med = rec.face_oklab.get(soft.face)
+                if med is not None:
+                    dL = med[0] - target_vec[0]
+                    da = med[1] - target_vec[1]
+                    db = med[2] - target_vec[2]
+                    raw_color_dist = round(math.sqrt(dL * dL + da * da + db * db), 6)
+                    eff_dist_sq = (
+                        dL * dL
+                        + (_CHROMA_DISTANCE_SCALE * da) ** 2
+                        + (_CHROMA_DISTANCE_SCALE * db) ** 2
+                    )
+                    s_color = math.exp(-eff_dist_sq / two_sigma_sq)
+                else:
+                    s_color = 0.0
+                if weights.color > 0.0:
+                    breakdown["color"] = round(s_color, 6)
+                    weighted_sum += weights.color * s_color
+
+            if has_material_term and weights.material > 0.0:
+                s_mat = self._score_material(rec, soft.material, soft.sub_material)
+                breakdown["material"] = round(s_mat, 6)
+                weighted_sum += weights.material * s_mat
+
+            if soft.texture is not None and weights.texture > 0.0:
+                s_tex = _texture_proximity(soft.texture, rec.texture)
+                breakdown["texture"] = round(s_tex, 6)
+                weighted_sum += weights.texture * s_tex
+
+            if soft.usage is not None and weights.usage > 0.0:
+                s_usage = float(rec.usages.get(soft.usage, 0.0))
+                breakdown["usage"] = round(s_usage, 6)
+                weighted_sum += weights.usage * s_usage
+
+            if soft.degradation is not None and weights.degradation > 0.0:
+                s_deg = self._score_degradation(rec, soft.degradation)
+                breakdown["degradation"] = round(s_deg, 6)
+                weighted_sum += weights.degradation * s_deg
+
+            score = (weighted_sum / total_weight) if total_weight > 0.0 else 1.0
+
+            # 銅酸化ブロックに対する waxed 選好（スコア順序の微小バイアス、0..1 の範囲を維持）
+            if rec.oxidation_waxed_chain is not None:
+                is_waxed = ":waxed_" in rec.block_id
+                if soft.prefer_waxed and not is_waxed:
+                    score *= 0.985
+                elif not soft.prefer_waxed and is_waxed:
+                    score *= 0.985
+
+            score = round(max(0.0, min(1.0, score)), 6)
+            candidate = ScoredBlockCandidate(
+                block_id=rec.block_id,
+                score=score,
+                score_breakdown=MappingProxyType(breakdown),
+                family=rec.family,
+                shape=rec.shape,
+                material=rec.material,
+                sub_material=rec.sub_material,
+                texture=rec.texture,
+                median_oklab=rec.face_oklab.get(soft.face),
+                color_distance=raw_color_dist,
+                translucent=rec.translucent,
+                context_tags=rec.context_tags,
+                family_variants=rec.family_variants,
+                oxidation_waxed_chain=rec.oxidation_waxed_chain,
+            )
+            scored.append((-score, rec.block_id, candidate))
+
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return tuple(item[2] for item in scored[: q.limit])
+
+    def _provides_required_support(
+        self,
+        rec: BlockRecordV3,
+        required: Mapping[str, SupportLevel],
+    ) -> bool:
+        if not required:
+            return True
+        matched_faces: Mapping[str, Mapping[str, Any]] | None = None
+        defaults = rec.default_properties
+        for profile in rec.support_profiles:
+            when = profile.get("when", {})
+            if all(defaults.get(str(k)) == str(v) for k, v in when.items()):
+                matched_faces = profile.get("faces")
+                break
+        if matched_faces is not None:
+            for direction, level in required.items():
+                face_flags = matched_faces.get(direction)
+                if not isinstance(face_flags, Mapping) or not bool(face_flags.get(level, False)):
+                    return False
+            return True
+
+        # support_profiles が未設定の場合は physical_shape() にフォールバックする
+        phys = self.physical_shape(rec.block_id)
+        for direction, level in required.items():
+            idx = FACE_ORDER.index(direction)
+            if not phys.sturdy_faces[idx]:
+                return False
+        return True
+
+    @staticmethod
+    def _matches_available_support(
+        rec: BlockRecordV3,
+        available: AvailableSupport,
+    ) -> bool:
+        kind = str(rec.survival_rule.get("kind", "none"))
+        face = str(rec.survival_rule.get("face", ""))
+        req_support = str(rec.survival_rule.get("requiredSupport", ""))
+        has_gravity = bool(rec.physics_flags.get("gravity", False))
+
+        if available == "none":
+            return kind == "none" and not has_gravity
+
+        if available == "center_down":
+            if kind == "none" and not has_gravity:
+                return True
+            if kind in {"carpet_like", "gravity"}:
+                return True
+            return kind == "solid_support" and face == "down" and req_support == "center"
+
+        if available == "rigid_down":
+            if kind == "none" and not has_gravity:
+                return True
+            if kind in {"carpet_like", "gravity"}:
+                return True
+            if kind == "multiblock_partner" and face == "down":
+                return True
+            return (
+                kind == "solid_support"
+                and face == "down"
+                and req_support in {"center", "rigid", "full"}
+            )
+
+        if available == "full_side":
+            if kind == "none" and not has_gravity:
+                return True
+            return kind == "solid_support" and face == "facing_opposite"
+
+        return True
+
+    @staticmethod
+    def _score_material(
+        rec: BlockRecordV3,
+        target_material: str | None,
+        target_sub_material: str | None,
+    ) -> float:
+        if target_material is not None and target_sub_material is not None:
+            if rec.sub_material == target_sub_material:
+                return 1.0
+            if rec.material == target_material:
+                return 0.55
+            return 0.55 * _material_proximity(target_material, rec.material)
+        if target_sub_material is not None:
+            return 1.0 if rec.sub_material == target_sub_material else 0.10
+        assert target_material is not None
+        return _material_proximity(target_material, rec.material)
+
+    @staticmethod
+    def _score_degradation(rec: BlockRecordV3, target: str) -> float:
+        spec = target.strip().lower()
+        if spec in {"clean", "none", "unaffected"}:
+            return 1.0 if rec.degradation_stage == "clean" else max(0.0, 1.0 - rec.degradation_level)
+        if spec == "degraded":
+            if rec.degradation_kind == "none" or rec.degradation_level <= 0.0:
+                return 0.0
+            return min(1.0, 0.5 + 0.5 * rec.degradation_level)
+        if spec == "oxidation":
+            if rec.degradation_kind != "oxidation":
+                return 0.0
+            return min(1.0, 0.5 + 0.5 * rec.degradation_level)
+        if spec in {"exposed", "weathered", "oxidized"}:
+            if rec.degradation_kind != "oxidation":
+                return 0.0
+            target_level = {"exposed": 0.35, "weathered": 0.70, "oxidized": 1.0}[spec]
+            return max(0.0, 1.0 - abs(rec.degradation_level - target_level) * 1.4)
+        if spec == "cracked":
+            return 1.0 if rec.degradation_kind == "cracked" else 0.0
+        if spec == "mossy":
+            return 1.0 if rec.degradation_kind == "mossy" else 0.0
+        if spec == "red_rust":
+            return 1.0 if (rec.degradation_kind == "red_rust" or rec.degradation_stage == "red_rust") else 0.0
+        return 1.0 if (rec.degradation_stage == spec or rec.degradation_kind == spec) else 0.0
 
     def _build_candidate(
         self, idx: int, face: str, distance: float | None

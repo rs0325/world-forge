@@ -14,7 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from worldforge.blockdata.classification import (
+    DEGRADATION_KINDS,
+    DEGRADATION_STAGES,
     MATERIALS,
+    SEMANTIC_TEXTURES,
+    SEMANTIC_USAGES,
     SHAPES,
     classify_blocks,
 )
@@ -162,9 +166,26 @@ _REPRESENTATIVE_BLOCKS_SPEC: tuple[tuple[str, dict[str, list[str]], dict[str, st
     ("minecraft:cobblestone_wall", {"up": ["true", "false"], "north": ["none", "low", "tall"], "south": ["none", "low", "tall"], "east": ["none", "low", "tall"], "west": ["none", "low", "tall"]}, {"up": "true", "north": "none", "south": "none", "east": "none", "west": "none"}, (127, 127, 127), {}),
     ("minecraft:andesite", {}, {}, (136, 136, 136), {}),
     ("minecraft:deepslate_bricks", {}, {}, (70, 70, 71), {}),
+    ("minecraft:deepslate_tiles", {}, {}, (54, 54, 55), {}),
+    ("minecraft:cobbled_deepslate", {}, {}, (77, 77, 80), {}),
+    ("minecraft:blackstone", {}, {}, (42, 36, 41), {}),
+    ("minecraft:blackstone_stairs", {"facing": ["north", "south", "east", "west"], "half": ["bottom", "top"], "shape": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"], "waterlogged": ["true", "false"]}, {"facing": "north", "half": "bottom", "shape": "straight", "waterlogged": "false"}, (42, 36, 41), {}),
+    ("minecraft:blackstone_slab", {"type": ["bottom", "top", "double"], "waterlogged": ["true", "false"]}, {"type": "bottom", "waterlogged": "false"}, (42, 36, 41), {}),
+    ("minecraft:polished_blackstone", {}, {}, (53, 48, 56), {}),
+    ("minecraft:polished_blackstone_bricks", {}, {}, (48, 42, 49), {}),
+    ("minecraft:polished_blackstone_brick_stairs", {"facing": ["north", "south", "east", "west"], "half": ["bottom", "top"], "shape": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"], "waterlogged": ["true", "false"]}, {"facing": "north", "half": "bottom", "shape": "straight", "waterlogged": "false"}, (48, 42, 49), {}),
+    ("minecraft:polished_blackstone_brick_slab", {"type": ["bottom", "top", "double"], "waterlogged": ["true", "false"]}, {"type": "bottom", "waterlogged": "false"}, (48, 42, 49), {}),
     ("minecraft:bricks", {}, {}, (150, 97, 83), {}),
+    ("minecraft:iron_block", {}, {}, (220, 220, 220), {}),
+    ("minecraft:gold_block", {}, {}, (246, 208, 61), {}),
+    ("minecraft:snow_block", {}, {}, (249, 254, 254), {}),
+    ("minecraft:quartz_block", {}, {}, (235, 229, 222), {}),
     ("minecraft:white_concrete", {}, {}, (207, 213, 214), {}),
     ("minecraft:white_terracotta", {}, {}, (209, 178, 161), {}),
+    ("minecraft:white_wool", {}, {}, (233, 236, 236), {}),
+    ("minecraft:orange_wool", {}, {}, (240, 118, 19), {}),
+    ("minecraft:black_wool", {}, {}, (20, 21, 25), {}),
+    ("minecraft:gray_wool", {}, {}, (62, 68, 71), {}),
     ("minecraft:oak_planks", {}, {}, (162, 130, 78), {}),
     ("minecraft:oak_log", {"axis": ["x", "y", "z"]}, {"axis": "y"}, (109, 85, 50), {"overrides": {"up": (156, 127, 78), "down": (156, 127, 78)}}),
     ("minecraft:oak_stairs", {"facing": ["north", "south", "east", "west"], "half": ["bottom", "top"], "shape": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]}, {"facing": "north", "half": "bottom", "shape": "straight"}, (162, 130, 78), {}),
@@ -203,6 +224,7 @@ _REPRESENTATIVE_BLOCKS_SPEC: tuple[tuple[str, dict[str, list[str]], dict[str, st
     ("minecraft:air", {}, {}, (0, 0, 0), {"alpha": 0.0}),
     ("minecraft:nether_bricks", {}, {}, (44, 21, 26), {}),
     ("minecraft:nether_brick_fence", {"north": ["true", "false"], "south": ["true", "false"], "east": ["true", "false"], "west": ["true", "false"]}, {"north": "false", "south": "false", "east": "false", "west": "false"}, (44, 21, 26), {}),
+    ("minecraft:gilded_blackstone", {}, {}, (55, 43, 40), {}),
     ("minecraft:end_stone_bricks", {}, {}, (218, 224, 162), {}),
 )
 
@@ -323,6 +345,10 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
             if not all(isinstance(item, str) and ":waxed_" in item for item in chain):
                 raise WorldForgeError(f"{block_id}: oxidation.waxedChain は waxed_ ブロックである必要があります")
 
+        attrs = entry.get("attributes")
+        if attrs is not None:
+            _validate_semantic_attributes(block_id, attrs)
+
     families = data.get("families", {})
     if not isinstance(families, Mapping):
         raise WorldForgeError("families はオブジェクトである必要があります")
@@ -342,3 +368,32 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
         sturdy = shape_raw.get("sturdyFaces")
         if not isinstance(sturdy, list) or len(sturdy) != 6:
             raise WorldForgeError(f"{state_key}: sturdyFaces は長さ 6 である必要があります")
+
+
+def _validate_semantic_attributes(block_id: str, attrs: Any) -> None:
+    if not isinstance(attrs, Mapping):
+        raise WorldForgeError(f"{block_id}: attributes はオブジェクトである必要があります")
+    sub = attrs.get("subMaterial")
+    if sub is not None and (not isinstance(sub, str) or not sub):
+        raise WorldForgeError(f"{block_id}: attributes.subMaterial は文字列または null である必要があります")
+    texture = attrs.get("texture")
+    if texture not in SEMANTIC_TEXTURES:
+        raise WorldForgeError(f"{block_id}: 不正な attributes.texture です: {texture!r}")
+    usages = attrs.get("usages")
+    if not isinstance(usages, Mapping):
+        raise WorldForgeError(f"{block_id}: attributes.usages はオブジェクトである必要があります")
+    if set(usages.keys()) != set(SEMANTIC_USAGES):
+        raise WorldForgeError(f"{block_id}: attributes.usages のキーが不足または余剰です")
+    for usage_key, val in usages.items():
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+            raise WorldForgeError(f"{block_id}: attributes.usages.{usage_key} は 0..1 の数値が必要です")
+    deg = attrs.get("degradation")
+    if not isinstance(deg, Mapping):
+        raise WorldForgeError(f"{block_id}: attributes.degradation はオブジェクトである必要があります")
+    if deg.get("kind") not in DEGRADATION_KINDS:
+        raise WorldForgeError(f"{block_id}: 不正な attributes.degradation.kind です: {deg.get('kind')!r}")
+    if deg.get("stage") not in DEGRADATION_STAGES:
+        raise WorldForgeError(f"{block_id}: 不正な attributes.degradation.stage です: {deg.get('stage')!r}")
+    level = deg.get("level")
+    if isinstance(level, bool) or not isinstance(level, (int, float)) or not (0.0 <= float(level) <= 1.0):
+        raise WorldForgeError(f"{block_id}: attributes.degradation.level は 0..1 の数値が必要です")
