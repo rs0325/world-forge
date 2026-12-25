@@ -11,6 +11,7 @@ from worldforge.ir.compound_roof import (
     _dormer_geometry,
     compile_compound_roof,
     eval_roof_rise,
+    resolve_roof_surface_full,
 )
 from worldforge.ir.roof import compile_gable_roof
 from worldforge.ir.schema import (
@@ -447,3 +448,71 @@ def test_roof_trim_stairs_applies_only_to_eave_and_gable_overhang() -> None:
     assert vol_c.get(Vec3(3, 5, -1)).id == "minecraft:dark_oak_stairs"
     # 内側斜面 (x=3, z=1, y=7) は spruce_stairs のまま
     assert vol_c.get(Vec3(3, 7, 1)).id == "minecraft:spruce_stairs"
+
+
+def test_double_step_uses_roof_surface_full_instead_of_backing_planks() -> None:
+    """急勾配・反り屋根の double_step 下段は roof_backing_full ではなく屋根表面同素材フルブロックを使う。"""
+    fallback = BlockState.of("minecraft:dark_oak_planks")
+    assert resolve_roof_surface_full({"roof_stairs": "minecraft:deepslate_tile_stairs"}, fallback) == BlockState.of(
+        "minecraft:deepslate_tiles"
+    )
+    assert resolve_roof_surface_full({"roof_stairs": "minecraft:spruce_stairs"}, fallback) == BlockState.of(
+        "minecraft:spruce_planks"
+    )
+    assert resolve_roof_surface_full({"roof_stairs": "minecraft:waxed_cut_copper_stairs"}, fallback) == BlockState.of(
+        "minecraft:waxed_cut_copper"
+    )
+    assert resolve_roof_surface_full(
+        {"roof_stairs": "minecraft:deepslate_tile_stairs", "roof_surface_full": "minecraft:polished_deepslate"},
+        fallback,
+    ) == BlockState.of("minecraft:polished_deepslate")
+
+    # 切妻急勾配（deepslate_tile_stairs × dark_oak_planks 裏打ち）で外面に dark_oak_planks が出ないこと
+    vol_g = _build_box_shell(7, 7, wall_height=4)
+    building = _make_gable_building(
+        7,
+        7,
+        axis="x",
+        overhang=1,
+        pitch="steep",
+        roles={
+            "roof_stairs": "minecraft:deepslate_tile_stairs",
+            "roof_backing": "minecraft:dark_oak_stairs",
+            "roof_backing_full": "minecraft:dark_oak_planks",
+            "roof_ridge_cap": "minecraft:deepslate_tile_slab",
+        },
+    )
+    compile_gable_roof(vol_g, building)
+    gable_cells = [
+        st.id for pos, st in vol_g if vol_g.source_id_at(pos) == "house.roof.gable"
+    ]
+    assert "minecraft:deepslate_tiles" in gable_cells
+    assert "minecraft:dark_oak_planks" not in gable_cells
+
+    # 複合入母屋反り屋根（deepslate_tile_stairs × dark_oak_planks 裏打ち）で外面に dark_oak_planks が出ないこと
+    vol_c = _build_box_shell(11, 9, wall_height=4, interior_pillars=((5, 4),))
+    spec = CompoundRoofSpec(
+        roof_type="irimoya",
+        wings=(RoofWing(x0=0, z0=0, width=11, depth=9, axis="x"),),
+        base_y=5,
+        overhang=1,
+        axis="x",
+        irimoya_hip_height=2,
+        profile="curved",
+        roles={
+            "roof_stairs": "minecraft:deepslate_tile_stairs",
+            "roof_backing": "minecraft:dark_oak_stairs",
+            "roof_backing_full": "minecraft:dark_oak_planks",
+            "roof_ridge_beam": "minecraft:deepslate_bricks",
+            "roof_ridge_cap": "minecraft:deepslate_tile_slab",
+        },
+        source_id="jp.roof",
+    )
+    compile_compound_roof(vol_c, spec)
+    slope_cells = [
+        st.id
+        for pos, st in vol_c
+        if vol_c.source_id_at(pos) in ("jp.roof.slope", "jp.roof.hip")
+    ]
+    assert "minecraft:deepslate_tiles" in slope_cells
+    assert "minecraft:dark_oak_planks" not in slope_cells

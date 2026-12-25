@@ -161,8 +161,12 @@ def test_pillarless_l_shaped_roof_spans_9_to_13_zero_violations(wing_span: int) 
 
 
 @pytest.mark.parametrize("clockwise", [True, False])
-def test_spiral_stairs_radius_2_zero_cantilever_violations(clockwise: bool) -> None:
-    """radius=2 の中心柱螺旋階段（角踊り場 (2, 2) はマンハッタン距離 4）が CANTILEVER_OVERLIMIT 0 件になる。"""
+@pytest.mark.parametrize("handrail", [False, True])
+def test_spiral_stairs_radius_2_zero_cantilever_violations(
+    clockwise: bool,
+    handrail: bool,
+) -> None:
+    """radius=2 の中心柱螺旋階段（手すり有無双方）が CANTILEVER_OVERLIMIT 0 件になる。"""
     vol = BlockVolume()
     generate_spiral_stairs(
         vol,
@@ -170,6 +174,7 @@ def test_spiral_stairs_radius_2_zero_cantilever_violations(clockwise: bool) -> N
         height=6,
         radius=2,
         clockwise=clockwise,
+        handrail=handrail,
         source_id="tower.spiral_stairs",
     )
 
@@ -389,3 +394,55 @@ def test_negative_unsupported_hanging_column_still_detected_with_ir() -> None:
     assert len(col_viols) == 1
     assert col_viols[0].source_id == "house.s1.hanging_column"
     assert set(col_viols[0].cells) == {Vec3(2, 2, 3), Vec3(2, 3, 3)}
+
+
+def test_negative_flat_beam_with_single_block_on_top_is_not_arch() -> None:
+    """両端支持された平梁の中央に 1 ブロック乗せただけの負例はアーチとして免除されず検出される。"""
+    vol = BlockVolume()
+    stone = BlockState.parse("minecraft:stone_bricks")
+    planks = BlockState.parse("minecraft:oak_planks")
+
+    # 左右柱 x=0, x=11 (y=0..3) と平梁 x=1..10 (y=3)
+    for y in range(4):
+        vol.set(Vec3(0, y, 0), stone, source_id="beam.pillar")
+        vol.set(Vec3(11, y, 0), stone, source_id="beam.pillar")
+    for x in range(1, 11):
+        vol.set(Vec3(x, 3, 0), planks, source_id="beam.flat")
+    # 中央に 1 ブロックだけ載せても真のアーチ曲線ではない
+    vol.set(Vec3(5, 4, 0), planks, source_id="beam.flat")
+
+    viols = detect_cantilever_and_column_violations(vol, ground_y=0)
+    assert len(viols) == 1
+    assert viols[0].code == "CANTILEVER_OVERLIMIT"
+    assert viols[0].source_id == "beam.flat"
+    assert {Vec3(4, 3, 0), Vec3(5, 3, 0), Vec3(6, 3, 0), Vec3(7, 3, 0)}.issubset(set(viols[0].cells))
+
+
+def test_negative_spiral_with_unrelated_protrusion_still_detected() -> None:
+    """中心柱周囲に無関係な階段・張り出しを置いた負例は螺旋階段として免除されず検出される。"""
+    vol = BlockVolume()
+    stone = BlockState.parse("minecraft:stone_bricks")
+    planks = BlockState.parse("minecraft:oak_planks")
+    stair_e = BlockState.parse("minecraft:oak_stairs[facing=east,half=bottom,shape=straight]")
+    stair_w = BlockState.parse("minecraft:oak_stairs[facing=west,half=bottom,shape=straight]")
+
+    # 中心柱 (0, 0..5, 0)
+    for y in range(6):
+        vol.set(Vec3(0, y, 0), stone, source_id="fake.spiral")
+    # 180° 飛びの無関係な階段（連続 CW/CCW 回転ではない）
+    vol.set(Vec3(0, 1, -1), stair_e, source_id="fake.spiral")
+    vol.set(Vec3(0, 2, 1), stair_w, source_id="fake.spiral")
+    # y=2 に南西角 (-2, 2, 2) まで張り出す片持ち棚（マンハッタン距離 4）
+    for pos in (
+        Vec3(-1, 2, 0),
+        Vec3(-2, 2, 0),
+        Vec3(-2, 2, 1),
+        Vec3(-2, 2, 2),
+    ):
+        vol.set(pos, planks, source_id="fake.spiral")
+
+    viols = detect_cantilever_and_column_violations(vol, ground_y=0)
+    assert len(viols) == 1
+    assert viols[0].code == "CANTILEVER_OVERLIMIT"
+    assert viols[0].source_id == "fake.spiral"
+    assert Vec3(-2, 2, 2) in set(viols[0].cells)

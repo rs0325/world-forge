@@ -168,6 +168,30 @@ def _is_eave_or_outside_footprint(
     return False
 
 
+def _is_unimodal_arch_curve(
+    coords_sorted: list[int],
+    col_min_y: Mapping[int, int],
+    spring_y: int,
+) -> bool:
+    """両端起拱点から頂点へ単調非減少・頂点から右端へ単調非増加の真のアーチ曲線かを判定する。"""
+    if not coords_sorted:
+        return False
+    ys = [col_min_y[c] for c in coords_sorted]
+    if min(ys) < spring_y:
+        return False
+    peak_y = max(ys)
+    if peak_y <= spring_y:
+        return False
+    peak_idx = ys.index(peak_y)
+    for k in range(peak_idx):
+        if ys[k + 1] < ys[k]:
+            return False
+    for k in range(peak_idx, len(ys) - 1):
+        if ys[k + 1] > ys[k]:
+            return False
+    return True
+
+
 def _collect_axial_bilateral_cells(
     positions: tuple[Vec3, ...],
     pos_to_index: Mapping[Vec3, int],
@@ -258,11 +282,19 @@ def _collect_axial_bilateral_cells(
             min(positions[s].y for s in pos_supports),
         )
         min_inner_y = min(positions[i].y for i in inner)
-        max_inner_y = max(positions[i].y for i in inner)
         # 下垂ありは常に除外対象外
         if min_inner_y < min_spring_y:
             continue
-        has_arch_rise = max_inner_y > min_spring_y
+
+        by_coord: dict[int, list[int]] = defaultdict(list)
+        for i in inner:
+            by_coord[get_coord(positions[i])].append(i)
+        expected_coords = list(range(neg_coord + 1, pos_coord))
+        col_min_y = {c: min(positions[i].y for i in idxs) for c, idxs in by_coord.items()}
+        has_arch_rise = (
+            len(by_coord) == len(expected_coords)
+            and _is_unimodal_arch_curve(expected_coords, col_min_y, min_spring_y)
+        )
 
         for i in inner:
             sid = source_ids_by_idx[i]
@@ -283,6 +315,17 @@ def _collect_axial_bilateral_cells(
     return supported
 
 
+_CW_CARDINAL_DIRS: tuple[tuple[int, int], ...] = (
+    (0, -1),  # north
+    (1, 0),   # east
+    (0, 1),   # south
+    (-1, 0),  # west
+)
+_CW_CARDINAL_INDEX: dict[tuple[int, int], int] = {
+    d: idx for idx, d in enumerate(_CW_CARDINAL_DIRS)
+}
+
+
 def _collect_spiral_stair_cells(
     positions: tuple[Vec3, ...],
     pos_to_index: Mapping[Vec3, int],
@@ -291,7 +334,7 @@ def _collect_spiral_stair_cells(
     source_ids_by_idx: Sequence[str | None],
     block_ids_by_idx: Sequence[str] | None,
 ) -> set[int]:
-    """螺旋階段固有の幾何条件を満たす中心柱周囲 (チェビシェフ距離 <= 2) のセルを抽出する。"""
+    """連続した CW/CCW 周回順序と単調上昇を満たす中心柱螺旋階段（および直上手すり）のセルのみを抽出する。"""
     if block_ids_by_idx is None:
         return set()
 
@@ -306,6 +349,7 @@ def _collect_spiral_stair_cells(
         (FACE_INDEX["west"], DIRECTIONS["west"]),
         (FACE_INDEX["east"], DIRECTIONS["east"]),
     )
+    down_fi = FACE_INDEX["down"]
     supported: set[int] = set()
 
     for _sid, idxs in by_source.items():
@@ -329,10 +373,9 @@ def _collect_spiral_stair_cells(
             continue
 
         for cx, cz, pillar_y_map in pillar_candidates:
-            # 2. 中心柱周囲 (チェビシェフ距離 1..2) のセルを高さ別に集約し階段配置を検証
+            # 2. 中心柱周囲 (チェビシェフ距離 1..2) のセルを高さ別に集約し階段方位を検証
             ring_by_y: dict[int, list[int]] = defaultdict(list)
-            stair_ys: set[int] = set()
-            stair_dirs: set[tuple[int, int]] = set()
+            stair_dirs_by_y: dict[int, set[int]] = defaultdict(set)
 
             for idx in idxs:
                 p = positions[idx]
@@ -341,34 +384,75 @@ def _collect_spiral_stair_cells(
                 cheb = max(abs(dx), abs(dz))
                 if 1 <= cheb <= MAX_SPIRAL_RADIAL_CHEBYSHEV:
                     ring_by_y[p.y].append(idx)
-                    if block_ids_by_idx[idx].endswith("_stairs"):
-                        stair_ys.add(p.y)
+                    if block_ids_by_idx[idx].endswith("_stairs") and (dx == 0 or dz == 0):
                         sx = 0 if dx == 0 else (1 if dx > 0 else -1)
                         sz = 0 if dz == 0 else (1 if dz > 0 else -1)
-                        stair_dirs.add((sx, sz))
+                        dir_idx = _CW_CARDINAL_INDEX.get((sx, sz))
+                        if dir_idx is not None:
+                            stair_dirs_by_y[p.y].add(dir_idx)
 
-            # 螺旋階段固有条件: 複数高さかつ複数方位の *_stairs ブロック配置
-            if len(stair_ys) < 2 or len(stair_dirs) < 2:
+            # 各段で単一基本方位に階段が並び、連続上昇しながら CW (+1) または CCW (+3) へ 90° 回転すること
+            valid_dir_by_y: dict[int, int] = {
+                y: next(iter(dirs))
+                for y, dirs in stair_dirs_by_y.items()
+                if len(dirs) == 1 and y in pillar_y_map
+            }
+            if len(valid_dir_by_y) < 2:
                 continue
 
-            # 3. 高さごとに平坦全面床でないことを確認し、同高さ面接触連結セルのみ採用
-            for y, y_cells in ring_by_y.items():
-                pillar_idx = pillar_y_map.get(y)
-                if pillar_idx is None:
-                    continue
-                # 階段層または直上/直下の手すり層のみ対象
-                if y not in stair_ys and (y - 1) not in stair_ys and (y + 1) not in stair_ys:
-                    continue
+            ys_sorted = sorted(valid_dir_by_y)
+            # 連続する最大ランのうち、CW (+1) または CCW (+3) の一貫回転を持つ区間のみ採用
+            best_run: list[int] = []
+            best_turn: int = 0
+            for turn_delta in (1, 3):
+                cur_run: list[int] = []
+                for y in ys_sorted:
+                    if not cur_run:
+                        cur_run = [y]
+                    elif (
+                        y == cur_run[-1] + 1
+                        and (valid_dir_by_y[y] - valid_dir_by_y[cur_run[-1]]) % 4 == turn_delta
+                    ):
+                        cur_run.append(y)
+                    else:
+                        if len(cur_run) > len(best_run):
+                            best_run = cur_run
+                            best_turn = turn_delta
+                        cur_run = [y]
+                if len(cur_run) > len(best_run):
+                    best_run = cur_run
+                    best_turn = turn_delta
+
+            if len(best_run) < 2:
+                continue
+
+            # 3. 検証済み各高さについて、当該段の周回セクタ（階段方位＋隣接角象限）内の水平連結セルのみ採用
+            verified_step_cells: set[int] = set()
+            for y in best_run:
+                pillar_idx = pillar_y_map[y]
+                y_cells = ring_by_y[y]
                 ring1_count = sum(
                     1
                     for i in y_cells
                     if max(abs(positions[i].x - cx), abs(positions[i].z - cz)) == 1
                 )
-                # 5x5 平坦片持ち床（8近傍全埋まり・計24セル）を確実に排除
                 if ring1_count >= 6 or len(y_cells) > 12:
                     continue
 
-                allowed_set = set(y_cells)
+                d0 = _CW_CARDINAL_DIRS[valid_dir_by_y[y]]
+                d1 = _CW_CARDINAL_DIRS[(valid_dir_by_y[y] + best_turn) % 4]
+                corner_sx = d0[0] + d1[0]
+                corner_sz = d0[1] + d1[1]
+
+                sector_cells: set[int] = set()
+                for i in y_cells:
+                    dx = positions[i].x - cx
+                    dz = positions[i].z - cz
+                    sx = 0 if dx == 0 else (1 if dx > 0 else -1)
+                    sz = 0 if dz == 0 else (1 if dz > 0 else -1)
+                    if (sx, sz) == d0 or (sx, sz) == (corner_sx, corner_sz):
+                        sector_cells.add(i)
+
                 queue: deque[int] = deque([pillar_idx])
                 seen: set[int] = {pillar_idx}
                 while queue:
@@ -378,11 +462,23 @@ def _collect_spiral_stair_cells(
                         if not valid_contact6[cur, fi]:
                             continue
                         nbr = pos_to_index.get(cur_pos + delta)
-                        if nbr is None or nbr in seen or nbr not in allowed_set:
+                        if nbr is None or nbr in seen or nbr not in sector_cells:
                             continue
                         seen.add(nbr)
                         queue.append(nbr)
-                        supported.add(nbr)
+                        verified_step_cells.add(nbr)
+
+            supported.update(verified_step_cells)
+
+            # 4. 検証済み螺旋階段セルの直上に乗る手すりフェンス (*_fence) のみ付随免除
+            for idx in idxs:
+                if not block_ids_by_idx[idx].endswith("_fence"):
+                    continue
+                if not valid_contact6[idx, down_fi]:
+                    continue
+                below = pos_to_index.get(positions[idx] + DIRECTIONS["down"])
+                if below is not None and below in verified_step_cells:
+                    supported.add(idx)
 
     return supported
 

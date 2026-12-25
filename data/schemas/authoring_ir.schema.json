@@ -242,12 +242,22 @@
         "id": { "$ref": "#/$defs/Identifier" },
         "kind": { "enum": ["lean_to", "porch", "bay_projection"] },
         "attachFace": { "$ref": "#/$defs/CardinalFacing" },
-        "width": { "type": "integer", "minimum": 2 },
+        "width": { "type": "integer", "minimum": 3 },
         "depth": { "type": "integer", "minimum": 1, "default": 2 },
         "uOffset": { "type": "integer" },
         "height": { "type": "integer", "minimum": 2 },
         "roofPitch": { "$ref": "#/$defs/RoofPitch", "default": "shallow" }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "porch" } } },
+          "then": { "properties": { "height": { "minimum": 3 } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "bay_projection" } } },
+          "then": { "properties": { "depth": { "maximum": 2 } } }
+        }
+      ]
     },
     "Chimney": {
       "type": "object",

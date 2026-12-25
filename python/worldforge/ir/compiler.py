@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry
@@ -14,6 +15,13 @@ from worldforge.ir.compound_roof import (
     DormerSpec,
     compile_compound_roof,
     wing_footprint,
+)
+from worldforge.ir.composition import (
+    apply_and_check_proportions,
+    build_layered_exterior_frame,
+    check_material_contrast,
+    compile_building_masses_and_chimneys,
+    recommended_roof_overhang,
 )
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
@@ -142,11 +150,41 @@ def _compile_story_parts(
             start = frame.to_world(part.u, part.v, 0)
             stair = resolve_role_block(part.roles, "stairs", "minecraft:oak_stairs")
             if part.part_type == "circulation.spiral_stairs":
-                generate_spiral_stairs(volume, start, story.height, stair_block=stair, source_id=part.source_id)
+                spiral_kwargs: dict[str, Any] = {
+                    "stair_block": stair,
+                    "source_id": part.source_id,
+                }
+                if "radius" in part.props:
+                    spiral_kwargs["radius"] = int(part.props["radius"])
+                if "clockwise" in part.props:
+                    spiral_kwargs["clockwise"] = bool(part.props["clockwise"])
+                if "handrail" in part.props:
+                    spiral_kwargs["handrail"] = bool(part.props["handrail"])
+                if "lightSteps" in part.props or "light_steps" in part.props:
+                    spiral_kwargs["light_steps"] = bool(
+                        part.props.get("lightSteps", part.props.get("light_steps", False))
+                    )
+                generate_spiral_stairs(volume, start, story.height, **spiral_kwargs)
             elif part.part_type == "circulation.stairs":
+                stairs_kwargs: dict[str, Any] = {
+                    "stair_block": stair,
+                    "source_id": part.source_id,
+                }
+                if "width" in part.props:
+                    stairs_kwargs["width"] = int(part.props["width"])
+                if "layout" in part.props:
+                    stairs_kwargs["layout"] = str(part.props["layout"])
+                if "turn" in part.props:
+                    stairs_kwargs["turn"] = str(part.props["turn"])
+                if "handrail" in part.props:
+                    stairs_kwargs["handrail"] = bool(part.props["handrail"])
+                if "openUnder" in part.props or "open_under" in part.props:
+                    stairs_kwargs["open_under"] = bool(
+                        part.props.get("openUnder", part.props.get("open_under", False))
+                    )
                 generate_stairs(
                     volume, start, str(part.props.get("direction", "north")), story.height,
-                    stair_block=stair, source_id=part.source_id,
+                    **stairs_kwargs,
                 )
             else:
                 raise WorldForgeError(f"未対応の構造部品です: {part.part_type}")
@@ -262,10 +300,16 @@ def _compile_building_roof(
     if roof is None:
         return [], []
 
+    effective_overhang = recommended_roof_overhang(building)
     if roof.roof_type == "gable" and not roof.wings and not roof.dormers:
+        effective_building = (
+            replace(building, roof=replace(roof, overhang=effective_overhang))
+            if effective_overhang != roof.overhang
+            else building
+        )
         return compile_gable_roof(
             volume,
-            building,
+            effective_building,
             catalog,
             stage_filter=stage_filter,
         )
@@ -290,13 +334,16 @@ def _compile_building_roof(
         roof_type=compound_type,  # type: ignore[arg-type]
         wings=wings,
         base_y=roof.base_y,
-        overhang=roof.overhang,
+        overhang=effective_overhang,
         backing=roof.backing,
         axis=roof.axis,  # type: ignore[arg-type]
         irimoya_hip_height=roof.irimoya_hip_height,
         dormers=dormers,
         roles=roof.roles,
         source_id=roof.source_id,
+        pitch=roof.pitch,  # type: ignore[arg-type]
+        profile=roof.profile,  # type: ignore[arg-type]
+        ridge_style=roof.ridge_style,  # type: ignore[arg-type]
     )
     compound_res = compile_compound_roof(volume, spec, auto_link=False)
     part_clearances, part_notices = compile_roof_parts(
@@ -355,11 +402,41 @@ def compile_authoring_ir(
     volume = BlockVolume()
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
+    extra_structural_ids: set[str] = set()
+
+    resolved_buildings: list[NormalizedBuilding] = []
+    buildings_changed = False
+    for building in normalized.buildings:
+        comp = building.composition
+        if comp is not None and comp.enabled:
+            updated_b, prop_notices = apply_and_check_proportions(building, comp, resolved_catalog)
+            if updated_b is not building:
+                buildings_changed = True
+                building = updated_b
+            notices.extend(prop_notices)
+            notices.extend(check_material_contrast(building, comp))
+        resolved_buildings.append(building)
+    if buildings_changed:
+        normalized = replace(normalized, buildings=tuple(resolved_buildings))
 
     for building in normalized.buildings:
         outline = _building_outline(building)
+        comp = building.composition
+        has_masses_or_chimneys = bool(
+            building.plinth is not None or building.secondary_masses or building.chimneys
+        )
         if _should_stage_run("structural_frame", resolved_stage):
             _build_structural_frame(volume, building, outline)
+            if has_masses_or_chimneys:
+                c, n = compile_building_masses_and_chimneys(
+                    volume, building, stage_filter="structural_frame"
+                )
+                clearances.extend(c)
+                notices.extend(n)
+            if comp is not None and comp.enabled and comp.depth_layering:
+                extra_structural_ids.update(
+                    build_layered_exterior_frame(volume, building, outline, comp)
+                )
             for idx, story in enumerate(building.stories):
                 _compile_story_parts(
                     volume, building, story, idx, stage_filter="structural_frame", catalog=resolved_catalog,
@@ -383,6 +460,12 @@ def compile_authoring_ir(
             )
             clearances.extend(c)
             notices.extend(n)
+            if has_masses_or_chimneys:
+                c, n = compile_building_masses_and_chimneys(
+                    volume, building, stage_filter="envelope_roof"
+                )
+                clearances.extend(c)
+                notices.extend(n)
 
         if _should_stage_run("openings_trims", resolved_stage):
             for idx, story in enumerate(building.stories):
@@ -426,7 +509,9 @@ def compile_authoring_ir(
     _apply_auto_connections(volume, physical_shapes)
 
     primary_entry = normalized.buildings[0].entry_anchor if normalized.buildings else None
-    structural_source_ids = _collect_structural_source_ids(normalized, resolved_stage)
+    structural_source_ids = _collect_structural_source_ids(normalized, resolved_stage) | frozenset(
+        extra_structural_ids
+    )
     traversal_targets = (
         tuple(story_targets(volume, normalized, physical_shapes))
         if _should_stage_run("structural_frame", resolved_stage)
@@ -579,6 +664,9 @@ def patch_part(
                 irimoya_hip_height=building.roof.irimoya_hip_height,
                 wings=building.roof.wings,
                 dormers=building.roof.dormers,
+                pitch=building.roof.pitch,
+                profile=building.roof.profile,
+                ridge_style=building.roof.ridge_style,
             )
 
         new_buildings.append(
@@ -593,6 +681,10 @@ def patch_part(
                 roles=dict(building.roles),
                 stories=tuple(new_stories),
                 roof=new_roof,
+                composition=building.composition,
+                plinth=building.plinth,
+                secondary_masses=building.secondary_masses,
+                chimneys=building.chimneys,
             )
         )
 

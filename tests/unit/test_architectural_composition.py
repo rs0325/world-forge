@@ -634,3 +634,102 @@ def test_b4_secondary_masses_and_chimneys_pass_verification() -> None:
     )
     errors = [(v.code, v.source_id, v.message) for v in report.violations if v.severity == "error"]
     assert errors == []
+
+
+def test_b4_validation_porch_min_height_bay_depth_and_lean_to_steep() -> None:
+    """ポーチ最小高さ3・出窓奥行<=2・幅>=3検証、および下屋 steep 2:1 勾配・実屋根準拠煙突高さを確認する。"""
+    from worldforge.ir.normalizer import normalize_authoring_ir
+
+    # 1. porch height=2 は拒否されること
+    with pytest.raises(WorldForgeError):
+        _compile_with_b4(
+            secondary_masses=(
+                SecondaryMassSpec(
+                    id="low_porch", kind="porch", attach_face="south", width=3, depth=2, height=2
+                ),
+            )
+        )
+
+    # 2. bay_projection depth=3 は暗黙クランプせず拒否されること
+    with pytest.raises(WorldForgeError):
+        _compile_with_b4(
+            secondary_masses=(
+                SecondaryMassSpec(
+                    id="deep_bay", kind="bay_projection", attach_face="west", width=3, depth=3, height=3
+                ),
+            )
+        )
+
+    # 3. width=2 は暗黙に 3 へ書き換えず拒否されること
+    with pytest.raises(WorldForgeError):
+        _compile_with_b4(
+            secondary_masses=(
+                SecondaryMassSpec(
+                    id="narrow_lean", kind="lean_to", attach_face="east", width=2, depth=2, height=3
+                ),
+            )
+        )
+
+    # 4. roof.profile='upturned' 別名は廃止され拒否されること
+    ir_upturned = _make_two_story_ir()
+    ir_upturned["buildings"][0]["roof"]["profile"] = "upturned"
+    with pytest.raises(WorldForgeError):
+        normalize_authoring_ir(ir_upturned)
+
+    # 5. lean_to の roof_pitch='steep' は standard より高く 2:1 勾配で展開されること
+    vol_std, _, b_std, _, _ = _compile_with_b4(
+        secondary_masses=(
+            SecondaryMassSpec(
+                id="lean_std", kind="lean_to", attach_face="east", width=3, depth=3, height=3, roof_pitch="standard"
+            ),
+        )
+    )
+    vol_steep, _, b_steep, _, _ = _compile_with_b4(
+        secondary_masses=(
+            SecondaryMassSpec(
+                id="lean_steep", kind="lean_to", attach_face="east", width=3, depth=3, height=3, roof_pitch="steep"
+            ),
+        )
+    )
+    max_y_std = max(
+        p.y for p, _ in vol_std if vol_std.source_id_at(p) == f"{b_std.source_id}.mass.lean_std.roof"
+    )
+    max_y_steep = max(
+        p.y for p, _ in vol_steep if vol_steep.source_id_at(p) == f"{b_steep.source_id}.mass.lean_steep.roof"
+    )
+    assert max_y_steep > max_y_std
+
+    # 6. 煙突頂部は急勾配屋根の実際の最高点 + top_offset を確実に上回ること
+    steep_ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "style": "medieval_cottage",
+        "buildings": [
+            {
+                "id": "steep_house",
+                "size": [9, 7],
+                "stories": [
+                    {
+                        "id": "s1",
+                        "height": 4,
+                        "parts": [{"host": "south", "type": "opening.framed_door", "u": 4}],
+                    }
+                ],
+                "chimneys": [
+                    {"id": "flue", "face": "north", "u": 4, "width": 1, "topOffset": 2}
+                ],
+                "roof": {"type": "gable", "axis": "x", "overhang": 1, "pitch": "steep"},
+            }
+        ],
+    }
+    compiled_steep = compile_authoring_ir(steep_ir)
+    roof_peak = max(
+        p.y
+        for p, _ in compiled_steep.volume
+        if (compiled_steep.volume.source_id_at(p) or "").startswith("steep_house.roof")
+    )
+    chimney_peak = max(
+        p.y
+        for p, _ in compiled_steep.volume
+        if compiled_steep.volume.source_id_at(p) == "steep_house.chimney.flue"
+    )
+    assert chimney_peak == roof_peak + 2

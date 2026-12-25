@@ -373,9 +373,9 @@ def test_shuttered_and_recessed_windows_project_sill_hood_and_mullion() -> None:
         props={"mullion": True}, source_id="win.mullion",
     )
     clearances, _ = compile_part(vol, p, frame, (11, 5), catalog)
-    # 中央 u=4 のガラス段 (y=2, 3, z=6) が方立 (oak_log)、左右 u=3, 5 がガラス板
-    assert vol.get(Vec3(4, 2, 6)).id == "minecraft:oak_log"  # type: ignore[union-attr]
-    assert vol.get(Vec3(4, 3, 6)).id == "minecraft:oak_log"  # type: ignore[union-attr]
+    # 中央 u=4 のガラス段 (y=2, 3, z=6) が細身方立 (oak_fence)、左右 u=3, 5 がガラス板
+    assert vol.get(Vec3(4, 2, 6)).id == "minecraft:oak_fence"  # type: ignore[union-attr]
+    assert vol.get(Vec3(4, 3, 6)).id == "minecraft:oak_fence"  # type: ignore[union-attr]
     assert vol.get(Vec3(3, 2, 6)).id == "minecraft:glass_pane"  # type: ignore[union-attr]
     assert vol.get(Vec3(5, 3, 6)).id == "minecraft:glass_pane"  # type: ignore[union-attr]
     # 下枠正面 (y=1, z=7) に突出窓台 (top slab)、上枠正面 (y=4, z=7) に突出上庇 (bottom slab)
@@ -520,3 +520,24 @@ def test_stairs_handrail_open_under_and_spiral_light_steps() -> None:
     codes_sp = {v.code for v in report_sp.violations}
     assert "EDGE_OR_POINT_ONLY_CONTACT" not in codes_sp
     assert "UNGROUNDED_COMPONENT" not in codes_sp
+
+    # 半径 1 の螺旋階段: handrail=True でも唯一の歩行踊り場直上（頭上 3 マス）をフェンスで塞がないこと
+    vol_r1 = BlockVolume()
+    res_r1 = generate_spiral_stairs(
+        vol_r1,
+        center=Vec3(0, 0, 0),
+        height=4,
+        radius=1,
+        handrail=True,
+        source_id="spiral.r1_handrail",
+    )
+    for lpos in res_r1.landing_cells:
+        for dy in (1, 2, 3):
+            above = vol_r1.get(Vec3(lpos.x, lpos.y + dy, lpos.z))
+            assert above is None or above.id == "minecraft:air", (
+                f"radius=1 螺旋階段の踊り場直上 {lpos}+{dy} が塞がれています: {above}"
+            )
+    assert not any(
+        vol_r1.get(p) is not None and vol_r1.get(p).id.endswith("_fence")  # type: ignore[union-attr]
+        for p in res_r1.placed_cells
+    )

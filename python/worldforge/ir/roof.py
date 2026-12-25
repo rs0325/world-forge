@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from worldforge.ir.compound_roof import RiseKind, eval_roof_rise
+from worldforge.ir.compound_roof import RiseKind, eval_roof_rise, resolve_roof_surface_full
 from worldforge.ir.normalizer import make_horizontal_frame, make_wall_frame, wall_host_span
 from worldforge.ir.parts import compile_part, resolve_role_block
 from worldforge.ir.schema import (
@@ -80,6 +80,7 @@ def compile_gable_roof(
 
     gable_wall_block = resolve_role_block(roof.roles, "gable_wall", "minecraft:oak_planks")
     backing_full = resolve_role_block(roof.roles, "roof_backing_full", "minecraft:spruce_planks")
+    surface_full = resolve_roof_surface_full(roof.roles, backing_full)
     slope_lo = resolve_role_block(
         roof.roles, "roof_stairs", "minecraft:spruce_stairs",
         facing=slope_lo_dir, half="bottom", shape="straight",
@@ -203,11 +204,11 @@ def compile_gable_roof(
                 volume.set(_make_coord(axis, l_pos, y_lo, s_lo), slab_bottom, source_id=sid_gable)
                 volume.set(_make_coord(axis, l_pos, y_lo, s_hi), slab_bottom, source_id=sid_gable)
             elif rk == "top_slab":
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), backing_full, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), backing_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
             elif rk == "double_step":
-                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), backing_full, source_id=sid_gable)
-                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), backing_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), surface_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), surface_full, source_id=sid_gable)
                 volume.set(_make_coord(axis, l_pos, y_hi, s_lo), active_lo, source_id=sid_gable)
                 volume.set(_make_coord(axis, l_pos, y_hi, s_hi), active_hi, source_id=sid_gable)
             else:

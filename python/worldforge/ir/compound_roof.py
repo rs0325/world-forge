@@ -199,6 +199,75 @@ class CompoundRoofSpec:
             )
 
 
+_WOOD_ROOF_STEMS: frozenset[str] = frozenset({
+    "oak",
+    "spruce",
+    "birch",
+    "jungle",
+    "acacia",
+    "dark_oak",
+    "mangrove",
+    "cherry",
+    "bamboo",
+    "crimson",
+    "warped",
+})
+
+
+def resolve_roof_surface_full(
+    roles: Mapping[str, str],
+    fallback: BlockState,
+) -> BlockState:
+    """外面露出する屋根フルブロック（double_step 下段・top_slab）を屋根表面素材から解決する。
+
+    明示ロール ``roof_surface_full`` を最優先し、未指定時は ``roof_stairs`` から同素材フルブロックを
+    導出する（例: ``deepslate_tile_stairs`` → ``deepslate_tiles``、``spruce_stairs`` → ``spruce_planks``、
+    ``waxed_cut_copper_stairs`` → ``waxed_cut_copper``）。導出不能時のみ ``fallback`` へ退避する。
+    """
+    if "roof_surface_full" in roles:
+        return resolve_role_block(roles, "roof_surface_full", fallback.id)
+
+    stairs_state = resolve_role_block(roles, "roof_stairs", "minecraft:spruce_stairs")
+    stairs_id = stairs_state.id
+    raw_name = stairs_id.split(":", 1)[1] if ":" in stairs_id else stairs_id
+    if not raw_name.endswith("_stairs"):
+        return fallback
+
+    stem = raw_name[: -len("_stairs")]
+    from worldforge.ir.shaders import derive_shape_variant_id
+
+    for cand in (
+        f"minecraft:{stem}_planks",
+        f"minecraft:{stem}s",
+        f"minecraft:{stem}",
+        f"minecraft:{stem}_block",
+    ):
+        if derive_shape_variant_id(cand, "full") is not None:
+            return BlockState.of(cand)
+
+    if stem in _WOOD_ROOF_STEMS:
+        return BlockState.of(f"minecraft:{stem}_planks")
+    if stem == "brick" or stem.endswith(("_brick", "_tile")):
+        return BlockState.of(f"minecraft:{stem}s")
+    if stem.endswith(
+        (
+            "_copper",
+            "stone",
+            "andesite",
+            "diorite",
+            "granite",
+            "deepslate",
+            "blackstone",
+            "prismarine",
+            "sandstone",
+            "tuff",
+            "mud",
+        )
+    ):
+        return BlockState.of(f"minecraft:{stem}")
+    return fallback
+
+
 def eval_roof_rise(
     step_from_eave: int,
     total_steps: int,
@@ -963,6 +1032,7 @@ def compile_compound_roof(
     dormers = [(d, _dormer_geometry(d, wall_mask, eff_heights, spec.base_y)) for d in spec.dormers]
     gable_wall_block = resolve_role_block(roles, "gable_wall", "minecraft:oak_planks")
     backing_full_block = resolve_role_block(roles, "roof_backing_full", "minecraft:spruce_planks")
+    surface_full_block = resolve_roof_surface_full(roles, backing_full_block)
     valley_backing_block = resolve_role_block(roles, "roof_valley_backing", "minecraft:spruce_planks")
     ridge_beam_x = resolve_role_block(roles, "roof_ridge_beam", "minecraft:oak_log", axis="x")
     ridge_beam_z = resolve_role_block(roles, "roof_ridge_beam", "minecraft:oak_log", axis="z")
@@ -1231,9 +1301,9 @@ def compile_compound_roof(
                 _set_cell(
                     volume,
                     Vec3(x, y_lo, z),
-                    backing_full_block,
+                    surface_full_block,
                     source_id=cell_sid,
-                    role=cell_role,
+                    role="roof_surface_full",
                     element=f"{kind}_full",
                     face=facing,
                 )
@@ -1241,9 +1311,9 @@ def compile_compound_roof(
                 _set_cell(
                     volume,
                     Vec3(x, y_lo, z),
-                    backing_full_block,
+                    surface_full_block,
                     source_id=cell_sid,
-                    role="roof_backing_full",
+                    role="roof_surface_full",
                     element=f"{kind}_lower",
                 )
                 _set_cell(

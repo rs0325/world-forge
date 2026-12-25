@@ -836,7 +836,7 @@ def generate_spiral_stairs(
                 for rz in range(1, radius + 1):
                     pos = Vec3(center.x + dx * rx, y, center.z + dz * rz)
                     step_cells.append((pos, state, True))
-                    if handrail and rx == radius and rz == radius:
+                    if handrail and radius >= 2 and rx == radius and rz == radius:
                         handrail_positions.append(Vec3(pos.x, pos.y + 1, pos.z))
                     if idx == total_steps - 1 and rx == 1 and rz == 1:
                         end_pos = pos
@@ -987,6 +987,7 @@ def expand_large_building_part(
             if _is_empty_cell(volume, sill_pos):
                 _put(u, v0 - 1, w0 + 1, sill_slab)
 
+        clear_w = w0 + 2 if smooth_intrados else w0 + 1
         return [
             ClearanceReservation(
                 owner_id=sid,
@@ -994,7 +995,7 @@ def expand_large_building_part(
                 bounds=frame.to_world_aabb(
                     (u0 + 1, u0 + inner_span),
                     (v0, v0 + inner_h - 1),
-                    (w0 + 1, w0 + 1),
+                    (clear_w, clear_w),
                 ),
             )
         ]
@@ -1197,7 +1198,7 @@ def expand_large_building_part(
         return []
 
     if ptype == "prop.dining_table_set":
-        table_slab = resolve_role_block(roles, "table_top", "minecraft:spruce_slab", type="top")
+        table_slab = resolve_role_block(roles, "table_top", "minecraft:spruce_slab", type="double")
         leg = resolve_role_block(roles, "table_leg", "minecraft:spruce_fence")
         cap = resolve_role_block(
             roles, "shutter", "minecraft:spruce_trapdoor",

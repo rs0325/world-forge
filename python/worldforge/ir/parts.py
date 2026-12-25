@@ -355,13 +355,16 @@ def _expand_shuttered_window(
 
     use_mullion = width >= 5 and bool(part.props.get("mullion", False))
     u_mullion = u0 + width // 2 if use_mullion else None
-    mullion_block = (
-        resolve_role_block(part.roles, "window_mullion", part.roles.get("pillar", "minecraft:oak_log"))
-        if use_mullion
-        else None
-    )
-    if mullion_block is not None and (mullion_block.id.endswith("_log") or mullion_block.id.endswith("_wood")):
-        mullion_block = mullion_block.with_defaults({"axis": "y"})
+    mullion_block: BlockState | None = None
+    if use_mullion:
+        if "mullion" in part.roles:
+            mullion_block = resolve_role_block(part.roles, "mullion", "minecraft:oak_fence")
+        elif "window_mullion" in part.roles:
+            mullion_block = resolve_role_block(part.roles, "window_mullion", "minecraft:oak_fence")
+        else:
+            mullion_block = BlockState.of(_derive_variant_id(sill.id, "fence", "minecraft:oak_fence"))
+        if mullion_block.id.endswith("_log") or mullion_block.id.endswith("_wood"):
+            mullion_block = mullion_block.with_defaults({"axis": "y"})
 
     # 内側開口幅 (u0+1 .. u0+width-2)、高さ (v0+1 .. v0+height-2)
     u_inner_lo = u0 + 1

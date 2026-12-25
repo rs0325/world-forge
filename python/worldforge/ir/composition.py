@@ -161,6 +161,23 @@ def _collect_opening_exterior_masks(
                 for v in range(v0, v0 + eff_h):
                     blocked_cells.add(frame.to_world(u, v, 1))
 
+    top_v = (
+        building.stories[-1].base_y + building.stories[-1].height - building.base_y
+        if building.stories
+        else 5
+    )
+    for mass in building.secondary_masses:
+        frame = make_wall_frame(mass.attach_face, building.origin, building.size, building.base_y)
+        face_w, _ = wall_host_span(mass.attach_face, building.size, 1)
+        m_width = max(3, min(mass.width, face_w))
+        u0 = mass.u_offset if mass.u_offset is not None else (face_w - m_width) // 2
+        u0 = max(0, min(u0, face_w - m_width))
+        for u in range(u0, u0 + m_width):
+            base_p = frame.to_world(u, 0, 1)
+            blocked_xz.add((base_p.x, base_p.z))
+            for v in range(0, top_v + 1):
+                blocked_cells.add(frame.to_world(u, v, 1))
+
     return blocked_xz, blocked_cells
 
 
@@ -198,11 +215,19 @@ def build_layered_exterior_frame(
     pillar_xz: set[tuple[int, int]] = set()
     for (x, z), faces in sorted(outline.items()):
         if len(faces) > 1:
+            diag_dx = 0
+            diag_dz = 0
             for face in faces:
                 d = DIRECTIONS[face]
+                diag_dx += d.x
+                diag_dz += d.z
                 px, pz = x + d.x, z + d.z
                 if (px, pz) not in outline and (px, pz) not in blocked_xz:
                     pillar_xz.add((px, pz))
+            if diag_dx != 0 and diag_dz != 0:
+                cx, cz = x + diag_dx, z + diag_dz
+                if (cx, cz) not in outline and (cx, cz) not in blocked_xz:
+                    pillar_xz.add((cx, cz))
         elif len(faces) == 1:
             face = faces[0]
             d = DIRECTIONS[face]
@@ -730,24 +755,43 @@ def _compile_lean_to(
     roof_slab_top = resolve_role_block(
         building.roles, "roof_ridge_cap", "minecraft:spruce_slab", type="top"
     )
+    from worldforge.ir.compound_roof import resolve_roof_surface_full
+
+    backing_full = resolve_role_block(
+        building.roles, "roof_backing_full", "minecraft:spruce_planks"
+    )
+    surface_full = resolve_roof_surface_full(building.roles, backing_full)
 
     for w in range(1, m_depth + 1):
         step_from_eave = m_depth - w
         if mass.roof_pitch == "shallow":
-            roof_v = m_height + 1 + (step_from_eave // 2)
+            roof_v_lo = m_height + 1 + (step_from_eave // 2)
+            roof_v_hi = roof_v_lo
             roof_block = roof_slab_top if (step_from_eave % 2 == 1) else roof_slab_bot
-        else:
-            roof_v = m_height + 1 + step_from_eave
+            is_double = False
+        elif mass.roof_pitch == "steep":
+            roof_v_lo = m_height + 1 + step_from_eave * 2
+            roof_v_hi = roof_v_lo + 1
             roof_block = roof_stairs
+            is_double = True
+        else:
+            roof_v_lo = m_height + 1 + step_from_eave
+            roof_v_hi = roof_v_lo
+            roof_block = roof_stairs
+            is_double = False
 
         for u in range(u0, u0 + m_width):
             # 妻側壁の三角充填・内側裏打ち
-            for fill_v in range(m_height + 1, roof_v):
+            for fill_v in range(m_height + 1, roof_v_lo):
                 if u in (u0, u0 + m_width - 1):
                     _place_local(volume, frame, u, fill_v, w, wall_block, sid_roof)
-                elif fill_v == roof_v - 1:
+                elif fill_v == roof_v_lo - 1:
                     _place_local(volume, frame, u, fill_v, w, roof_backing, sid_roof)
-            _place_local(volume, frame, u, roof_v, w, roof_block, sid_roof)
+            if is_double:
+                _place_local(volume, frame, u, roof_v_lo, w, surface_full, sid_roof)
+                _place_local(volume, frame, u, roof_v_hi, w, roof_block, sid_roof)
+            else:
+                _place_local(volume, frame, u, roof_v_lo, w, roof_block, sid_roof)
 
 
 def _compile_porch(
@@ -761,6 +805,8 @@ def _compile_porch(
     m_height: int,
     stage_filter: str,
 ) -> list[ClearanceReservation]:
+    if m_height < 3:
+        raise WorldForgeError(f"porch の height は 3 以上が必要です: {m_height}")
     sid_foundation = f"{building.source_id}.foundation"
     sid_mass = f"{building.source_id}.mass.{mass.id}"
     sid_roof = f"{building.source_id}.mass.{mass.id}.roof"
@@ -805,7 +851,7 @@ def _compile_porch(
                     kind="porch_entry",
                     bounds=frame.to_world_aabb(
                         (u0 + 1, u0 + m_width - 2),
-                        (1, min(2, m_height - 1)),
+                        (1, 2),
                         (1, m_depth),
                     ),
                 )
@@ -868,9 +914,11 @@ def _compile_bay_projection(
     m_height: int,
     stage_filter: str,
 ) -> None:
+    if m_depth < 1 or m_depth > 2:
+        raise WorldForgeError(f"bay_projection の depth は 1〜2 の範囲が必要です: {m_depth}")
     sid_mass = f"{building.source_id}.mass.{mass.id}"
     sid_roof = f"{building.source_id}.mass.{mass.id}.roof"
-    eff_depth = max(1, min(m_depth, 2))
+    eff_depth = m_depth
 
     corbel = resolve_role_block(
         building.roles,
@@ -925,14 +973,44 @@ def _compile_bay_projection(
             _place_local(volume, frame, u, top_win_v + 1, w, roof_slab, sid_roof)
 
 
-def _estimate_roof_peak_y(building: NormalizedBuilding) -> int:
+def _resolve_roof_peak_y(volume: BlockVolume, building: NormalizedBuilding) -> int:
+    """実際に配置された屋根セルの最高 y（未配置時は eval_roof_rise + 推奨軒長から算出）を返す。"""
+    roof_prefix = (
+        f"{building.roof.source_id}."
+        if building.roof is not None
+        else f"{building.source_id}.roof."
+    )
+    roof_exact = (
+        building.roof.source_id
+        if building.roof is not None
+        else f"{building.source_id}.roof"
+    )
+    actual_peak: int | None = None
+    for pos, _state in volume:
+        sid = volume.source_id_at(pos)
+        if sid is not None and (sid == roof_exact or sid.startswith(roof_prefix)):
+            if actual_peak is None or pos.y > actual_peak:
+                actual_peak = pos.y
+    if actual_peak is not None:
+        return actual_peak
+
     if building.roof is not None:
+        from worldforge.ir.compound_roof import eval_roof_rise
+
         roof = building.roof
         span = building.size[1] if roof.axis == "x" else building.size[0]
-        oh = roof.overhang
+        oh = recommended_roof_overhang(building)
         steps = ((span - 1) // 2 + oh) if (span % 2 == 1) else (span // 2 + oh)
-        pitch_mul = 2.0 if roof.pitch == "steep" else (0.5 if roof.pitch == "shallow" else 1.0)
-        return roof.base_y + max(1, int(math.ceil(steps * pitch_mul)))
+        if steps > 0:
+            y_off, rk = eval_roof_rise(
+                steps - 1,
+                steps,
+                pitch=roof.pitch,  # type: ignore[arg-type]
+                profile=roof.profile,  # type: ignore[arg-type]
+            )
+            peak = roof.base_y + y_off + (1 if rk == "double_step" else 0)
+            return peak + (1 if roof.ridge_style != "compact_slab" else 0)
+        return roof.base_y
     if building.stories:
         return building.stories[-1].base_y + building.stories[-1].height
     return building.base_y + 4
@@ -978,7 +1056,7 @@ def _compile_chimney(
     if stage_filter != "envelope_roof":
         return
 
-    peak_y = _estimate_roof_peak_y(building)
+    peak_y = _resolve_roof_peak_y(volume, building)
     top_y = peak_y + max(1, chimney.top_offset)
     for x, z in shaft_xz:
         for y in range(building.base_y + 1, top_y):
@@ -1008,8 +1086,14 @@ def compile_building_masses_and_chimneys(
     for mass in building.secondary_masses:
         frame = make_wall_frame(mass.attach_face, building.origin, building.size, building.base_y)
         face_w, _ = wall_host_span(mass.attach_face, building.size, 1)
-        m_width = max(3, min(mass.width, face_w))
-        m_depth = max(1, mass.depth)
+        if mass.width < 3 or mass.width > face_w:
+            raise WorldForgeError(
+                f"secondaryMass {mass.id!r} の width は 3..{face_w} の範囲が必要です: {mass.width}"
+            )
+        if mass.depth < 1:
+            raise WorldForgeError(f"secondaryMass {mass.id!r} の depth は 1 以上が必要です: {mass.depth}")
+        m_width = mass.width
+        m_depth = mass.depth
         u0 = mass.u_offset if mass.u_offset is not None else (face_w - m_width) // 2
         u0 = max(0, min(u0, face_w - m_width))
         m_height = mass.height if mass.height is not None else max(3, story0_h - 1)
