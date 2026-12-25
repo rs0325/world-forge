@@ -14,8 +14,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+render = [
+  "playwright>=1.66.1",
+  "Pillow>=13.0.0",
+]
 dev = [
   "pytest>=8.0",
+  "worldforge[render]",
 ]
 
 [tool.hatch.version]

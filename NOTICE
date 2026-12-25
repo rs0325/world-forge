@@ -19,6 +19,8 @@
   - `python/worldforge/storage/importers.py` (from `src/mcblueprint/importers.py`)
   - `python/worldforge/storage/state_store.py` (from `src/mcblueprint/v2/state_store.py` and `src/mcblueprint/viewer_input.py`)
   - `python/worldforge/storage/output_lock.py` (from `src/mcblueprint/output_lock.py`)
+  - `python/worldforge/render/scene.py` (from `src/mcblueprint/scene.py`)
+  - `python/worldforge/render/headless.py` (from `src/mcblueprint/render.py`)
 
 ### mc-blueprint-blockdata (MIT License)
 - Source: `mc-blueprint-blockdata` (`develop` @ `a1ca21c`)
@@ -27,6 +29,13 @@
 - Ported / adapted modules in WorldForge:
   - `python/worldforge/blockdata/jars.py` (from `src/mcblockdata/jars.py`)
   - `python/worldforge/blockdata/reports.py` (from `src/mcblockdata/reports.py`)
+
+### mc-blueprint-viewer (MIT License)
+- Source: `mc-blueprint-viewer` (`develop` @ `f91f46a`)
+- Copyright (c) 2026 mc-blueprint
+- License text: `third_party/LICENSES/mc-blueprint-viewer.MIT`
+- Ported / adapted modules in WorldForge:
+  - `viewer/` (ported viewer application, rendering pipeline, schemas, and tests)
 
 ### Runtime Dependencies
 - `numpy`: BSD-3-Clause License

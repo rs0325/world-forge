@@ -4,13 +4,13 @@ import type { Vec3 } from '../scene/types'
 import { localBox, type Bounds } from './section_clip'
 import type { Marker } from './badges'
 
-const colors = { error: '#FF3B30', warning: '#FF9500', clear: '#AF52DE', purple: '#AF52DE' }
+const colors = { error: '#FF3B30', warning: '#FF9500', notice: '#AF52DE', clear: '#AF52DE', purple: '#AF52DE' }
 interface Violation {
   violationId: string
   badge: string
   code: string
   severity: keyof typeof colors
-  sourceId: string
+  sourceId: string | null
   bounds: Bounds
 }
 export interface OverlaySpec {
@@ -54,7 +54,8 @@ export class Overlays {
       badges.push(violation)
     }
     const sourceLabels: OverlayLegend['sourceLabels'] = []
-    const ids = new Set(labelSourceIds ?? [...badges.map(v => v.sourceId), ...anchors.keys()])
+    const badgeSources = badges.map(v => v.sourceId).filter((id): id is string => typeof id === 'string' && id.length > 0)
+    const ids = new Set(labelSourceIds ?? [...badgeSources, ...anchors.keys()])
     for (const sourceId of ids) {
       if (!labelSourceIds && sourceLabels.length === 8) break
       const point = anchors.get(sourceId)

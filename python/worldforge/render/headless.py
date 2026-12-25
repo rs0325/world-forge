@@ -8,6 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
+from worldforge.contracts.types import (
+    ShotSpec as ContractShotSpec,
+    ViolationItem,
+    ViolationReport,
+)
+from worldforge.model.vec import AABB
 from worldforge.storage.output_lock import lock_paths
 
 from .scene import MINECRAFT_VERSION
@@ -17,6 +23,49 @@ _ORIGIN = "https://worldforge.invalid"
 Bounds = tuple[tuple[int, int, int], tuple[int, int, int]]
 
 
+def _normalize_bounds(box: Bounds | AABB | None) -> Bounds | None:
+    if box is None:
+        return None
+    if isinstance(box, AABB):
+        return (
+            (box.min.x, box.min.y, box.min.z),
+            (box.max.x, box.max.y, box.max.z),
+        )
+    return box
+
+
+def _normalize_violation(item: dict | ViolationItem) -> dict:
+    if isinstance(item, ViolationItem):
+        return {
+            "violationId": item.violation_id,
+            "badge": item.badge,
+            "code": item.code,
+            "severity": item.severity,
+            "sourceId": item.source_id,
+            "bounds": [item.bounds.min.to_list(), item.bounds.max.to_list()],
+        }
+    return item
+
+
+def _infer_view(spec: ContractShotSpec) -> str:
+    if spec.kind == "eave_upward":
+        return "eave_upward"
+    if spec.kind == "top":
+        return "top"
+    if spec.camera is not None:
+        dx = spec.camera.position[0] - spec.camera.target[0]
+        dz = spec.camera.position[2] - spec.camera.target[2]
+        if abs(dx) > 1e-6 or abs(dz) > 1e-6:
+            if spec.kind in ("orbit", "violation_closeup") and abs(dx) > 0.5 and abs(dz) > 0.5:
+                ns = "south" if dz >= 0 else "north"
+                ew = "east" if dx >= 0 else "west"
+                return f"{ns}_{ew}"
+            if abs(dz) >= abs(dx):
+                return "south" if dz >= 0 else "north"
+            return "east" if dx >= 0 else "west"
+    return "south_east" if spec.kind in ("orbit", "violation_closeup") else "south"
+
+
 @dataclass(frozen=True)
 class ShotSpec:
     """撮影単位。bounds は構図、clip_box は表示範囲。どちらもワールド座標の閉区間。"""
@@ -24,10 +73,48 @@ class ShotSpec:
     shot_id: str
     revision: int
     view: str = "north"
-    bounds: Bounds | None = None
-    clip_box: Bounds | None = None
-    violations: list[dict] = field(default_factory=list)
+    bounds: Bounds | AABB | None = None
+    clip_box: Bounds | AABB | None = None
+    violations: list[dict | ViolationItem] = field(default_factory=list)
     label_source_ids: list[str] | None = None
+
+
+def shot_from_contract(
+    spec: ContractShotSpec,
+    report: ViolationReport | None = None,
+    *,
+    revision: int | None = None,
+    view: str | None = None,
+    bounds: Bounds | AABB | None = None,
+) -> ShotSpec:
+    """共有契約の ShotSpec と ViolationReport からヘッドレス撮影用 ShotSpec を生成する。"""
+    overlays = spec.overlays
+    violations: list[dict | ViolationItem] = []
+    if report is not None and (overlays is None or overlays.show_violation_badges):
+        if overlays is not None and overlays.violation_ids:
+            wanted = set(overlays.violation_ids)
+            violations = [v for v in report.violations if v.violation_id in wanted]
+        else:
+            violations = list(report.violations)
+    label_source_ids: list[str] | None = None
+    if overlays is not None:
+        if not overlays.show_source_labels:
+            label_source_ids = []
+        elif overlays.source_ids:
+            label_source_ids = list(overlays.source_ids)
+    clip = spec.clip_box if spec.clip_box is not None else (
+        spec.camera.clip_box if spec.camera is not None else None
+    )
+    resolved_revision = revision if revision is not None else (report.revision if report is not None else 0)
+    return ShotSpec(
+        shot_id=spec.shot_id,
+        revision=resolved_revision,
+        view=view or _infer_view(spec),
+        bounds=_normalize_bounds(bounds),
+        clip_box=_normalize_bounds(clip),
+        violations=violations,
+        label_source_ids=label_source_ids,
+    )
 
 
 def _synthetic(route, path: str) -> None:
@@ -126,9 +213,15 @@ def render_shots(
                     await v.setOverlays(s.overlay)
                     return v.getOverlayLegend()
                 }""", {
-                    "clipBox": shot.clip_box, "bounds": shot.bounds, "view": shot.view,
-                    "overlay": {"shotId": shot.shot_id, "revision": shot.revision,
-                                "violations": shot.violations, "labelSourceIds": shot.label_source_ids},
+                    "clipBox": _normalize_bounds(shot.clip_box),
+                    "bounds": _normalize_bounds(shot.bounds),
+                    "view": shot.view,
+                    "overlay": {
+                        "shotId": shot.shot_id,
+                        "revision": shot.revision,
+                        "violations": [_normalize_violation(v) for v in shot.violations],
+                        "labelSourceIds": shot.label_source_ids,
+                    },
                 })
                 if legend["pendingChunkCount"] or errors:
                     raise RuntimeError(f"描画未完了: {shot.shot_id}, 残り {legend['pendingChunkCount']} 件 {errors}")
