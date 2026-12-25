@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -181,6 +182,7 @@ class NormalizedPart:
     stage: str
     id: str | None = None
     min_density: float | None = None
+    clearances: tuple[ClearanceReservation, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -200,6 +202,8 @@ class NormalizedPart:
             result["id"] = self.id
         if self.min_density is not None:
             result["minDensity"] = self.min_density
+        if self.clearances:
+            result["clearances"] = [c.to_dict() for c in self.clearances]
         return result
 
     @classmethod
@@ -207,6 +211,7 @@ class NormalizedPart:
         size_raw = data.get("size")
         size = (int(size_raw[0]), int(size_raw[1])) if size_raw is not None else None
         raw_min_d = data.get("minDensity", data.get("min_density"))
+        raw_clearances = data.get("clearances", ())
         return cls(
             source_id=str(data["sourceId"]),
             id=data.get("id"),
@@ -221,6 +226,7 @@ class NormalizedPart:
             structural=bool(data.get("structural", False)),
             stage=str(data.get("stage", "openings_trims")),
             min_density=float(raw_min_d) if raw_min_d is not None else None,
+            clearances=tuple(ClearanceReservation.from_dict(c) for c in raw_clearances),
         )
 
 
@@ -234,9 +240,10 @@ class NormalizedStory:
     height: int
     roles: dict[str, str]
     parts: tuple[NormalizedPart, ...] = ()
+    ops: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "id": self.id,
             "sourceId": self.source_id,
             "baseY": self.base_y,
@@ -244,6 +251,9 @@ class NormalizedStory:
             "roles": dict(self.roles),
             "parts": [p.to_dict() for p in self.parts],
         }
+        if self.ops:
+            result["ops"] = [copy.deepcopy(op) for op in self.ops]
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedStory:
@@ -254,6 +264,7 @@ class NormalizedStory:
             height=int(data["height"]),
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             parts=tuple(NormalizedPart.from_dict(p) for p in data.get("parts", ())),
+            ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
         )
 
 
@@ -427,6 +438,7 @@ class NormalizedRoof:
     pitch: str = "standard"
     profile: str = "linear"
     ridge_style: str = "auto"
+    ops: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -451,6 +463,8 @@ class NormalizedRoof:
             result["profile"] = self.profile
         if self.ridge_style != "auto":
             result["ridgeStyle"] = self.ridge_style
+        if self.ops:
+            result["ops"] = [copy.deepcopy(op) for op in self.ops]
         return result
 
     @classmethod
@@ -472,6 +486,7 @@ class NormalizedRoof:
             pitch=str(data.get("pitch", "standard")),
             profile=str(data.get("profile", "linear")),
             ridge_style=str(raw_ridge_style),
+            ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
         )
 
 
@@ -494,6 +509,8 @@ class NormalizedBuilding:
     secondary_masses: tuple[SecondaryMassSpec, ...] = ()
     chimneys: tuple[ChimneySpec, ...] = ()
     decoration_density: float | None = None
+    defs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ops: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -518,6 +535,10 @@ class NormalizedBuilding:
             result["chimneys"] = [c.to_dict() for c in self.chimneys]
         if self.decoration_density is not None:
             result["decorationDensity"] = self.decoration_density
+        if self.defs:
+            result["defs"] = {str(k): copy.deepcopy(v) for k, v in self.defs.items()}
+        if self.ops:
+            result["ops"] = [copy.deepcopy(op) for op in self.ops]
         return result
 
     @classmethod
@@ -528,6 +549,12 @@ class NormalizedBuilding:
         masses_raw = data.get("secondaryMasses", data.get("secondary_masses", ()))
         chimneys_raw = data.get("chimneys", ())
         raw_dd = data.get("decorationDensity", data.get("decoration_density"))
+        raw_defs = data.get("defs")
+        defs = (
+            {str(k): copy.deepcopy(dict(v)) for k, v in raw_defs.items()}
+            if isinstance(raw_defs, Mapping)
+            else {}
+        )
         return cls(
             id=str(data["id"]),
             source_id=str(data["sourceId"]),
@@ -562,6 +589,8 @@ class NormalizedBuilding:
                 for c in chimneys_raw
             ),
             decoration_density=float(raw_dd) if raw_dd is not None else None,
+            defs=defs,
+            ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
         )
 
 
@@ -579,6 +608,7 @@ class NormalizedIR:
     material_shader: dict[str, Any] | str | None = None
     weathering: dict[str, Any] | None = None
     decoration_density: float | None = None
+    defs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -600,6 +630,8 @@ class NormalizedIR:
             result["weathering"] = dict(self.weathering)
         if self.decoration_density is not None:
             result["decorationDensity"] = self.decoration_density
+        if self.defs:
+            result["defs"] = {str(k): copy.deepcopy(v) for k, v in self.defs.items()}
         return result
 
     @classmethod
@@ -615,6 +647,12 @@ class NormalizedIR:
         raw_weather = data.get("weathering")
         weathering = dict(raw_weather) if isinstance(raw_weather, Mapping) else None
         raw_dd = data.get("decorationDensity", data.get("decoration_density"))
+        raw_defs = data.get("defs")
+        defs = (
+            {str(k): copy.deepcopy(dict(v)) for k, v in raw_defs.items()}
+            if isinstance(raw_defs, Mapping)
+            else {}
+        )
         return cls(
             ir_version=str(data.get("irVersion", NORMALIZED_IR_VERSION)),
             style=str(data["style"]),
@@ -626,6 +664,7 @@ class NormalizedIR:
             material_shader=material_shader,
             weathering=weathering,
             decoration_density=float(raw_dd) if raw_dd is not None else None,
+            defs=defs,
         )
 
 

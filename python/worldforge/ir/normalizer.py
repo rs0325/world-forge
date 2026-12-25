@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from worldforge.ir.compound_roof import RoofWing, wing_footprint
@@ -13,6 +14,7 @@ from worldforge.ir.schema import (
     AUTHORING_IR_VERSION,
     NORMALIZED_IR_VERSION,
     ChimneySpec,
+    ClearanceReservation,
     CompositionSpec,
     LocalFrame,
     NormalizedBuilding,
@@ -24,9 +26,16 @@ from worldforge.ir.schema import (
     SecondaryMassSpec,
     load_parts_catalog,
 )
+from worldforge.ir.symmetry_ops import (
+    ExpandedPart,
+    SymmetryContext,
+    expand_symmetry_ops,
+    is_derived_source_id,
+    parent_source_id,
+)
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, Transform
-from worldforge.model.vec import Vec3
+from worldforge.model.vec import AABB, Vec3
 
 CARDINAL_HOSTS = ("north", "south", "east", "west")
 HORIZONTAL_HOSTS = ("floor", "ceiling")
@@ -181,11 +190,12 @@ class _PartIdAllocator:
                     self._seq_map[scope] = int(seq)
 
     def observe(self, parent_path: str, source_id: str) -> None:
-        """既存 sourceId の連番を観測し、後続発番との衝突を防ぐ。"""
+        """既存 sourceId の親 ID 連番のみを観測し、派生 ID による採番汚染と後続衝突を防ぐ。"""
+        base_id = parent_source_id(source_id) if is_derived_source_id(source_id) else source_id
         prefix = f"{parent_path}." if parent_path else ""
-        if prefix and not source_id.startswith(prefix):
+        if prefix and not base_id.startswith(prefix):
             return
-        match = _TRAILING_SEQ_RE.search(source_id)
+        match = _TRAILING_SEQ_RE.search(base_id)
         if match is None:
             return
         seq = int(match.group(1))
@@ -222,6 +232,600 @@ def _short_type_of(part_type: str, catalog_parts: Mapping[str, Any]) -> str:
     if isinstance(spec, Mapping) and "shortType" in spec:
         return str(spec["shortType"])
     return part_type.rsplit(".", 1)[-1]
+
+
+def _parse_defs(raw_defs: Any, label: str) -> dict[str, dict[str, Any]]:
+    """``defs`` 辞書を検証して深いコピーを返す。"""
+    if raw_defs is None:
+        return {}
+    if not isinstance(raw_defs, Mapping):
+        raise WorldForgeError(f"{label} はオブジェクトである必要があります: {type(raw_defs).__name__}")
+    result: dict[str, dict[str, Any]] = {}
+    for key, val in raw_defs.items():
+        if not isinstance(val, Mapping):
+            raise WorldForgeError(f"{label}.{key} はオブジェクトである必要があります")
+        result[str(key)] = copy.deepcopy(dict(val))
+    return result
+
+
+def _validate_optional_min_density(raw: Mapping[str, Any], label: str) -> float | None:
+    """部品ノードの optional ``minDensity`` を既存検証ロジックで検証して返す。"""
+    raw_min_d = raw.get("minDensity", raw.get("min_density"))
+    if raw_min_d is None:
+        return None
+    from worldforge.ir.decoration import validate_decoration_density
+
+    return validate_decoration_density(raw_min_d, label)
+
+
+def _parse_part_clearances(raw: Mapping[str, Any], owner_id: str) -> tuple[ClearanceReservation, ...]:
+    raw_clearances = raw.get("clearances")
+    if not raw_clearances:
+        return ()
+    parsed: list[ClearanceReservation] = []
+    for item in raw_clearances:
+        if isinstance(item, ClearanceReservation):
+            parsed.append(ClearanceReservation(owner_id=owner_id, kind=item.kind, bounds=item.bounds))
+        elif isinstance(item, Mapping):
+            b = item["bounds"]
+            parsed.append(
+                ClearanceReservation(
+                    owner_id=owner_id,
+                    kind=str(item["kind"]),
+                    bounds=AABB.of(Vec3.from_seq(b[0]), Vec3.from_seq(b[1])),
+                )
+            )
+        else:
+            raise WorldForgeError(f"部品 {owner_id} の clearances 形式が不正です: {type(item).__name__}")
+    return tuple(parsed)
+
+
+def _collect_leaf_hosts(
+    node: Mapping[str, Any],
+    defs: Mapping[str, Mapping[str, Any]],
+    visited: frozenset[str] = frozenset(),
+) -> set[str]:
+    """操作ノード配下の全葉ノードが参照する host 集合を収集する。"""
+    if "host" in node and node["host"] is not None:
+        return {str(node["host"])}
+    op = node.get("op")
+    if op == "instance":
+        ref = node.get("ref")
+        if isinstance(ref, str) and ref in defs and ref not in visited:
+            return _collect_leaf_hosts(defs[ref], defs, visited | {ref})
+        return set()
+    target = node.get("target")
+    hosts: set[str] = set()
+    if isinstance(target, Mapping):
+        hosts.update(_collect_leaf_hosts(target, defs, visited))
+    elif isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
+        for item in target:
+            if isinstance(item, Mapping):
+                hosts.update(_collect_leaf_hosts(item, defs, visited))
+    return hosts
+
+
+def _split_op_by_host(
+    node: Mapping[str, Any],
+    defs: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """異壁面混在の target 配列を host ごとの独立サブツリーへ分割し、葉ごとの座標系整合を保証する。"""
+    op = node.get("op")
+    if op is None or op == "instance" or "target" not in node:
+        return [dict(node)]
+
+    target = node["target"]
+    if isinstance(target, Mapping):
+        sub_targets = _split_op_by_host(target, defs)
+        if len(sub_targets) <= 1:
+            return [dict(node)]
+        return [{**node, "target": sub} for sub in sub_targets]
+
+    if isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
+        expanded_items: list[dict[str, Any]] = []
+        for item in target:
+            if isinstance(item, Mapping):
+                expanded_items.extend(_split_op_by_host(item, defs))
+            else:
+                expanded_items.append(item)
+        item_hosts = [
+            _collect_leaf_hosts(item, defs) if isinstance(item, Mapping) else set()
+            for item in expanded_items
+        ]
+        all_hosts: set[str] = set().union(*item_hosts) if item_hosts else set()
+        if len(all_hosts) <= 1:
+            return [{**node, "target": expanded_items}]
+        return [{**node, "target": item} for item in expanded_items]
+
+    return [dict(node)]
+
+
+def _resolve_def_leaf_info(
+    ref: str,
+    defs: Mapping[str, Mapping[str, Any]],
+    visited: frozenset[str] = frozenset(),
+) -> tuple[str | None, float | None, bool]:
+    """defs 参照先から (leaf_type, min_density, is_op_template) を解決する。"""
+    if ref not in defs or ref in visited:
+        return None, None, False
+    tpl = defs[ref]
+    if "op" in tpl:
+        if tpl.get("op") == "instance" and isinstance(tpl.get("ref"), str):
+            sub_type, sub_md, _ = _resolve_def_leaf_info(str(tpl["ref"]), defs, visited | {ref})
+            own_md = _validate_optional_min_density(tpl, f"defs.{ref} の minDensity")
+            return sub_type, own_md if own_md is not None else sub_md, True
+        return None, _validate_optional_min_density(tpl, f"defs.{ref} の minDensity"), True
+    leaf_type = str(tpl["type"]) if tpl.get("type") is not None else None
+    md = _validate_optional_min_density(tpl, f"defs.{ref} の minDensity")
+    return leaf_type, md, False
+
+
+def _prepare_op_node(
+    node: Mapping[str, Any],
+    *,
+    parent_path: str,
+    defs: Mapping[str, Mapping[str, Any]],
+    catalog_parts: Mapping[str, Any],
+    allocator: _PartIdAllocator,
+    min_density_by_parent: MutableMapping[str, float],
+) -> dict[str, Any]:
+    """ops 内の葉・instance へ親 sourceId と minDensity を事前確定し、派生 ID 衝突と採番汚染を防ぐ。"""
+    prepared = dict(node)
+    if "op" in prepared:
+        if prepared["op"] == "instance":
+            ref = str(prepared.get("ref", ""))
+            leaf_type, def_md, is_op_tpl = _resolve_def_leaf_info(ref, defs)
+            own_md = _validate_optional_min_density(prepared, f"{parent_path}.instance({ref}) の minDensity")
+            effective_md = own_md if own_md is not None else def_md
+
+            explicit_sid = prepared.get("sourceId")
+            part_id = prepared.get("id")
+            if explicit_sid:
+                sid = str(explicit_sid)
+                allocator.observe(parent_path, sid)
+            elif part_id:
+                sid = f"{parent_path}.{part_id}" if parent_path else str(part_id)
+                allocator.observe(parent_path, sid)
+                if not is_op_tpl:
+                    prepared["sourceId"] = sid
+            else:
+                # 匿名テンプレートの複数 instance が衝突しないよう一意な親 ID を採番する
+                short_type = (
+                    _short_type_of(leaf_type, catalog_parts)
+                    if leaf_type is not None
+                    else (ref if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ref) else "instance")
+                )
+                sid = allocator.allocate(parent_path, short_type)
+                if is_op_tpl:
+                    prepared["id"] = sid.rsplit(".", 1)[-1]
+                else:
+                    prepared["sourceId"] = sid
+            if effective_md is not None:
+                min_density_by_parent[sid] = effective_md
+            return prepared
+
+        if "target" in prepared:
+            target = prepared["target"]
+            if isinstance(target, Mapping):
+                prepared["target"] = _prepare_op_node(
+                    target,
+                    parent_path=parent_path,
+                    defs=defs,
+                    catalog_parts=catalog_parts,
+                    allocator=allocator,
+                    min_density_by_parent=min_density_by_parent,
+                )
+            elif isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
+                prepared["target"] = [
+                    _prepare_op_node(
+                        item,
+                        parent_path=parent_path,
+                        defs=defs,
+                        catalog_parts=catalog_parts,
+                        allocator=allocator,
+                        min_density_by_parent=min_density_by_parent,
+                    )
+                    if isinstance(item, Mapping)
+                    else item
+                    for item in target
+                ]
+        for rule_key in ("overrides", "rules"):
+            raw_rules = prepared.get(rule_key)
+            if isinstance(raw_rules, Sequence) and not isinstance(raw_rules, (str, bytes)):
+                new_rules: list[Any] = []
+                for rule in raw_rules:
+                    if isinstance(rule, Mapping) and ("replaceWith" in rule or "replace_with" in rule):
+                        r_copy = dict(rule)
+                        rw_key = "replaceWith" if "replaceWith" in r_copy else "replace_with"
+                        if isinstance(r_copy[rw_key], Mapping):
+                            r_copy[rw_key] = _prepare_op_node(
+                                r_copy[rw_key],
+                                parent_path=parent_path,
+                                defs=defs,
+                                catalog_parts=catalog_parts,
+                                allocator=allocator,
+                                min_density_by_parent=min_density_by_parent,
+                            )
+                        new_rules.append(r_copy)
+                    else:
+                        new_rules.append(rule)
+                prepared[rule_key] = new_rules
+        for rw_key in ("replaceWith", "replace_with"):
+            if isinstance(prepared.get(rw_key), Mapping):
+                prepared[rw_key] = _prepare_op_node(
+                    prepared[rw_key],
+                    parent_path=parent_path,
+                    defs=defs,
+                    catalog_parts=catalog_parts,
+                    allocator=allocator,
+                    min_density_by_parent=min_density_by_parent,
+                )
+        return prepared
+
+    # 葉ノード: 親 ID のみを採番対象とし、派生 ID 展開前に基底 sourceId と minDensity を確定する
+    explicit_sid = prepared.get("sourceId")
+    part_id = prepared.get("id")
+    sid: str | None = None
+    if explicit_sid:
+        sid = str(explicit_sid)
+        allocator.observe(parent_path, sid)
+    elif part_id:
+        sid = f"{parent_path}.{part_id}" if parent_path else str(part_id)
+        allocator.observe(parent_path, sid)
+        prepared["sourceId"] = sid
+    elif "type" in prepared:
+        short_type = _short_type_of(str(prepared["type"]), catalog_parts)
+        sid = allocator.allocate(parent_path, short_type)
+        prepared["sourceId"] = sid
+
+    if sid is not None:
+        md = _validate_optional_min_density(prepared, f"部品 {sid} の minDensity")
+        if md is not None:
+            min_density_by_parent[sid] = md
+    return prepared
+
+
+def _roof_shorthand_along_axis(host: str, roof_axis: str) -> str:
+    """``eaves`` / ``gable`` の ``u`` 軸が沿うワールド軸（``'x'`` / ``'z'``）を返す。"""
+    if (host == "eaves" and roof_axis == "x") or (host == "gable" and roof_axis == "z"):
+        return "x"
+    return "z"
+
+
+def _validate_roof_shorthand_ops(
+    node: Mapping[str, Any],
+    host: str,
+    roof_axis: str,
+) -> None:
+    """``eaves`` / ``gable`` に対して未対応の座標変換（交差軸鏡映・90°/45°回転・放射）を明示拒否する。"""
+    op = node.get("op")
+    if op is None:
+        return
+    along_axis = _roof_shorthand_along_axis(host, roof_axis)
+    if op == "mirror":
+        axis = str(node.get("axis", "u"))
+        if axis not in ("u", along_axis):
+            raise WorldForgeError(
+                f"host={host!r} (roof.axis={roof_axis!r}) に対して mirror(axis={axis!r}) は未対応です。"
+                f"axis='u' または axis={along_axis!r} を使用するか、個別面 (north/south/east/west) を指定してください"
+            )
+    elif op == "rotate":
+        steps = int(node.get("steps", 4))
+        if steps != 2:
+            raise WorldForgeError(
+                f"host={host!r} に対して rotate(steps={steps}) は未対応です。"
+                "steps=2（180°対称）または個別面 (north/south/east/west) を指定してください"
+            )
+    elif op == "radial":
+        raise WorldForgeError(
+            f"host={host!r} に対して radial 操作は未対応です。個別面または水平面ホストを指定してください"
+        )
+    target = node.get("target")
+    if isinstance(target, Mapping):
+        _validate_roof_shorthand_ops(target, host, roof_axis)
+    elif isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
+        for item in target:
+            if isinstance(item, Mapping):
+                _validate_roof_shorthand_ops(item, host, roof_axis)
+
+
+def _make_op_context(
+    host: str | None,
+    *,
+    origin_xz: tuple[int, int],
+    size_wd: tuple[int, int],
+    facing: str,
+    wall_base_y: int,
+    wall_height: int,
+    roof_axis: str = "x",
+) -> tuple[SymmetryContext, LocalFrame | None]:
+    """操作対象の host に応じた SymmetryContext と基準 LocalFrame を生成する。"""
+    center_xz = (
+        origin_xz[0] + (size_wd[0] - 1) / 2.0,
+        origin_xz[1] + (size_wd[1] - 1) / 2.0,
+    )
+    if host in CARDINAL_HOSTS:
+        span_u = wall_host_span(host, size_wd, wall_height)[0]
+        frame = make_wall_frame(host, origin_xz, size_wd, wall_base_y)
+        return (
+            SymmetryContext(
+                center_u=(span_u - 1) / 2.0,
+                center_xz=center_xz,
+                host_span_u=span_u,
+                local_frame=frame,
+            ),
+            frame,
+        )
+    if host in HORIZONTAL_HOSTS:
+        span_u = horizontal_host_span(facing, size_wd)[0]
+        frame = make_horizontal_frame(host, facing, origin_xz, size_wd, wall_base_y)
+        return (
+            SymmetryContext(
+                center_u=(span_u - 1) / 2.0,
+                center_xz=center_xz,
+                host_span_u=span_u,
+                local_frame=frame,
+            ),
+            frame,
+        )
+    if host in ("eaves", "gable"):
+        along_axis = _roof_shorthand_along_axis(host, roof_axis)
+        span_u = size_wd[0] if along_axis == "x" else size_wd[1]
+        rep_face = "south" if along_axis == "x" else "west"
+        frame = make_wall_frame(rep_face, origin_xz, size_wd, wall_base_y)
+        return (
+            SymmetryContext(
+                center_u=(span_u - 1) / 2.0,
+                center_xz=center_xz,
+                host_span_u=span_u,
+                local_frame=frame,
+            ),
+            frame,
+        )
+    span_u = wall_host_span(facing, size_wd, wall_height)[0]
+    return SymmetryContext(center_u=(span_u - 1) / 2.0, center_xz=center_xz, host_span_u=span_u), None
+
+
+def _dot_xz(a: Vec3, b: Vec3) -> int:
+    return a.x * b.x + a.z * b.z
+
+
+def _project_expanded_coords(
+    expanded: ExpandedPart,
+    *,
+    old_frame: LocalFrame | None,
+    origin_xz: tuple[int, int],
+    size_wd: tuple[int, int],
+    facing: str,
+    surface_y: int,
+    catalog_parts: Mapping[str, Any],
+    roof_axis: str = "x",
+) -> tuple[int | None, int | None, int]:
+    """展開済み部品のワールド座標を移動先 host の局所 (u, v, w) へ整合射影する。"""
+    if expanded.position is None or expanded.host is None:
+        return expanded.u, expanded.v, expanded.w
+
+    spec = catalog_parts.get(expanded.part_type, {})
+    default_size = spec.get("defaultSize") if isinstance(spec, Mapping) else None
+    part_w = (
+        expanded.size[0]
+        if expanded.size is not None
+        else (int(default_size[0]) if isinstance(default_size, Sequence) and len(default_size) == 2 else 1)
+    )
+
+    if expanded.host in CARDINAL_HOSTS or expanded.host in ("eaves", "gable"):
+        if expanded.host in ("eaves", "gable"):
+            along_axis = _roof_shorthand_along_axis(expanded.host, roof_axis)
+            rep_face = "south" if along_axis == "x" else "west"
+            new_frame = make_wall_frame(rep_face, origin_xz, size_wd, surface_y)
+        else:
+            new_frame = make_wall_frame(expanded.host, origin_xz, size_wd, surface_y)
+        q0 = expanded.position
+        if old_frame is not None and expanded.u is not None:
+            zero = expanded.transform.apply(Vec3(0, 0, 0))
+            u_dir_after = expanded.transform.apply(old_frame.u_axis) - zero
+            q1 = q0 + u_dir_after * (part_w - 1)
+            u0 = _dot_xz(q0 - new_frame.origin, new_frame.u_axis)
+            u1 = _dot_xz(q1 - new_frame.origin, new_frame.u_axis)
+            return min(u0, u1), expanded.v, expanded.w
+        if expanded.u is None:
+            u0 = _dot_xz(q0 - new_frame.origin, new_frame.u_axis)
+            v0 = expanded.v if expanded.v is not None else (q0.y - new_frame.origin.y)
+            return u0, v0, expanded.w
+        return expanded.u, expanded.v, expanded.w
+
+    if expanded.host in HORIZONTAL_HOSTS:
+        new_frame = make_horizontal_frame(expanded.host, facing, origin_xz, size_wd, surface_y)
+        q0 = expanded.position
+        if old_frame is not None and expanded.u is not None and expanded.v is not None:
+            part_d = (
+                expanded.size[1]
+                if expanded.size is not None
+                else (int(default_size[1]) if isinstance(default_size, Sequence) and len(default_size) == 2 else 1)
+            )
+            zero = expanded.transform.apply(Vec3(0, 0, 0))
+            u_dir_after = expanded.transform.apply(old_frame.u_axis) - zero
+            v_dir_after = expanded.transform.apply(old_frame.v_axis) - zero
+            corners = (
+                q0,
+                q0 + u_dir_after * (part_w - 1),
+                q0 + v_dir_after * (part_d - 1),
+                q0 + u_dir_after * (part_w - 1) + v_dir_after * (part_d - 1),
+            )
+            us = [_dot_xz(c - new_frame.origin, new_frame.u_axis) for c in corners]
+            vs = [_dot_xz(c - new_frame.origin, new_frame.v_axis) for c in corners]
+            return min(us), min(vs), expanded.w
+        if expanded.u is None or expanded.v is None:
+            u0 = _dot_xz(q0 - new_frame.origin, new_frame.u_axis)
+            v0 = _dot_xz(q0 - new_frame.origin, new_frame.v_axis)
+            return u0, v0, expanded.w
+        return expanded.u, expanded.v, expanded.w
+
+    return expanded.u, expanded.v, expanded.w
+
+
+def _expanded_to_normalized_part(
+    expanded: ExpandedPart,
+    *,
+    parent_path: str,
+    inherited_roles: Mapping[str, str],
+    catalog_parts: Mapping[str, Any],
+    allocator: _PartIdAllocator,
+    u: int | None,
+    v: int | None,
+    w: int,
+    min_density: float | None = None,
+) -> NormalizedPart:
+    """``ExpandedPart`` を検証済み ``NormalizedPart``（変換済み clearances・minDensity 含む）へ変換する。"""
+    if expanded.host is None:
+        raise WorldForgeError(f"展開済み部品 {expanded.source_id!r} に host が指定されていません")
+    host = str(expanded.host)
+    if host not in ALL_HOSTS:
+        raise WorldForgeError(f"未対応の host です: {host!r}")
+    part_type = str(expanded.part_type)
+    spec = catalog_parts.get(part_type)
+    if not isinstance(spec, Mapping):
+        raise WorldForgeError(f"未知の建築部品タイプです: {part_type!r}")
+    allowed_hosts = spec.get("allowedHosts", ())
+    if allowed_hosts and host not in allowed_hosts:
+        raise WorldForgeError(
+            f"部品 {part_type!r} は host={host!r} に配置できません（許可: {list(allowed_hosts)}）"
+        )
+
+    raw_sid = expanded.source_id
+    prefix = f"{parent_path}." if parent_path else ""
+    full_sid = raw_sid if (not prefix or raw_sid.startswith(prefix)) else f"{prefix}{raw_sid}"
+    allocator.observe(parent_path, full_sid)
+
+    rebound_clearances = tuple(
+        ClearanceReservation(owner_id=full_sid, kind=c.kind, bounds=c.bounds)
+        for c in expanded.clearances
+    )
+    roles = _merge_roles(inherited_roles, expanded.roles)
+    return NormalizedPart(
+        source_id=full_sid,
+        id=None,
+        host=host,
+        part_type=part_type,
+        u=u,
+        v=v,
+        w=w,
+        size=expanded.size,
+        roles=roles,
+        props=dict(expanded.props),
+        structural=bool(spec.get("structural", False)),
+        stage=str(spec.get("stage", "openings_trims")),
+        min_density=min_density,
+        clearances=rebound_clearances,
+    )
+
+
+def _expand_op_with_frames(
+    raw_op: Mapping[str, Any],
+    *,
+    parent_path: str,
+    defs: Mapping[str, Mapping[str, Any]],
+    catalog_parts: Mapping[str, Any],
+    allocator: _PartIdAllocator,
+    origin_xz: tuple[int, int],
+    size_wd: tuple[int, int],
+    facing: str,
+    surface_y: int,
+    wall_height: int,
+    roof_axis: str = "x",
+) -> list[tuple[ExpandedPart, LocalFrame | None, float | None]]:
+    """単一操作ノードを host ごとの正確な座標系で展開し ``(ExpandedPart, old_frame, min_density)`` 列を返す。"""
+    min_density_by_parent: dict[str, float] = {}
+    prepared = _prepare_op_node(
+        raw_op,
+        parent_path=parent_path,
+        defs=defs,
+        catalog_parts=catalog_parts,
+        allocator=allocator,
+        min_density_by_parent=min_density_by_parent,
+    )
+    results: list[tuple[ExpandedPart, LocalFrame | None, float | None]] = []
+    for branch in _split_op_by_host(prepared, defs):
+        hosts = _collect_leaf_hosts(branch, defs)
+        branch_host = next(iter(hosts)) if len(hosts) == 1 else None
+        if branch_host in ("eaves", "gable"):
+            _validate_roof_shorthand_ops(branch, branch_host, roof_axis)
+        ctx, old_frame = _make_op_context(
+            branch_host,
+            origin_xz=origin_xz,
+            size_wd=size_wd,
+            facing=facing,
+            wall_base_y=surface_y,
+            wall_height=wall_height,
+            roof_axis=roof_axis,
+        )
+        res = expand_symmetry_ops(branch, defs=defs, context=ctx)
+        for item in res.parts:
+            p_sid = parent_source_id(item.source_id)
+            prefix = f"{parent_path}." if parent_path else ""
+            full_parent = p_sid if (not prefix or p_sid.startswith(prefix)) else f"{prefix}{p_sid}"
+            md = min_density_by_parent.get(full_parent, min_density_by_parent.get(p_sid))
+            results.append((item, old_frame, md))
+    return results
+
+
+def _expand_scope_ops(
+    raw_ops: Sequence[Mapping[str, Any]],
+    *,
+    parent_path: str,
+    defs: Mapping[str, Mapping[str, Any]],
+    inherited_roles: Mapping[str, str],
+    catalog_parts: Mapping[str, Any],
+    allocator: _PartIdAllocator,
+    origin_xz: tuple[int, int],
+    size_wd: tuple[int, int],
+    facing: str,
+    surface_y: int,
+    wall_height: int,
+    roof_axis: str = "x",
+) -> list[NormalizedPart]:
+    """Story / Roof スコープの ``ops`` を ``symmetry_ops`` で展開し ``NormalizedPart`` 列を返す。"""
+    expanded_parts: list[NormalizedPart] = []
+    for raw_op in raw_ops:
+        if not isinstance(raw_op, Mapping):
+            raise WorldForgeError(f"{parent_path}.ops の要素はオブジェクトである必要があります")
+        for item, old_frame, md in _expand_op_with_frames(
+            raw_op,
+            parent_path=parent_path,
+            defs=defs,
+            catalog_parts=catalog_parts,
+            allocator=allocator,
+            origin_xz=origin_xz,
+            size_wd=size_wd,
+            facing=facing,
+            surface_y=surface_y,
+            wall_height=wall_height,
+            roof_axis=roof_axis,
+        ):
+            u_val, v_val, w_val = _project_expanded_coords(
+                item,
+                old_frame=old_frame,
+                origin_xz=origin_xz,
+                size_wd=size_wd,
+                facing=facing,
+                surface_y=surface_y,
+                catalog_parts=catalog_parts,
+                roof_axis=roof_axis,
+            )
+            expanded_parts.append(
+                _expanded_to_normalized_part(
+                    item,
+                    parent_path=parent_path,
+                    inherited_roles=inherited_roles,
+                    catalog_parts=catalog_parts,
+                    allocator=allocator,
+                    u=u_val,
+                    v=v_val,
+                    w=w_val,
+                    min_density=md,
+                )
+            )
+    return expanded_parts
 
 
 def _validate_unique_source_ids(ir: NormalizedIR) -> None:
@@ -373,12 +977,8 @@ def _normalize_part(
         size = (int(size_raw[0]), int(size_raw[1]))
 
     roles = _merge_roles(inherited_roles, raw.get("roles"))
-    raw_min_d = raw.get("minDensity", raw.get("min_density"))
-    min_density: float | None = None
-    if raw_min_d is not None:
-        from worldforge.ir.decoration import validate_decoration_density
-
-        min_density = validate_decoration_density(raw_min_d, f"部品 {source_id} の minDensity")
+    min_density = _validate_optional_min_density(raw, f"部品 {source_id} の minDensity")
+    clearances = _parse_part_clearances(raw, source_id)
     return NormalizedPart(
         source_id=source_id,
         id=str(part_id) if part_id is not None else None,
@@ -393,6 +993,7 @@ def _normalize_part(
         structural=bool(spec.get("structural", False)),
         stage=str(spec.get("stage", "openings_trims")),
         min_density=min_density,
+        clearances=clearances,
     )
 
 
@@ -512,8 +1113,24 @@ def normalize_authoring_ir(
     catalog_parts = resolved_catalog.get("parts", {})
 
     global_roles = _merge_roles(style_preset.get("roles", {}), ir_data.get("roles"))
-    allocator = _PartIdAllocator(state_store, seed_seq=ir_data.get("nextPartSeq"))
+    root_defs = _parse_defs(ir_data.get("defs"), "defs")
+    seed_seq: dict[str, int] = {}
+    existing_seq = (
+        existing_ir.next_part_seq
+        if isinstance(existing_ir, NormalizedIR)
+        else (existing_ir.get("nextPartSeq") if isinstance(existing_ir, Mapping) else None)
+    )
+    for src_seq in (ir_data.get("nextPartSeq"), existing_seq):
+        if isinstance(src_seq, Mapping):
+            for scope, seq in src_seq.items():
+                seq_int = int(seq)
+                if seq_int > seed_seq.get(str(scope), 0):
+                    seed_seq[str(scope)] = seq_int
+    allocator = _PartIdAllocator(state_store, seed_seq=seed_seq)
     existing_by_scope = _index_existing_parts(existing_ir)
+    for scope, scope_parts in existing_by_scope.items():
+        for existing_part in scope_parts:
+            allocator.observe(scope, existing_part.source_id)
 
     raw_buildings = ir_data.get("buildings")
     if not isinstance(raw_buildings, list) or not raw_buildings:
@@ -540,6 +1157,11 @@ def normalize_authoring_ir(
             raise WorldForgeError(f"建物 {b_id} の facing が不正です: {facing!r}")
 
         b_roles = _merge_roles(global_roles, raw_b.get("roles"))
+        b_defs = _parse_defs(raw_b.get("defs"), f"{b_id}.defs")
+        effective_defs: dict[str, dict[str, Any]] = {**root_defs, **b_defs}
+        raw_b_ops = raw_b.get("ops", ())
+        if not isinstance(raw_b_ops, Sequence) or isinstance(raw_b_ops, (str, bytes)):
+            raise WorldForgeError(f"建物 {b_id} の ops は配列である必要があります")
 
         raw_stories = raw_b.get("stories")
         if not isinstance(raw_stories, list) or not raw_stories:
@@ -574,7 +1196,7 @@ def normalize_authoring_ir(
                     claimed_story_ids.add(sid)
 
             existing_story_parts = existing_by_scope.get(story_source_id, [])
-            parts = tuple(
+            story_parts_list = [
                 _normalize_part(
                     rp,
                     parent_path=story_source_id,
@@ -585,7 +1207,26 @@ def normalize_authoring_ir(
                     claimed_ids=claimed_story_ids,
                 )
                 for rp in raw_parts
-            )
+            ]
+            raw_s_ops = raw_s.get("ops", ())
+            if not isinstance(raw_s_ops, Sequence) or isinstance(raw_s_ops, (str, bytes)):
+                raise WorldForgeError(f"階層 {story_source_id} の ops は配列である必要があります")
+            if raw_s_ops:
+                story_parts_list.extend(
+                    _expand_scope_ops(
+                        raw_s_ops,
+                        parent_path=story_source_id,
+                        defs=effective_defs,
+                        inherited_roles=s_roles,
+                        catalog_parts=catalog_parts,
+                        allocator=allocator,
+                        origin_xz=origin_xz,
+                        size_wd=size_wd,
+                        facing=facing,
+                        surface_y=cursor_y + 1,
+                        wall_height=max(1, height - 1),
+                    )
+                )
             stories.append(
                 NormalizedStory(
                     id=s_id,
@@ -593,7 +1234,8 @@ def normalize_authoring_ir(
                     base_y=cursor_y,
                     height=height,
                     roles=s_roles,
-                    parts=parts,
+                    parts=tuple(story_parts_list),
+                    ops=tuple(copy.deepcopy(dict(op)) for op in raw_s_ops),
                 )
             )
             cursor_y += height
@@ -726,7 +1368,7 @@ def normalize_authoring_ir(
                     allocator.observe(roof_source_id, sid)
                     claimed_roof_ids.add(sid)
             existing_roof_parts = existing_by_scope.get(roof_source_id, [])
-            roof_parts = tuple(
+            roof_parts_list = [
                 _normalize_part(
                     rp,
                     parent_path=roof_source_id,
@@ -737,7 +1379,27 @@ def normalize_authoring_ir(
                     claimed_ids=claimed_roof_ids,
                 )
                 for rp in raw_roof_parts
-            )
+            ]
+            raw_roof_ops = raw_roof.get("ops", ())
+            if not isinstance(raw_roof_ops, Sequence) or isinstance(raw_roof_ops, (str, bytes)):
+                raise WorldForgeError(f"屋根 {roof_source_id} の ops は配列である必要があります")
+            if raw_roof_ops:
+                roof_parts_list.extend(
+                    _expand_scope_ops(
+                        raw_roof_ops,
+                        parent_path=roof_source_id,
+                        defs=effective_defs,
+                        inherited_roles=r_roles,
+                        catalog_parts=catalog_parts,
+                        allocator=allocator,
+                        origin_xz=origin_xz,
+                        size_wd=size_wd,
+                        facing=facing,
+                        surface_y=cursor_y + 1,
+                        wall_height=1,
+                        roof_axis=axis,
+                    )
+                )
             roof = NormalizedRoof(
                 source_id=roof_source_id,
                 roof_type=roof_type,
@@ -746,14 +1408,124 @@ def normalize_authoring_ir(
                 backing=backing,
                 base_y=cursor_y + 1,
                 roles=r_roles,
-                parts=roof_parts,
+                parts=tuple(roof_parts_list),
                 irimoya_hip_height=irimoya_hip_height,
                 wings=tuple(normalized_wings),
                 dormers=tuple(normalized_dormers),
                 pitch=roof_pitch,
                 profile=roof_profile,
                 ridge_style=ridge_style,
+                ops=tuple(copy.deepcopy(dict(op)) for op in raw_roof_ops),
             )
+
+        # Building レベルの ops を対象 Story / Roof へ展開・配線
+        b_ops_stored: tuple[dict[str, Any], ...] = tuple(copy.deepcopy(dict(op)) for op in raw_b_ops)
+        if raw_b_ops:
+            story_index_by_id = {s.id: idx for idx, s in enumerate(stories)}
+            story_extra_parts: list[list[NormalizedPart]] = [[] for _ in stories]
+            roof_extra_parts: list[NormalizedPart] = []
+
+            for raw_op in raw_b_ops:
+                if not isinstance(raw_op, Mapping):
+                    raise WorldForgeError(f"建物 {b_id} の ops 要素はオブジェクトである必要があります")
+                raw_story_ref = raw_op.get("story", 0)
+                if isinstance(raw_story_ref, int):
+                    base_story_idx = raw_story_ref
+                elif isinstance(raw_story_ref, str):
+                    if raw_story_ref not in story_index_by_id:
+                        raise WorldForgeError(
+                            f"建物 {b_id}.ops の対象 story が存在しません: {raw_story_ref!r}"
+                        )
+                    base_story_idx = story_index_by_id[raw_story_ref]
+                else:
+                    raise WorldForgeError(
+                        f"建物 {b_id}.ops の story 指定が不正です: {raw_story_ref!r}"
+                    )
+                if base_story_idx < 0 or base_story_idx >= len(stories):
+                    raise WorldForgeError(
+                        f"建物 {b_id}.ops の story インデックスが範囲外です: {base_story_idx}"
+                    )
+
+                base_story = stories[base_story_idx]
+                roof_axis_val = roof.axis if roof is not None else "x"
+                for item, old_frame, md in _expand_op_with_frames(
+                    raw_op,
+                    parent_path=b_id,
+                    defs=effective_defs,
+                    catalog_parts=catalog_parts,
+                    allocator=allocator,
+                    origin_xz=origin_xz,
+                    size_wd=size_wd,
+                    facing=facing,
+                    surface_y=base_story.base_y + 1,
+                    wall_height=max(1, base_story.height - 1),
+                    roof_axis=roof_axis_val,
+                ):
+                    if item.host in ("eaves", "gable"):
+                        if roof is None:
+                            raise WorldForgeError(
+                                f"屋根が存在しない建物 {b_id} に対して host={item.host!r} の ops は指定できません"
+                            )
+                        u_val, v_val, w_val = _project_expanded_coords(
+                            item,
+                            old_frame=old_frame,
+                            origin_xz=origin_xz,
+                            size_wd=size_wd,
+                            facing=facing,
+                            surface_y=roof.base_y,
+                            catalog_parts=catalog_parts,
+                            roof_axis=roof_axis_val,
+                        )
+                        roof_extra_parts.append(
+                            _expanded_to_normalized_part(
+                                item,
+                                parent_path=b_id,
+                                inherited_roles=roof.roles,
+                                catalog_parts=catalog_parts,
+                                allocator=allocator,
+                                u=u_val,
+                                v=v_val,
+                                w=w_val,
+                                min_density=md,
+                            )
+                        )
+                    else:
+                        target_idx = base_story_idx + item.story_offset
+                        if target_idx < 0 or target_idx >= len(stories):
+                            raise WorldForgeError(
+                                f"建物 {b_id}.ops の展開先階層インデックスが範囲外です: "
+                                f"{target_idx}（総階層数={len(stories)}）"
+                            )
+                        target_story = stories[target_idx]
+                        u_val, v_val, w_val = _project_expanded_coords(
+                            item,
+                            old_frame=old_frame,
+                            origin_xz=origin_xz,
+                            size_wd=size_wd,
+                            facing=facing,
+                            surface_y=target_story.base_y + 1,
+                            catalog_parts=catalog_parts,
+                            roof_axis=roof_axis_val,
+                        )
+                        story_extra_parts[target_idx].append(
+                            _expanded_to_normalized_part(
+                                item,
+                                parent_path=b_id,
+                                inherited_roles=target_story.roles,
+                                catalog_parts=catalog_parts,
+                                allocator=allocator,
+                                u=u_val,
+                                v=v_val,
+                                w=w_val,
+                                min_density=md,
+                            )
+                        )
+
+            for s_idx, extra in enumerate(story_extra_parts):
+                if extra:
+                    stories[s_idx] = replace(stories[s_idx], parts=(*stories[s_idx].parts, *extra))
+            if roof_extra_parts and roof is not None:
+                roof = replace(roof, parts=(*roof.parts, *roof_extra_parts))
 
         stories_tuple = tuple(stories)
         entry_raw = raw_b.get("entryAnchor")
@@ -865,6 +1637,8 @@ def normalize_authoring_ir(
                 secondary_masses=tuple(secondary_masses_list),
                 chimneys=tuple(chimneys_list),
                 decoration_density=b_decoration_density,
+                defs=b_defs,
+                ops=b_ops_stored,
             )
         )
 
@@ -903,6 +1677,7 @@ def normalize_authoring_ir(
         material_shader=material_shader,
         weathering=weathering,
         decoration_density=root_decoration_density,
+        defs=root_defs,
     )
     _validate_unique_source_ids(result)
     return result

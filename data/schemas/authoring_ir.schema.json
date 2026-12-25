@@ -35,6 +35,18 @@
     "roles": {
       "$ref": "#/$defs/RoleOverrides"
     },
+    "defs": {
+      "$ref": "#/$defs/PartDefs"
+    },
+    "materialShader": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "object" }
+      ]
+    },
+    "weathering": {
+      "type": "object"
+    },
     "buildings": {
       "type": "array",
       "minItems": 1,
@@ -96,6 +108,53 @@
         "minLength": 1
       }
     },
+    "PartTemplateNode": {
+      "type": "object",
+      "additionalProperties": true,
+      "not": {
+        "required": ["op"]
+      },
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "host": { "$ref": "#/$defs/HostName" },
+        "type": { "type": "string", "minLength": 1 },
+        "u": { "type": "integer" },
+        "v": { "type": "integer" },
+        "w": { "type": "integer", "default": 0 },
+        "position": { "$ref": "#/$defs/IntVec3" },
+        "size": { "$ref": "#/$defs/IntPair" },
+        "roles": { "$ref": "#/$defs/RoleOverrides" },
+        "props": { "type": "object" },
+        "minDensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "SymmetryOpNode": {
+      "type": "object",
+      "required": ["op"],
+      "additionalProperties": true,
+      "properties": {
+        "op": {
+          "enum": ["mirror", "rotate", "repeat", "radial", "instance", "variation", "override"]
+        },
+        "story": {
+          "oneOf": [
+            { "$ref": "#/$defs/Identifier" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        }
+      }
+    },
+    "OpOrPartNode": {
+      "oneOf": [
+        { "$ref": "#/$defs/SymmetryOpNode" },
+        { "$ref": "#/$defs/PartTemplateNode" }
+      ]
+    },
+    "PartDefs": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/OpOrPartNode" }
+    },
     "PartNode": {
       "type": "object",
       "required": ["host", "type"],
@@ -125,6 +184,11 @@
         "parts": {
           "type": "array",
           "items": { "$ref": "#/$defs/PartNode" },
+          "default": []
+        },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SymmetryOpNode" },
           "default": []
         }
       }
@@ -206,6 +270,11 @@
         "parts": {
           "type": "array",
           "items": { "$ref": "#/$defs/PartNode" },
+          "default": []
+        },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SymmetryOpNode" },
           "default": []
         }
       }
@@ -320,6 +389,14 @@
           "type": "number",
           "minimum": 0.0,
           "maximum": 1.0
+        },
+        "defs": {
+          "$ref": "#/$defs/PartDefs"
+        },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SymmetryOpNode" },
+          "default": []
         }
       }
     }
