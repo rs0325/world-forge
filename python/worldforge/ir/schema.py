@@ -183,6 +183,8 @@ class NormalizedPart:
     id: str | None = None
     min_density: float | None = None
     clearances: tuple[ClearanceReservation, ...] = ()
+    mirrored: bool = False
+    explicit_instance: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -204,6 +206,10 @@ class NormalizedPart:
             result["minDensity"] = self.min_density
         if self.clearances:
             result["clearances"] = [c.to_dict() for c in self.clearances]
+        if self.mirrored:
+            result["mirrored"] = True
+        if self.explicit_instance:
+            result["explicitInstance"] = True
         return result
 
     @classmethod
@@ -227,6 +233,10 @@ class NormalizedPart:
             stage=str(data.get("stage", "openings_trims")),
             min_density=float(raw_min_d) if raw_min_d is not None else None,
             clearances=tuple(ClearanceReservation.from_dict(c) for c in raw_clearances),
+            mirrored=bool(data.get("mirrored", False)),
+            explicit_instance=bool(
+                data.get("explicitInstance", data.get("explicit_instance", False))
+            ),
         )
 
 
@@ -680,3 +690,4 @@ class CompileResult:
     stage: str
     structural_source_ids: frozenset[str] = frozenset()
     traversal_targets: tuple[Vec3, ...] = ()
+    locked_stair_positions: frozenset[Vec3] = frozenset()

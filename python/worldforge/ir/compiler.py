@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import BlockPhysicalShape
-from worldforge.ir.auto_state import AutoStateLinker
+from worldforge.ir.auto_state import AutoStateLinker, filter_locked_stair_positions
 from worldforge.ir.compound_roof import (
     CompoundRoofSpec,
     DormerSpec,
@@ -24,6 +24,7 @@ from worldforge.ir.composition import (
     recommended_roof_overhang,
 )
 from worldforge.ir.decoration import (
+    COMPOUND_PROMOTION_DENSITY,
     ResolvedBuildingDecoration,
     apply_building_decorations,
     apply_building_density_shader_and_weather,
@@ -42,7 +43,12 @@ from worldforge.ir.normalizer import (
     normalize_authoring_ir,
     wall_host_span,
 )
-from worldforge.ir.parts import compile_part, resolve_role_block
+from worldforge.ir.parts import (
+    _WriteTrackingVolume,
+    compile_part,
+    resolve_part_template,
+    resolve_role_block,
+)
 from worldforge.ir.primitives import generate_spiral_stairs, generate_stairs
 from worldforge.ir.roof import compile_gable_roof, compile_roof_parts
 from worldforge.ir.schema import (
@@ -231,6 +237,68 @@ def _should_skip_part_for_density(
     return False
 
 
+def _is_air_or_empty(volume: BlockVolume, pos: Vec3) -> bool:
+    st = volume.get(pos)
+    return st is None or st.id in ("minecraft:air", "minecraft:cave_air", "minecraft:void_air")
+
+
+def _can_promote_window_to_tri_depth(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    story: NormalizedStory,
+    part: NormalizedPart,
+    frame: Any,
+    span: tuple[int, int],
+    catalog: Mapping[str, Any],
+    existing_clearances: Sequence[ClearanceReservation],
+) -> bool:
+    """高密度帯 (d >= 0.65) で標準窓を三段階奥行き窓枠へ安全昇格できるか判定する。"""
+    _, (eff_w, eff_h), _ = resolve_part_template(part, span, catalog)
+    if eff_w < 3 or eff_h < 3:
+        return False
+
+    perp_depth = building.size[1] if part.host in ("north", "south") else building.size[0]
+    if perp_depth < 5:
+        return False
+
+    u0 = part.u if part.u is not None else max(0, (span[0] - eff_w) // 2)
+    v0 = part.v if part.v is not None else 0
+    w0 = part.w
+    if u0 < 1 or u0 + eff_w > span[0] - 1 or v0 < 0 or v0 + eff_h > span[1]:
+        return False
+
+    # 同一壁面の他開口と重ならないこと
+    for other in story.parts:
+        if other.source_id == part.source_id or other.host != part.host:
+            continue
+        _, (ow, oh), _ = resolve_part_template(other, span, catalog)
+        ou0 = other.u if other.u is not None else max(0, (span[0] - ow) // 2)
+        ov0 = other.v if other.v is not None else 0
+        if not (u0 + eff_w <= ou0 or ou0 + ow <= u0 or v0 + eff_h <= ov0 or ov0 + oh <= v0):
+            return False
+
+    clearance_boxes = tuple(c.bounds for c in existing_clearances)
+    from worldforge.model.transform import DIRECTIONS
+
+    # 室内 w=-1 / w=-2 の空き・階段/扉クリアランス非干渉・外側 w=+1（低軒下含む）非干渉を検証
+    for du in range(eff_w):
+        for dv in range(eff_h):
+            front1 = frame.to_world(u0 + du, v0 + dv, w0 + 1)
+            back1 = frame.to_world(u0 + du, v0 + dv, w0 - 1)
+            back2 = frame.to_world(u0 + du, v0 + dv, w0 - 2)
+            if not (_is_air_or_empty(volume, front1) and _is_air_or_empty(volume, back1) and _is_air_or_empty(volume, back2)):
+                return False
+            if any(box.contains(front1) or box.contains(back1) or box.contains(back2) for box in clearance_boxes):
+                return False
+            for hdir in CARDINAL_HOSTS:
+                hdelta = DIRECTIONS[hdir]
+                for dy in (-1, 0, 1):
+                    nbr = volume.get(back1 + hdelta + Vec3(0, dy, 0))
+                    if nbr is not None and (nbr.id.endswith("_stairs") or nbr.id.endswith("_door")):
+                        return False
+    return True
+
+
 def _compile_story_parts(
     volume: BlockVolume,
     building: NormalizedBuilding,
@@ -241,6 +309,8 @@ def _compile_story_parts(
     catalog: Mapping[str, Any],
     resolved_decor: ResolvedBuildingDecoration | None = None,
     pending_roles: dict[str, tuple[str, str]] | None = None,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
@@ -249,6 +319,10 @@ def _compile_story_parts(
     flush_openings = resolved_decor is not None and resolved_decor.density <= 0.0
     enable_shutters = True if resolved_decor is None else resolved_decor.enabled("shutter")
     enable_window_trim = True if resolved_decor is None else resolved_decor.enabled("windowTrim")
+    promote_compound = (
+        resolved_decor is not None
+        and resolved_decor.density + 1e-9 >= COMPOUND_PROMOTION_DENSITY
+    )
 
     for part in story.parts:
         if part.stage != stage_filter:
@@ -263,6 +337,8 @@ def _compile_story_parts(
             frame = make_horizontal_frame("floor", building.facing, building.origin, building.size, story.base_y + 1)
             start = frame.to_world(part.u, part.v, 0)
             stair = resolve_role_block(part.roles, "stairs", "minecraft:oak_stairs")
+            tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+            target_vol: BlockVolume = tracker if tracker is not None else volume  # type: ignore[assignment]
             if part.part_type == "circulation.spiral_stairs":
                 spiral_kwargs: dict[str, Any] = {
                     "stair_block": stair,
@@ -278,7 +354,7 @@ def _compile_story_parts(
                     spiral_kwargs["light_steps"] = bool(
                         part.props.get("lightSteps", part.props.get("light_steps", False))
                     )
-                generate_spiral_stairs(volume, start, story.height, **spiral_kwargs)
+                generate_spiral_stairs(target_vol, start, story.height, **spiral_kwargs)
                 if pending_roles is not None:
                     pending_roles[part.source_id] = ("stairs", "stairs")
             elif part.part_type == "circulation.stairs":
@@ -299,20 +375,37 @@ def _compile_story_parts(
                         part.props.get("openUnder", part.props.get("open_under", False))
                     )
                 generate_stairs(
-                    volume, start, str(part.props.get("direction", "north")), story.height,
+                    target_vol, start, str(part.props.get("direction", "north")), story.height,
                     **stairs_kwargs,
                 )
                 if pending_roles is not None:
                     pending_roles[part.source_id] = ("stairs", "stairs")
             else:
                 raise WorldForgeError(f"未対応の構造部品です: {part.part_type}")
+            if locked_stairs_out is not None and tracker is not None:
+                locked_stairs_out.difference_update(tracker.written_positions)
         elif part.host in CARDINAL_HOSTS:
             frame = make_wall_frame(part.host, building.origin, building.size, story.base_y + 1)
             span = wall_host_span(part.host, building.size, wall_height)
             default_v = wall_height - 1 if part.structural else 0
+            all_clearances = (*existing_clearances, *clearances)
+            effective_part = part
+            if promote_compound and not part.props and not part.explicit_instance:
+                if (
+                    part.part_type in ("opening.shuttered_window", "opening.recessed_window")
+                    and _can_promote_window_to_tri_depth(
+                        volume, building, story, part, frame, span, catalog, all_clearances
+                    )
+                ):
+                    effective_part = replace(part, part_type="opening.tri_depth_window")
+                elif part.part_type == "joint.column_capital" and story.height >= 4:
+                    new_sz = (part.size[0], max(2, part.size[1])) if part.size is not None else (1, 2)
+                    effective_part = replace(
+                        part, part_type="joint.curved_column_capital", size=new_sz
+                    )
             c, n = compile_part(
                 volume,
-                part,
+                effective_part,
                 frame,
                 span,
                 catalog,
@@ -320,6 +413,8 @@ def _compile_story_parts(
                 flush_openings=flush_openings,
                 enable_shutters=enable_shutters,
                 enable_window_trim=enable_window_trim,
+                existing_clearances=all_clearances,
+                locked_stairs_out=locked_stairs_out,
             )
             clearances.extend(c)
             notices.extend(n)
@@ -337,6 +432,8 @@ def _compile_story_parts(
                 catalog,
                 default_v=span[1] // 2,
                 snap_ceiling_support=(part.host == "ceiling" and is_top_story and building.roof is not None),
+                existing_clearances=(*existing_clearances, *clearances),
+                locked_stairs_out=locked_stairs_out,
             )
             clearances.extend(c)
             notices.extend(n)
@@ -367,11 +464,22 @@ def _sync_door_pairs(volume: BlockVolume) -> None:
 
 
 def _apply_auto_connections(
-    volume: BlockVolume, physical_shapes: Mapping[str, BlockPhysicalShape],
+    volume: BlockVolume,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    *,
+    locked_positions: Collection[Vec3] | None = None,
 ) -> None:
     """AutoStateLinker と扉上下ペア整合を適用する（sourceId・CellAttributes 完全保持）。"""
     _sync_door_pairs(volume)
-    AutoStateLinker(runtime_shapes=physical_shapes).apply(volume)
+    filtered_locked = (
+        filter_locked_stair_positions(volume, locked_positions)
+        if locked_positions
+        else frozenset()
+    )
+    AutoStateLinker(runtime_shapes=physical_shapes).apply(
+        volume,
+        locked_positions=filtered_locked,
+    )
 
 
 def _apply_stage4_shader_and_weather(
@@ -434,6 +542,8 @@ def _compile_building_roof(
     catalog: Mapping[str, Any] | None = None,
     *,
     stage_filter: str | None = None,
+    existing_clearances: Sequence[ClearanceReservation] = (),
+    locked_stairs_out: set[Vec3] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """建物の屋根仕様に応じて通常切妻または 2D SDF 複合屋根を展開する。"""
     roof = building.roof
@@ -452,6 +562,8 @@ def _compile_building_roof(
             effective_building,
             catalog,
             stage_filter=stage_filter,
+            existing_clearances=existing_clearances,
+            locked_stairs_out=locked_stairs_out,
         )
 
     wings = building_wings(building)
@@ -485,12 +597,18 @@ def _compile_building_roof(
         profile=roof.profile,  # type: ignore[arg-type]
         ridge_style=roof.ridge_style,  # type: ignore[arg-type]
     )
-    compound_res = compile_compound_roof(volume, spec, auto_link=False)
+    tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+    target_vol: BlockVolume = tracker if tracker is not None else volume  # type: ignore[assignment]
+    compound_res = compile_compound_roof(target_vol, spec, auto_link=False)
+    if locked_stairs_out is not None and tracker is not None:
+        locked_stairs_out.difference_update(tracker.written_positions)
     part_clearances, part_notices = compile_roof_parts(
         volume,
         building,
         stage_filter=stage_filter,
         catalog=catalog,
+        existing_clearances=existing_clearances,
+        locked_stairs_out=locked_stairs_out,
     )
     return [*compound_res.clearances, *part_clearances], part_notices
 
@@ -543,6 +661,7 @@ def compile_authoring_ir(
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
     extra_structural_ids: set[str] = set()
+    locked_stairs: set[Vec3] = set()
 
     resolved_buildings: list[NormalizedBuilding] = []
     buildings_changed = False
@@ -572,16 +691,36 @@ def compile_authoring_ir(
         outline = _building_outline(building)
         comp = building.composition
         resolved_decor = resolved_decor_by_building.get(building.id)
+        promote_compound = (
+            resolved_decor is not None
+            and resolved_decor.density + 1e-9 >= COMPOUND_PROMOTION_DENSITY
+        )
         building_for_roof = building
-        if resolved_decor is not None and building.roof is not None and building.roof.parts:
-            kept_roof_parts = tuple(
-                p
-                for p in building.roof.parts
-                if not _should_skip_part_for_density(p, resolved_decor, resolved_catalog)
-            )
-            if len(kept_roof_parts) != len(building.roof.parts):
+        if building.roof is not None and building.roof.parts:
+            roof_parts_updated: list[NormalizedPart] = []
+            roof_parts_changed = False
+            for p in building.roof.parts:
+                if resolved_decor is not None and _should_skip_part_for_density(
+                    p, resolved_decor, resolved_catalog
+                ):
+                    roof_parts_changed = True
+                    continue
+                if (
+                    promote_compound
+                    and p.part_type in ("eave.rafter_tails", "eave.backed_bargeboard")
+                    and p.host in ("north", "south", "east", "west", "eaves")
+                    and not p.props
+                    and not p.explicit_instance
+                ):
+                    roof_parts_updated.append(
+                        replace(p, part_type="eave.compound_cornice", stage="openings_trims")
+                    )
+                    roof_parts_changed = True
+                else:
+                    roof_parts_updated.append(p)
+            if roof_parts_changed:
                 building_for_roof = replace(
-                    building, roof=replace(building.roof, parts=kept_roof_parts)
+                    building, roof=replace(building.roof, parts=tuple(roof_parts_updated))
                 )
         has_masses_or_chimneys = bool(
             building.plinth is not None or building.secondary_masses or building.chimneys
@@ -609,6 +748,8 @@ def compile_authoring_ir(
                     catalog=resolved_catalog,
                     resolved_decor=resolved_decor,
                     pending_roles=pending_stair_roles,
+                    existing_clearances=clearances,
+                    locked_stairs_out=locked_stairs,
                 )
                 clearances.extend(c)
                 notices.extend(n)
@@ -625,6 +766,8 @@ def compile_authoring_ir(
                     stage_filter="envelope_roof",
                     catalog=resolved_catalog,
                     resolved_decor=resolved_decor,
+                    existing_clearances=clearances,
+                    locked_stairs_out=locked_stairs,
                 )
                 clearances.extend(c)
                 notices.extend(n)
@@ -633,6 +776,8 @@ def compile_authoring_ir(
                 building_for_roof,
                 resolved_catalog,
                 stage_filter="envelope_roof",
+                existing_clearances=clearances,
+                locked_stairs_out=locked_stairs,
             )
             _propagate_roof_role_attributes(volume, building_for_roof)
             clearances.extend(c)
@@ -642,9 +787,13 @@ def compile_authoring_ir(
                         clearances.extend(rp.clearances)
             notices.extend(n)
             if has_masses_or_chimneys:
+                mass_tracker = _WriteTrackingVolume(volume)
                 c, n = compile_building_masses_and_chimneys(
-                    volume, building, stage_filter="envelope_roof"
+                    mass_tracker,  # type: ignore[arg-type]
+                    building,
+                    stage_filter="envelope_roof",
                 )
+                locked_stairs.difference_update(mass_tracker.written_positions)
                 clearances.extend(c)
                 notices.extend(n)
 
@@ -658,6 +807,8 @@ def compile_authoring_ir(
                     stage_filter="openings_trims",
                     catalog=resolved_catalog,
                     resolved_decor=resolved_decor,
+                    existing_clearances=clearances,
+                    locked_stairs_out=locked_stairs,
                 )
                 clearances.extend(c)
                 notices.extend(n)
@@ -666,6 +817,8 @@ def compile_authoring_ir(
                 building_for_roof,
                 stage_filter="openings_trims",
                 catalog=resolved_catalog,
+                existing_clearances=clearances,
+                locked_stairs_out=locked_stairs,
             )
             clearances.extend(c)
             if building_for_roof.roof is not None:
@@ -684,6 +837,8 @@ def compile_authoring_ir(
                     stage_filter="props_weathering",
                     catalog=resolved_catalog,
                     resolved_decor=resolved_decor,
+                    existing_clearances=clearances,
+                    locked_stairs_out=locked_stairs,
                 )
                 clearances.extend(c)
                 notices.extend(n)
@@ -692,6 +847,8 @@ def compile_authoring_ir(
                 building_for_roof,
                 stage_filter="props_weathering",
                 catalog=resolved_catalog,
+                existing_clearances=clearances,
+                locked_stairs_out=locked_stairs,
             )
             clearances.extend(c)
             if building_for_roof.roof is not None:
@@ -706,6 +863,7 @@ def compile_authoring_ir(
                     outline,
                     resolved_decor,
                     clearances,
+                    locked_stairs_out=locked_stairs,
                 )
 
     if _should_stage_run("props_weathering", resolved_stage):
@@ -719,7 +877,8 @@ def compile_authoring_ir(
                 physical_shapes,
             )
 
-    _apply_auto_connections(volume, physical_shapes)
+    final_locked_stairs = filter_locked_stair_positions(volume, locked_stairs)
+    _apply_auto_connections(volume, physical_shapes, locked_positions=final_locked_stairs)
 
     primary_entry = normalized.buildings[0].entry_anchor if normalized.buildings else None
     structural_source_ids = _collect_structural_source_ids(normalized, resolved_stage) | frozenset(
@@ -739,6 +898,7 @@ def compile_authoring_ir(
         stage=resolved_stage,
         structural_source_ids=structural_source_ids,
         traversal_targets=traversal_targets,
+        locked_stair_positions=final_locked_stairs,
     )
 
 
@@ -809,6 +969,8 @@ def _apply_part_patch(
         stage=str(spec.get("stage", "openings_trims")),
         min_density=new_min_density,
         clearances=part.clearances,
+        mirrored=part.mirrored,
+        explicit_instance=part.explicit_instance,
     )
 
 

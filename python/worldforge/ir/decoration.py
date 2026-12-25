@@ -36,6 +36,8 @@ from worldforge.ir.parts import (
     _expand_backed_bargeboard,
     _expand_beam_corbel,
     _expand_column_capital,
+    _expand_compound_cornice,
+    _expand_curved_column_capital,
     _resolve_derived_slab,
     resolve_role_block,
 )
@@ -64,6 +66,7 @@ from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume, CellAttributes
 
 DECORATION_ANCHORS: tuple[float, float, float, float, float] = (0.0, 0.2, 0.45, 0.8, 1.0)
+COMPOUND_PROMOTION_DENSITY: float = 0.65
 
 _AIR_IDS: frozenset[str] = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 _NON_HOST_WALL_SUFFIXES: tuple[str, ...] = (
@@ -382,6 +385,12 @@ class _UnitProbeVolume:
         if hit is not None:
             return hit[0]
         return self._base.get(pos)
+
+    def source_id_at(self, pos: Vec3) -> str | None:
+        hit = self.pending.get(pos)
+        if hit is not None:
+            return hit[1]
+        return self._base.source_id_at(pos)
 
     def bounds(self) -> AABB | None:
         return self._base.bounds()
@@ -1044,11 +1053,13 @@ def apply_building_decorations(
             locked_stairs_out=locked_stairs_out,
         )
 
-    # 2. 軒垂木 (最上階軒側梁高さ y = roof.base_y - 1)
+    # 2. 軒垂木（高密度帯 d >= 0.65 は複合軒を先に試行し、不成立区間のみ従来垂木へフォールバック）
+    promote_compound = resolved.density + 1e-9 >= COMPOUND_PROMOTION_DENSITY
     if resolved.enabled("rafterTails") and roof is not None:
         eave_faces = ("north", "south") if roof.axis == "x" else ("west", "east")
         beam_y = roof.base_y - 1
         sid = f"{building.source_id}.decor.rafter_tails"
+        cornice_sid = f"{building.source_id}.decor.compound_cornice"
         rafter_roles = _derive_decor_roles(
             building, roof.roles, style=resolved.style, palette_cache=palette_cache
         )
@@ -1061,7 +1072,80 @@ def apply_building_decorations(
         )
         for face in eave_faces:
             cols = straight_by_face[face]
+            promoted_cols: set[tuple[int, int]] = set()
+            if promote_compound:
+                for span in _split_straight_spans(face, cols):
+                    if not span:
+                        continue
+                    x0, z0 = span[0]
+                    frame = _make_column_frame(face, x0, beam_y, z0)
+                    part = _make_decor_part(
+                        cornice_sid,
+                        face,
+                        "eave.compound_cornice",
+                        rafter_roles,
+                        size=(len(span), 1),
+                        props={
+                            "corbelStep": max(2, resolved.corbel_step),
+                            "rafterStep": 2,
+                            "rafterTails": roof.overhang >= 2,
+                            "requireRoofSupport": True,
+                        },
+                    )
+                    probe = _UnitProbeVolume(volume)
+                    unit_locked: set[Vec3] = set()
+                    _expand_compound_cornice(
+                        probe,  # type: ignore[arg-type]
+                        part,
+                        frame,
+                        0,
+                        0,
+                        0,
+                        (len(span), 1),
+                        existing_clearances=clearances,
+                        locked_stairs_out=unit_locked,
+                    )
+                    safe_pending = {
+                        pos: entry
+                        for pos, entry in probe.pending.items()
+                        if (pos.x, pos.z) not in concave_xz
+                        and not _pos_in_clearances(pos, protected)
+                        and _is_empty_cell(volume, pos)
+                    }
+                    if safe_pending and _can_commit_unit(
+                        volume, safe_pending, protected, forbidden_xz=concave_xz
+                    ):
+                        # 連続コーニス (y=beam_y 階段) と 周期持ち送り/垂木 (下段彫刻階段・垂木スラブ) を重複なく一括確定
+                        cornice_line_pending = {
+                            pos: entry
+                            for pos, entry in safe_pending.items()
+                            if pos.y == beam_y and entry[0].id.endswith("_stairs")
+                        }
+                        detail_pending = {
+                            pos: entry
+                            for pos, entry in safe_pending.items()
+                            if pos not in cornice_line_pending
+                        }
+                        if cornice_line_pending:
+                            added += _commit_unit(
+                                volume,
+                                cornice_line_pending,
+                                sid,
+                                locked_stairs_out=locked_stairs_out,
+                            )
+                        if detail_pending:
+                            added += _commit_unit(
+                                volume,
+                                detail_pending,
+                                cornice_sid,
+                                locked_stairs_out=locked_stairs_out,
+                                locked_positions=unit_locked & detail_pending.keys(),
+                            )
+                        promoted_cols.update(span)
+
             for idx, (x, z) in enumerate(cols):
+                if (x, z) in promoted_cols:
+                    continue
                 if not _is_full_wall_support(volume.get(Vec3(x, beam_y, z))):
                     continue
                 frame = _make_column_frame(face, x, beam_y, z)
@@ -1137,7 +1221,7 @@ def apply_building_decorations(
                     locked_stairs_out=locked_stairs_out,
                 )
 
-    # 6. 柱頭 (各階角柱の上端、既存 _expand_column_capital 再利用)
+    # 6. 柱頭（高密度帯 d >= 0.65 かつ階高 >= 4 は多段曲線柱頭へ自動昇格、不可時は既存柱頭へフォールバック）
     if resolved.enabled("columnCapital"):
         sid = f"{building.source_id}.decor.column_capital"
         for story in building.stories:
@@ -1147,6 +1231,40 @@ def apply_building_decorations(
             )
             for x, z, faces in corners:
                 if not _is_full_wall_support(volume.get(Vec3(x, cap_y, z))):
+                    continue
+                promoted_corner = False
+                if (
+                    promote_compound
+                    and story.height >= 4
+                    and _is_full_wall_support(volume.get(Vec3(x, cap_y - 1, z)))
+                ):
+                    frame = _make_column_frame(faces[0], x, cap_y - 1, z)
+                    part = _make_decor_part(
+                        sid, faces[0], "joint.curved_column_capital", s_roles, size=(1, 2)
+                    )
+                    probe = _UnitProbeVolume(volume)
+                    unit_locked: set[Vec3] = set()
+                    _expand_curved_column_capital(
+                        probe,  # type: ignore[arg-type]
+                        part,
+                        frame,
+                        0,
+                        0,
+                        0,
+                        (1, 2),
+                        existing_clearances=clearances,
+                        locked_stairs_out=unit_locked,
+                    )
+                    if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz):
+                        added += _commit_unit(
+                            volume,
+                            probe.pending,
+                            sid,
+                            locked_stairs_out=locked_stairs_out,
+                            locked_positions=unit_locked & probe.pending.keys(),
+                        )
+                        promoted_corner = True
+                if promoted_corner:
                     continue
                 for face in faces:
                     frame = _make_column_frame(face, x, cap_y, z)

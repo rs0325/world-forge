@@ -368,6 +368,7 @@ def _prepare_op_node(
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
     min_density_by_parent: MutableMapping[str, float],
+    instance_parent_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """ops 内の葉・instance へ親 sourceId と minDensity を事前確定し、派生 ID 衝突と採番汚染を防ぐ。"""
     prepared = dict(node)
@@ -402,6 +403,8 @@ def _prepare_op_node(
                     prepared["sourceId"] = sid
             if effective_md is not None:
                 min_density_by_parent[sid] = effective_md
+            if instance_parent_ids is not None:
+                instance_parent_ids.add(sid)
             return prepared
 
         if "target" in prepared:
@@ -414,6 +417,7 @@ def _prepare_op_node(
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     min_density_by_parent=min_density_by_parent,
+                    instance_parent_ids=instance_parent_ids,
                 )
             elif isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
                 prepared["target"] = [
@@ -424,6 +428,7 @@ def _prepare_op_node(
                         catalog_parts=catalog_parts,
                         allocator=allocator,
                         min_density_by_parent=min_density_by_parent,
+                        instance_parent_ids=instance_parent_ids,
                     )
                     if isinstance(item, Mapping)
                     else item
@@ -445,6 +450,7 @@ def _prepare_op_node(
                                 catalog_parts=catalog_parts,
                                 allocator=allocator,
                                 min_density_by_parent=min_density_by_parent,
+                                instance_parent_ids=instance_parent_ids,
                             )
                         new_rules.append(r_copy)
                     else:
@@ -459,6 +465,7 @@ def _prepare_op_node(
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     min_density_by_parent=min_density_by_parent,
+                    instance_parent_ids=instance_parent_ids,
                 )
         return prepared
 
@@ -675,6 +682,7 @@ def _expanded_to_normalized_part(
     v: int | None,
     w: int,
     min_density: float | None = None,
+    explicit_instance: bool = False,
 ) -> NormalizedPart:
     """``ExpandedPart`` を検証済み ``NormalizedPart``（変換済み clearances・minDensity 含む）へ変換する。"""
     if expanded.host is None:
@@ -717,6 +725,8 @@ def _expanded_to_normalized_part(
         stage=str(spec.get("stage", "openings_trims")),
         min_density=min_density,
         clearances=rebound_clearances,
+        mirrored=bool(expanded.mirrored),
+        explicit_instance=explicit_instance,
     )
 
 
@@ -733,9 +743,10 @@ def _expand_op_with_frames(
     surface_y: int,
     wall_height: int,
     roof_axis: str = "x",
-) -> list[tuple[ExpandedPart, LocalFrame | None, float | None]]:
-    """単一操作ノードを host ごとの正確な座標系で展開し ``(ExpandedPart, old_frame, min_density)`` 列を返す。"""
+) -> list[tuple[ExpandedPart, LocalFrame | None, float | None, bool]]:
+    """単一操作ノードを host ごとの正確な座標系で展開し ``(ExpandedPart, old_frame, min_density, explicit_instance)`` 列を返す。"""
     min_density_by_parent: dict[str, float] = {}
+    instance_parent_ids: set[str] = set()
     prepared = _prepare_op_node(
         raw_op,
         parent_path=parent_path,
@@ -743,8 +754,9 @@ def _expand_op_with_frames(
         catalog_parts=catalog_parts,
         allocator=allocator,
         min_density_by_parent=min_density_by_parent,
+        instance_parent_ids=instance_parent_ids,
     )
-    results: list[tuple[ExpandedPart, LocalFrame | None, float | None]] = []
+    results: list[tuple[ExpandedPart, LocalFrame | None, float | None, bool]] = []
     for branch in _split_op_by_host(prepared, defs):
         hosts = _collect_leaf_hosts(branch, defs)
         branch_host = next(iter(hosts)) if len(hosts) == 1 else None
@@ -765,7 +777,12 @@ def _expand_op_with_frames(
             prefix = f"{parent_path}." if parent_path else ""
             full_parent = p_sid if (not prefix or p_sid.startswith(prefix)) else f"{prefix}{p_sid}"
             md = min_density_by_parent.get(full_parent, min_density_by_parent.get(p_sid))
-            results.append((item, old_frame, md))
+            from_instance = (
+                full_parent in instance_parent_ids
+                or p_sid in instance_parent_ids
+                or any(full_parent.startswith(f"{ins}.") for ins in instance_parent_ids)
+            )
+            results.append((item, old_frame, md, from_instance))
     return results
 
 
@@ -789,7 +806,7 @@ def _expand_scope_ops(
     for raw_op in raw_ops:
         if not isinstance(raw_op, Mapping):
             raise WorldForgeError(f"{parent_path}.ops の要素はオブジェクトである必要があります")
-        for item, old_frame, md in _expand_op_with_frames(
+        for item, old_frame, md, from_instance in _expand_op_with_frames(
             raw_op,
             parent_path=parent_path,
             defs=defs,
@@ -823,6 +840,7 @@ def _expand_scope_ops(
                     v=v_val,
                     w=w_val,
                     min_density=md,
+                    explicit_instance=from_instance,
                 )
             )
     return expanded_parts
@@ -994,6 +1012,10 @@ def _normalize_part(
         stage=str(spec.get("stage", "openings_trims")),
         min_density=min_density,
         clearances=clearances,
+        mirrored=bool(raw.get("mirrored", False)),
+        explicit_instance=bool(
+            raw.get("explicitInstance", raw.get("explicit_instance", False))
+        ),
     )
 
 
@@ -1448,7 +1470,7 @@ def normalize_authoring_ir(
 
                 base_story = stories[base_story_idx]
                 roof_axis_val = roof.axis if roof is not None else "x"
-                for item, old_frame, md in _expand_op_with_frames(
+                for item, old_frame, md, from_instance in _expand_op_with_frames(
                     raw_op,
                     parent_path=b_id,
                     defs=effective_defs,
@@ -1487,6 +1509,7 @@ def normalize_authoring_ir(
                                 v=v_val,
                                 w=w_val,
                                 min_density=md,
+                                explicit_instance=from_instance,
                             )
                         )
                     else:
@@ -1518,6 +1541,7 @@ def normalize_authoring_ir(
                                 v=v_val,
                                 w=w_val,
                                 min_density=md,
+                                explicit_instance=from_instance,
                             )
                         )
 
