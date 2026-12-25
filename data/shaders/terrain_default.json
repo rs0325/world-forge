@@ -18,7 +18,10 @@
     "alpine_rock_ratio": 0.62,
     "snow_line_ratio": 0.78,
     "subsoil_depth": 3,
-    "deep_strata_height": 6
+    "deep_strata_height": 6,
+    "slab_slope_min": 0.15,
+    "slab_slope_max": 1.15,
+    "snow_layer_slope_max": 1.10
   },
   "materials": {
     "bedrock": "minecraft:bedrock",
@@ -81,6 +84,22 @@
       ["minecraft:snow_block", 0.72],
       ["minecraft:calcite", 0.16],
       ["minecraft:stone", 0.12]
+    ],
+    "slope_slab": [
+      ["minecraft:stone_slab[type=bottom]", 0.36],
+      ["minecraft:andesite_slab[type=bottom]", 0.30],
+      ["minecraft:cobblestone_slab[type=bottom]", 0.18],
+      ["minecraft:mossy_cobblestone_slab[type=bottom]", 0.16]
+    ],
+    "shore_slab": [
+      ["minecraft:sandstone_slab[type=bottom]", 0.55],
+      ["minecraft:smooth_sandstone_slab[type=bottom]", 0.25],
+      ["minecraft:andesite_slab[type=bottom]", 0.20]
+    ],
+    "alpine_slab": [
+      ["minecraft:stone_slab[type=bottom]", 0.42],
+      ["minecraft:andesite_slab[type=bottom]", 0.34],
+      ["minecraft:cobblestone_slab[type=bottom]", 0.24]
     ]
   }
 }
