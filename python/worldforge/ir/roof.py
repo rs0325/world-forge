@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from worldforge.ir.compound_roof import RiseKind, eval_roof_rise
 from worldforge.ir.normalizer import make_horizontal_frame, make_wall_frame, wall_host_span
 from worldforge.ir.parts import compile_part, resolve_role_block
 from worldforge.ir.schema import (
@@ -12,6 +13,9 @@ from worldforge.ir.schema import (
     CompileNotice,
     NormalizedBuilding,
     NormalizedPart,
+    RidgeStyle,
+    RoofPitch,
+    RoofProfile,
 )
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
@@ -42,27 +46,40 @@ def compile_gable_roof(
     axis = roof.axis
     oh = roof.overhang
     eave_y = roof.base_y
+    pitch: RoofPitch = roof.pitch  # type: ignore[assignment]
+    profile: RoofProfile = roof.profile  # type: ignore[assignment]
+    ridge_style: RidgeStyle = roof.ridge_style  # type: ignore[assignment]
+
+    if pitch not in ("standard", "steep", "shallow"):
+        raise WorldForgeError(
+            f"roof.pitch は 'standard' / 'steep' / 'shallow' である必要があります: {pitch!r}"
+        )
+    if profile not in ("linear", "curved"):
+        raise WorldForgeError(
+            f"roof.profile は 'linear' / 'curved' である必要があります: {profile!r}"
+        )
+    if ridge_style not in ("auto", "beam_and_cap", "compact_slab"):
+        raise WorldForgeError(
+            f"roof.ridge_style は 'auto' / 'beam_and_cap' / 'compact_slab' である必要があります: {ridge_style!r}"
+        )
 
     if axis == "x":
         l_min, l_max = ox, ox + width - 1
         s_min, s_max = oz, oz + depth - 1
         slope_lo_dir, slope_hi_dir = "south", "north"
         back_lo_dir, back_hi_dir = "north", "south"
-        eave_hosts = ("north", "south")
-        gable_hosts = ("west", "east")
     else:
         l_min, l_max = oz, oz + depth - 1
         s_min, s_max = ox, ox + width - 1
         slope_lo_dir, slope_hi_dir = "east", "west"
         back_lo_dir, back_hi_dir = "west", "east"
-        eave_hosts = ("west", "east")
-        gable_hosts = ("north", "south")
 
     span = s_max - s_min + 1
     lo_outer = s_min - oh
     hi_outer = s_max + oh
 
     gable_wall_block = resolve_role_block(roof.roles, "gable_wall", "minecraft:oak_planks")
+    backing_full = resolve_role_block(roof.roles, "roof_backing_full", "minecraft:spruce_planks")
     slope_lo = resolve_role_block(
         roof.roles, "roof_stairs", "minecraft:spruce_stairs",
         facing=slope_lo_dir, half="bottom", shape="straight",
@@ -85,10 +102,44 @@ def compile_gable_roof(
     ridge_cap = resolve_role_block(
         roof.roles, "roof_ridge_cap", "minecraft:spruce_slab", type="bottom",
     )
+    slab_bottom = resolve_role_block(
+        roof.roles, "roof_slab", roof.roles.get("roof_ridge_cap", "minecraft:spruce_slab"), type="bottom",
+    )
+
+    has_trim_role = ("roof_trim_stairs" in roof.roles) or ("bargeboard" in roof.roles)
+    trim_role_key = "roof_trim_stairs" if "roof_trim_stairs" in roof.roles else "bargeboard"
+    trim_lo = (
+        resolve_role_block(
+            roof.roles, trim_role_key, "minecraft:spruce_stairs",
+            facing=slope_lo_dir, half="bottom", shape="straight",
+        )
+        if has_trim_role
+        else slope_lo
+    )
+    trim_hi = (
+        resolve_role_block(
+            roof.roles, trim_role_key, "minecraft:spruce_stairs",
+            facing=slope_hi_dir, half="bottom", shape="straight",
+        )
+        if has_trim_role
+        else slope_hi
+    )
 
     is_odd = (span % 2) == 1
     steps = ((span - 1) // 2 + oh) if is_odd else (span // 2 + oh)
-    y_ridge = eave_y + max(0, steps - 1)
+    step_rises: list[tuple[int, int, RiseKind]] = []
+    for k in range(steps):
+        y_off, rk = eval_roof_rise(k, max(1, steps), pitch=pitch, profile=profile)
+        y_lo = eave_y + y_off
+        y_hi = y_lo + 1 if rk == "double_step" else y_lo
+        step_rises.append((y_lo, y_hi, rk))
+
+    if step_rises:
+        last_y_lo, last_y_hi, last_rk = step_rises[-1]
+        y_ridge = last_y_hi
+    else:
+        last_y_lo, last_y_hi, last_rk = eave_y, eave_y, "stair"
+        y_ridge = eave_y
 
     sid_gable_wall = f"{roof.source_id}.gable_wall"
     sid_gable = f"{roof.source_id}.gable"
@@ -100,8 +151,10 @@ def compile_gable_roof(
     for l_pos in (l_min, l_max):
         for s in range(s_min, s_max + 1):
             dist_from_outer = min(s - lo_outer, hi_outer - s)
-            # 屋根面は y = eave_y + dist_from_outer に配置（奇数幅中央は y_ridge に棟木）
-            roof_surface_y = min(eave_y + dist_from_outer, y_ridge)
+            if dist_from_outer < steps:
+                roof_surface_y = step_rises[dist_from_outer][0]
+            else:
+                roof_surface_y = y_ridge
             for y in range(eave_y, roof_surface_y):
                 volume.set(
                     _make_coord(axis, l_pos, y, s),
@@ -109,7 +162,7 @@ def compile_gable_roof(
                     source_id=sid_gable_wall,
                 )
 
-    # 2. 屋根段と全段下面の逆さ階段裏打ち（妻側オーバーハング含む）
+    # 2. 屋根段と全段下面の裏打ち（妻側オーバーハング含む）
     for l_pos in range(l_min - oh, l_max + oh + 1):
         is_gable_overhang = l_pos < l_min or l_pos > l_max
         is_gable_plane = l_pos in (l_min, l_max)
@@ -117,40 +170,73 @@ def compile_gable_roof(
         for k in range(steps):
             s_lo = lo_outer + k
             s_hi = hi_outer - k
-            y = eave_y + k
+            y_lo, y_hi, rk = step_rises[k]
+            use_trim = has_trim_role and (is_gable_overhang or k == 0)
+            active_lo = trim_lo if use_trim else slope_lo
+            active_hi = trim_hi if use_trim else slope_hi
 
-            # 裏打ち（k >= 1 の直下 y - 1）
-            if k >= 1 and roof.backing:
-                y_back = y - 1
+            # 裏打ち（k >= 1 かつ y_lo > eave_y）
+            if k >= 1 and roof.backing and y_lo > eave_y:
+                y_back = y_lo - 1
                 if is_gable_overhang:
-                    volume.set(_make_coord(axis, l_pos, y_back, s_lo), back_lo, source_id=sid_bargeboard)
-                    volume.set(_make_coord(axis, l_pos, y_back, s_hi), back_hi, source_id=sid_bargeboard)
+                    b_lo = backing_full if rk in ("bottom_slab", "top_slab") else back_lo
+                    b_hi = backing_full if rk in ("bottom_slab", "top_slab") else back_hi
+                    volume.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_bargeboard)
+                    volume.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_bargeboard)
                 elif not is_gable_plane:
-                    # 外壁真上（s == s_min or s == s_max）は壁材で密閉、内側は逆さ階段裏打ち
+                    # 外壁真上（s == s_min or s == s_max）は eave_y .. y_lo - 1 を壁材で密閉
                     if s_lo == s_min:
-                        volume.set(_make_coord(axis, l_pos, y_back, s_lo), gable_wall_block, source_id=sid_gable)
+                        for yy in range(eave_y, y_lo):
+                            volume.set(_make_coord(axis, l_pos, yy, s_lo), gable_wall_block, source_id=sid_gable)
                     else:
-                        volume.set(_make_coord(axis, l_pos, y_back, s_lo), back_lo, source_id=sid_backing)
+                        b_lo = backing_full if rk in ("bottom_slab", "top_slab") else back_lo
+                        volume.set(_make_coord(axis, l_pos, y_back, s_lo), b_lo, source_id=sid_backing)
                     if s_hi == s_max:
-                        volume.set(_make_coord(axis, l_pos, y_back, s_hi), gable_wall_block, source_id=sid_gable)
+                        for yy in range(eave_y, y_lo):
+                            volume.set(_make_coord(axis, l_pos, yy, s_hi), gable_wall_block, source_id=sid_gable)
                     else:
-                        volume.set(_make_coord(axis, l_pos, y_back, s_hi), back_hi, source_id=sid_backing)
+                        b_hi = backing_full if rk in ("bottom_slab", "top_slab") else back_hi
+                        volume.set(_make_coord(axis, l_pos, y_back, s_hi), b_hi, source_id=sid_backing)
 
-            # 屋根面階段
-            volume.set(_make_coord(axis, l_pos, y, s_lo), slope_lo, source_id=sid_gable)
-            volume.set(_make_coord(axis, l_pos, y, s_hi), slope_hi, source_id=sid_gable)
+            # 屋根面ブロック
+            if rk == "bottom_slab":
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), slab_bottom, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), slab_bottom, source_id=sid_gable)
+            elif rk == "top_slab":
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), backing_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), backing_full, source_id=sid_gable)
+            elif rk == "double_step":
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), backing_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), backing_full, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_hi, s_lo), active_lo, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_hi, s_hi), active_hi, source_id=sid_gable)
+            else:
+                volume.set(_make_coord(axis, l_pos, y_lo, s_lo), active_lo, source_id=sid_gable)
+                volume.set(_make_coord(axis, l_pos, y_lo, s_hi), active_hi, source_id=sid_gable)
 
-        # 3. 棟の完全閉合（奇数幅: 中央1列棟木＋棟冠、偶数幅: 中央2列対向階段＋2列棟冠）
+        # 3. 棟の完全閉合
         if is_odd:
             s_mid = (lo_outer + hi_outer) // 2
-            volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, source_id=sid_ridge)
-            volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+            if last_rk == "double_step" and roof.backing and not is_gable_plane:
+                # 急勾配の左右下段フルブロックと中央棟下を隙間なく接続
+                volume.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
+            if ridge_style == "compact_slab":
+                if last_rk == "bottom_slab":
+                    if roof.backing and not is_gable_plane and y_ridge - 1 >= eave_y:
+                        volume.set(_make_coord(axis, l_pos, y_ridge - 1, s_mid), backing_full, source_id=sid_backing)
+                    volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
+                else:
+                    volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
+                    volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+            else:
+                volume.set(_make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, source_id=sid_ridge)
+                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
         else:
             s_mid_lo = lo_outer + steps - 1
             s_mid_hi = hi_outer - (steps - 1)
-            # 中央2列の対向階段は k = steps - 1 で配置済み。その上に2列棟冠を配置して完全閉合。
-            volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
-            volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
+            if last_rk != "bottom_slab":
+                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
+                volume.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
 
     # 4. 屋根付属部品（stage_filter 指定時は該当 Stage のみ展開）
     return compile_roof_parts(

@@ -19,7 +19,12 @@ from typing import Literal
 from worldforge.contracts.types import OPPOSITE_FACE
 from worldforge.ir.auto_state import AutoStateLinker, AutoStateResult
 from worldforge.ir.parts import resolve_role_block
-from worldforge.ir.schema import ClearanceReservation
+from worldforge.ir.schema import (
+    ClearanceReservation,
+    RidgeStyle,
+    RoofPitch,
+    RoofProfile,
+)
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
@@ -28,6 +33,7 @@ from worldforge.storage.volume import BlockVolume, CellAttributes
 RoofKind = Literal["hip", "gable_multi", "irimoya", "dormer"]
 AxisKind = Literal["x", "z"]
 CardinalFace = Literal["north", "south", "east", "west"]
+RiseKind = Literal["stair", "bottom_slab", "top_slab", "double_step"]
 
 _AIR = BlockState.parse("minecraft:air")
 
@@ -80,6 +86,7 @@ class RoofWing:
     axis: AxisKind | None = None
     overhang: int | None = None
     wing_id: str = ""
+    pitch: RoofPitch | None = None
 
     def __post_init__(self) -> None:
         if self.width < 3 or self.depth < 3:
@@ -90,6 +97,10 @@ class RoofWing:
             raise WorldForgeError(f"RoofWing.axis は 'x' または 'z' である必要があります: {self.axis!r}")
         if self.overhang is not None and self.overhang < 0:
             raise WorldForgeError(f"RoofWing.overhang は 0 以上である必要があります: {self.overhang}")
+        if self.pitch is not None and self.pitch not in ("standard", "steep", "shallow"):
+            raise WorldForgeError(
+                f"RoofWing.pitch は 'standard' / 'steep' / 'shallow' である必要があります: {self.pitch!r}"
+            )
 
     @property
     def x1(self) -> int:
@@ -110,6 +121,9 @@ class RoofWing:
 
     def resolved_overhang(self, default_overhang: int) -> int:
         return default_overhang if self.overhang is None else self.overhang
+
+    def resolved_pitch(self, default_pitch: RoofPitch = "standard") -> RoofPitch:
+        return default_pitch if self.pitch is None else self.pitch
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +166,9 @@ class CompoundRoofSpec:
     dormers: tuple[DormerSpec, ...] = ()
     roles: Mapping[str, str] = field(default_factory=lambda: dict(_DEFAULT_ROLES))
     source_id: str = "roof"
+    pitch: RoofPitch = "standard"
+    profile: RoofProfile = "linear"
+    ridge_style: RidgeStyle = "auto"
 
     def __post_init__(self) -> None:
         if self.roof_type not in ("hip", "gable_multi", "irimoya", "dormer"):
@@ -168,6 +185,67 @@ class CompoundRoofSpec:
             )
         if not self.source_id:
             raise WorldForgeError("source_id は空でない文字列である必要があります")
+        if self.pitch not in ("standard", "steep", "shallow"):
+            raise WorldForgeError(
+                f"pitch は 'standard' / 'steep' / 'shallow' である必要があります: {self.pitch!r}"
+            )
+        if self.profile not in ("linear", "curved"):
+            raise WorldForgeError(
+                f"profile は 'linear' / 'curved' である必要があります: {self.profile!r}"
+            )
+        if self.ridge_style not in ("auto", "beam_and_cap", "compact_slab"):
+            raise WorldForgeError(
+                f"ridge_style は 'auto' / 'beam_and_cap' / 'compact_slab' である必要があります: {self.ridge_style!r}"
+            )
+
+
+def eval_roof_rise(
+    step_from_eave: int,
+    total_steps: int,
+    pitch: RoofPitch = "standard",
+    profile: RoofProfile = "linear",
+) -> tuple[int, RiseKind]:
+    """軒先からのステップ数に応じた屋根上昇量と段種別を返す。
+
+    戻り値 ``(y_offset, rise_kind)`` は単調非減少で、隣接ステップ間で気密・面接触を維持する。
+    """
+    if pitch not in ("standard", "steep", "shallow"):
+        raise WorldForgeError(
+            f"pitch は 'standard' / 'steep' / 'shallow' である必要があります: {pitch!r}"
+        )
+    if profile not in ("linear", "curved"):
+        raise WorldForgeError(
+            f"profile は 'linear' / 'curved' である必要があります: {profile!r}"
+        )
+    step = max(0, int(step_from_eave))
+    total = max(1, int(total_steps))
+
+    if profile == "linear":
+        if pitch == "standard":
+            return step, "stair"
+        if pitch == "steep":
+            return step * 2, "double_step"
+        return step // 2, ("bottom_slab" if (step % 2 == 0) else "top_slab")
+
+    # profile == "curved": 軒先スラブ緩勾配 -> 中腹 1:1 -> 棟際急勾配の和風反り屋根
+    if step == 0:
+        return 0, "bottom_slab"
+    if step == 1:
+        return 0, "top_slab"
+
+    if pitch == "shallow":
+        steep_start = total
+    elif pitch == "steep":
+        steep_start = total if total <= 2 else max(2, total // 2)
+    else:
+        steep_start = total if total <= 3 else max(2, total - max(1, total // 3))
+
+    y = 0
+    prev_kind: RiseKind = "top_slab"
+    for i in range(2, step + 1):
+        y += 2 if prev_kind == "double_step" else 1
+        prev_kind = "double_step" if i >= steep_start else "stair"
+    return y, prev_kind
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,13 +551,32 @@ def _dormer_geometry(
             f"ドーマー {dormer.dormer_id!r} の前面座標 w={w_front} が屋根マスク外です"
         )
 
-    win_y_lo = dormer.base_y if dormer.base_y is not None else (roof_base_y + front_h)
-    win_y_hi = win_y_lo + dormer.window_height - 1
-
-    # ドーマー屋根の軒高さは窓上まぐさの高さ（win_y_hi + 1）に一致させる
-    dormer_eave_y = win_y_hi + 1
+    win_h = dormer.window_height
     half_span = (dormer.width - 1) // 2 + dormer.overhang
-    dormer_ridge_y = dormer_eave_y + half_span
+    if dormer.base_y is not None:
+        win_y_lo = dormer.base_y
+        win_y_hi = win_y_lo + win_h - 1
+        dormer_eave_y = win_y_hi + 1
+        dormer_ridge_y = dormer_eave_y + half_span
+    else:
+        main_ridge_y = roof_base_y + max(base_heights.values(), default=0)
+        win_y_lo = roof_base_y + front_h
+        win_y_hi = win_y_lo + win_h - 1
+        dormer_eave_y = win_y_hi + 1
+        dormer_ridge_y = dormer_eave_y + half_span
+        if dormer_ridge_y > main_ridge_y - 1:
+            # まず窓台を外壁上端へ下げて主棟との主従関係を保つ
+            win_y_lo = roof_base_y + max(0, front_h - 1)
+            win_y_hi = win_y_lo + win_h - 1
+            dormer_eave_y = win_y_hi + 1
+            dormer_ridge_y = dormer_eave_y + half_span
+        if dormer_ridge_y > main_ridge_y - 1:
+            # なお超過する場合のみ窓高さを max(1, ...) へ調整
+            excess = dormer_ridge_y - (main_ridge_y - 1)
+            win_h = max(1, win_h - excess)
+            win_y_hi = win_y_lo + win_h - 1
+            dormer_eave_y = win_y_hi + 1
+            dormer_ridge_y = dormer_eave_y + half_span
 
     # 内側へ進み、ベース屋根高さがドーマー棟高さに達する位置まで伸ばす
     w_back = w_front
@@ -503,6 +600,7 @@ def _apply_dormer(
     *,
     dormer_wall_block: BlockState,
     glazing_block: BlockState,
+    dormer_trim_blocks: Mapping[CardinalFace, BlockState],
     stair_blocks: Mapping[CardinalFace, BlockState],
     back_stair_blocks: Mapping[CardinalFace, BlockState],
     backing_full_block: BlockState,
@@ -553,7 +651,7 @@ def _apply_dormer(
         dist = min(u - u_outer_lo, u_outer_hi - u)
         return min(dormer_eave_y + dist, dormer_ridge_y)
 
-    # 1. ドーマー内部（前面壁の内側〜ベース屋根交差部）を carve し、ベース屋根と室内を接続
+    # 1. ドーマー内部（前面壁の内側〜ベース屋根交差部）および窓正面採光空間を carve し、母屋屋根と整合させる
     for w in range(w_min_in, w_max_in + 1):
         if w == w_front:
             continue
@@ -570,6 +668,21 @@ def _apply_dormer(
                         role="dormer_carve",
                         element="carve",
                     )
+
+    w_clr = w_front + outward_step
+    for u in range(u_lo + 1, u_hi):
+        for y in range(win_y_lo, win_y_hi + 1):
+            pos = _to_vec(u, y, w_clr)
+            existing = volume.get(pos)
+            if existing is not None and existing.id != "minecraft:air":
+                _set_cell(
+                    volume,
+                    pos,
+                    _AIR,
+                    source_id=f"{sid_prefix}.carve",
+                    role="dormer_carve",
+                    element="daylight_carve",
+                )
 
     # 2. チーク壁（左右側壁 u = u_lo, u_hi）をドーマー屋根下面までフルブロック充填
     for u in (u_lo, u_hi):
@@ -616,9 +729,29 @@ def _apply_dormer(
                     face=dormer.face,
                 )
 
+    # 3b. 正面窓下に逆さ階段の窓台を添える（既存ソリッドを壊さない空きセルのみ）
+    inward_face: CardinalFace = OPPOSITE_FACE[dormer.face]  # type: ignore[assignment]
+    sill_block = dormer_trim_blocks[inward_face]
+    w_sill = w_front + outward_step
+    y_sill = win_y_lo - 1
+    for u in range(u_lo + 1, u_hi):
+        sill_pos = _to_vec(u, y_sill, w_sill)
+        existing_sill = volume.get(sill_pos)
+        if existing_sill is None or existing_sill.id == "minecraft:air":
+            _set_cell(
+                volume,
+                sill_pos,
+                sill_block,
+                source_id=f"{sid_prefix}.trim",
+                role="dormer_trim",
+                element="dormer_sill",
+                face=inward_face,
+            )
+
     # 4. ドーマー小切妻屋根・谷樋接合・裏打ち
     ridge_cells: list[Vec3] = []
     valley_cells: list[Vec3] = []
+    use_compact_dormer_ridge = spec.ridge_style in ("auto", "compact_slab")
 
     for w in range(w_min_all, w_max_all + 1):
         is_front_overhang = (
@@ -637,33 +770,55 @@ def _apply_dormer(
             # 棟中央（奇数幅）
             if is_odd and dist == steps:
                 pos = _to_vec(u, dy, w)
-                _set_cell(
-                    volume,
-                    pos,
-                    ridge_beam,
-                    source_id=sid_ridge,
-                    role="roof_ridge_beam",
-                    element="dormer_ridge",
-                )
-                cap_pos = _to_vec(u, dy + 1, w)
-                _set_cell(
-                    volume,
-                    cap_pos,
-                    ridge_cap_block,
-                    source_id=sid_ridge,
-                    role="roof_ridge_cap",
-                    element="dormer_ridge_cap",
-                )
-                ridge_cells.append(pos)
-                if spec.backing and dy - 1 >= base_y_here and is_front_overhang:
+                if use_compact_dormer_ridge:
+                    back_pos = _to_vec(u, dy - 1, w)
+                    existing_back = volume.get(back_pos)
+                    if existing_back is None or existing_back.id == "minecraft:air":
+                        _set_cell(
+                            volume,
+                            back_pos,
+                            backing_full_block,
+                            source_id=sid_backing,
+                            role="roof_backing",
+                            element="dormer_ridge_backing",
+                        )
                     _set_cell(
                         volume,
-                        _to_vec(u, dy - 1, w),
-                        backing_full_block,
-                        source_id=sid_backing,
-                        role="roof_backing",
-                        element="dormer_backing",
+                        pos,
+                        ridge_cap_block,
+                        source_id=sid_ridge,
+                        role="roof_ridge_cap",
+                        element="dormer_ridge_cap",
                     )
+                    ridge_cells.append(pos)
+                else:
+                    _set_cell(
+                        volume,
+                        pos,
+                        ridge_beam,
+                        source_id=sid_ridge,
+                        role="roof_ridge_beam",
+                        element="dormer_ridge",
+                    )
+                    cap_pos = _to_vec(u, dy + 1, w)
+                    _set_cell(
+                        volume,
+                        cap_pos,
+                        ridge_cap_block,
+                        source_id=sid_ridge,
+                        role="roof_ridge_cap",
+                        element="dormer_ridge_cap",
+                    )
+                    ridge_cells.append(pos)
+                    if spec.backing and dy - 1 >= base_y_here and is_front_overhang:
+                        _set_cell(
+                            volume,
+                            _to_vec(u, dy - 1, w),
+                            backing_full_block,
+                            source_id=sid_backing,
+                            role="roof_backing",
+                            element="dormer_backing",
+                        )
                 continue
 
             # 左右斜面階段
@@ -766,15 +921,88 @@ def compile_compound_roof(
     else:
         raise WorldForgeError(f"未対応の roof_type です: {spec.roof_type!r}")
 
-    dormers = [(d, _dormer_geometry(d, wall_mask, heights, spec.base_y)) for d in spec.dormers]
+    # セルごとの勾配・反り屋根変換（y_lo, y_hi, rise_kind）を事前算出
+    is_standard_linear = (
+        spec.profile == "linear"
+        and spec.pitch == "standard"
+        and all(w.pitch in (None, "standard") for w in spec.wings)
+    )
+    max_h = max(heights.values(), default=0)
+    total_steps = max(1, max_h)
+
+    wing_bounds_with_pitch: list[tuple[int, int, int, int, RoofPitch]] = []
+    if not is_standard_linear:
+        for w in spec.wings:
+            oh = w.resolved_overhang(spec.overhang)
+            wing_bounds_with_pitch.append(
+                (w.x0 - oh, w.x1 + oh, w.z0 - oh, w.z1 + oh, w.resolved_pitch(spec.pitch))
+            )
+
+    cell_rise: dict[tuple[int, int], tuple[int, int, RiseKind]] = {}
+    for cell, h in heights.items():
+        if is_standard_linear:
+            cell_rise[cell] = (spec.base_y + h, spec.base_y + h, "stair")
+        else:
+            cx, cz = cell
+            cell_pitch: RoofPitch = spec.pitch
+            for rx0, rx1, rz0, rz1, wp in wing_bounds_with_pitch:
+                if rx0 <= cx <= rx1 and rz0 <= cz <= rz1:
+                    cell_pitch = wp
+                    break
+            y_off, rk = eval_roof_rise(h, total_steps, pitch=cell_pitch, profile=spec.profile)
+            y_lo = spec.base_y + y_off
+            y_hi = y_lo + 1 if rk == "double_step" else y_lo
+            cell_rise[cell] = (y_lo, y_hi, rk)
+
+    eff_heights = (
+        heights
+        if is_standard_linear
+        else {cell: cell_rise[cell][1] - spec.base_y for cell in roof_mask}
+    )
+
+    dormers = [(d, _dormer_geometry(d, wall_mask, eff_heights, spec.base_y)) for d in spec.dormers]
     gable_wall_block = resolve_role_block(roles, "gable_wall", "minecraft:oak_planks")
     backing_full_block = resolve_role_block(roles, "roof_backing_full", "minecraft:spruce_planks")
     valley_backing_block = resolve_role_block(roles, "roof_valley_backing", "minecraft:spruce_planks")
     ridge_beam_x = resolve_role_block(roles, "roof_ridge_beam", "minecraft:oak_log", axis="x")
     ridge_beam_z = resolve_role_block(roles, "roof_ridge_beam", "minecraft:oak_log", axis="z")
     ridge_cap_block = resolve_role_block(roles, "roof_ridge_cap", "minecraft:spruce_slab", type="bottom")
+    slab_bottom_block = resolve_role_block(
+        roles, "roof_slab", roles.get("roof_ridge_cap", "minecraft:spruce_slab"), type="bottom"
+    )
     dormer_wall_block = resolve_role_block(roles, "dormer_wall", "minecraft:oak_planks")
     glazing_block = resolve_role_block(roles, "glazing", "minecraft:glass_pane")
+
+    dormer_trim_fallback = roles.get("trim_stairs", roles.get("roof_stairs", "minecraft:spruce_stairs"))
+    dormer_trim_blocks: dict[CardinalFace, BlockState] = {
+        face: resolve_role_block(
+            roles,
+            "dormer_trim",
+            dormer_trim_fallback,
+            facing=face,
+            half="top",
+            shape="straight",
+        )
+        for face in ("north", "south", "east", "west")
+    }
+
+    has_trim_role = ("roof_trim_stairs" in spec.roles) or ("bargeboard" in spec.roles)
+    trim_role_key = "roof_trim_stairs" if "roof_trim_stairs" in spec.roles else "bargeboard"
+    trim_stair_blocks: dict[CardinalFace, BlockState] | None = (
+        {
+            face: resolve_role_block(
+                roles,
+                trim_role_key,
+                "minecraft:spruce_stairs",
+                facing=face,
+                half="bottom",
+                shape="straight",
+            )
+            for face in ("north", "south", "east", "west")
+        }
+        if has_trim_role
+        else None
+    )
 
     stair_blocks: dict[CardinalFace, BlockState] = {
         face: resolve_role_block(
@@ -807,25 +1035,24 @@ def compile_compound_roof(
     sid_gable_wall = f"{spec.source_id}.gable_wall"
 
     # 1. 妻壁・段差破風壁・外壁天端密閉の充填（屋根面の直下まで）
-    #    - wall_mask の外周エッジで、外側へ勾配が下がらない妻面は base_y .. surface_y-1 を充填
+    #    - wall_mask の外周エッジで、外側へ勾配が下がらない妻面は base_y .. y_lo-1 を充填
     #    - 屋根面同士の段差 >= 2（入母屋破風壁・異高ウイング接合部）も垂直充填
     filled_wall_cells: set[Vec3] = set()
     for x, z in sorted(roof_mask):
         h = heights[(x, z)]
-        surface_y = spec.base_y + h
+        y_lo, _, _ = cell_rise[(x, z)]
 
         # (a) 壁フットプリント外周の妻面・外壁天端処理
         if (x, z) in wall_mask:
             is_gable_wall_col = False
             for _, dx, dz in _CARDINAL_OFFSETS:
                 if (x + dx, z + dz) not in wall_mask:
-                    # 外壁に面した外側セルが同高以上なら妻面
                     nh = heights.get((x + dx, z + dz), -1)
                     if nh >= h:
                         is_gable_wall_col = True
                         break
             if is_gable_wall_col:
-                for y in range(spec.base_y, surface_y):
+                for y in range(spec.base_y, y_lo):
                     pos = Vec3(x, y, z)
                     _set_cell(
                         volume,
@@ -836,64 +1063,130 @@ def compile_compound_roof(
                         element="gable_wall",
                     )
                     filled_wall_cells.add(pos)
-            elif h >= 1:
-                # 軒側の外壁直上 (y = base_y) をフルブロックで密閉（軒先階段との完全面接触）
-                pos = Vec3(x, spec.base_y, z)
-                _set_cell(
-                    volume,
-                    pos,
-                    gable_wall_block,
-                    source_id=sid_gable_wall,
-                    role="gable_wall",
-                    element="eave_wall_seal",
-                )
-                filled_wall_cells.add(pos)
-
-        # (b) 隣接屋根セルとの高さ段差 >= 2（入母屋破風壁・多翼段差接合）を垂直充填
-        min_nbr_h = min(heights.get((x + dx, z + dz), -1) for _, dx, dz in _CARDINAL_OFFSETS)
-        if h - min_nbr_h >= 2 and min_nbr_h >= 0:
-            y_low = spec.base_y + min_nbr_h + 1
-            for y in range(y_low, surface_y):
-                pos = Vec3(x, y, z)
-                if pos not in filled_wall_cells:
+            elif h >= 1 and y_lo > spec.base_y:
+                # 軒側の外壁直上をフルブロックで密閉（h==1 は y_lo-1 まで、h>=2 は base_y のみ）
+                seal_top = y_lo if h == 1 else (spec.base_y + 1)
+                for y in range(spec.base_y, seal_top):
+                    pos = Vec3(x, y, z)
                     _set_cell(
                         volume,
                         pos,
                         gable_wall_block,
                         source_id=sid_gable_wall,
                         role="gable_wall",
-                        element="step_gable_wall",
+                        element="eave_wall_seal",
                     )
                     filled_wall_cells.add(pos)
 
-    # 2. 屋根面（階段・棟木・棟冠）と全段裏打ちの配置
+        # (b) 隣接屋根セルとの高さ段差 >= 2（入母屋破風壁・多翼段差接合）を垂直充填
+        nbr_tops = [
+            cell_rise[(x + dx, z + dz)][1]
+            for _, dx, dz in _CARDINAL_OFFSETS
+            if (x + dx, z + dz) in cell_rise
+        ]
+        if nbr_tops:
+            min_nbr_top = min(nbr_tops)
+            if y_lo - min_nbr_top >= 2:
+                for y in range(min_nbr_top + 1, y_lo):
+                    pos = Vec3(x, y, z)
+                    if pos not in filled_wall_cells:
+                        _set_cell(
+                            volume,
+                            pos,
+                            gable_wall_block,
+                            source_id=sid_gable_wall,
+                            role="gable_wall",
+                            element="step_gable_wall",
+                        )
+                        filled_wall_cells.add(pos)
+
+    # 2. 屋根面（階段・スラブ・急勾配・棟木・棟冠）と全段裏打ちの配置
     ridge_cells: list[Vec3] = []
     valley_cells: list[Vec3] = []
     hip_cells: list[Vec3] = []
 
     for x, z in sorted(roof_mask):
         h = heights[(x, z)]
-        y = spec.base_y + h
+        y_lo, y_hi, rise_kind = cell_rise[(x, z)]
         kind, facing, needs_cap = _classify_and_orient_cell(x, z, heights)
-        pos = Vec3(x, y, z)
+        is_trim_edge = (h == 0) or (
+            (x, z) not in wall_mask
+            and any((x + dx, z + dz) not in roof_mask for _, dx, dz in _CARDINAL_OFFSETS)
+        )
+        use_trim = (trim_stair_blocks is not None) and is_trim_edge
 
         # (a) 屋根面ブロック
         if kind == "ridge_beam":
-            # 棟軸の自動判定（東西に同高セルがあれば x 軸、南北なら z 軸）
-            has_ew_ridge = (
-                heights.get((x - 1, z), -1) == h or heights.get((x + 1, z), -1) == h
+            is_single_point_apex = all(
+                heights.get((x + dx, z + dz), -1) < h for _, dx, dz in _CARDINAL_OFFSETS
             )
-            beam = ridge_beam_x if has_ew_ridge else ridge_beam_z
-            _set_cell(
-                volume,
-                pos,
-                beam,
-                source_id=sid_ridge,
-                role="roof_ridge_beam",
-                element="ridge_beam",
+            use_compact_ridge = (spec.ridge_style == "compact_slab") or (
+                spec.ridge_style == "auto"
+                and (spec.roof_type == "hip" or is_single_point_apex)
             )
-            ridge_cells.append(pos)
+            pos = Vec3(x, y_lo, z)
+            if use_compact_ridge:
+                if rise_kind == "top_slab":
+                    # 周囲が同高さ bottom_slab のためフルブロック1段で +0.5 段の自然な棟収まり
+                    _set_cell(
+                        volume,
+                        pos,
+                        backing_full_block,
+                        source_id=sid_ridge,
+                        role="roof_backing_full",
+                        element="ridge_compact_full",
+                    )
+                    ridge_cells.append(pos)
+                else:
+                    back_pos = Vec3(x, y_lo - 1, z)
+                    if back_pos not in filled_wall_cells and y_lo - 1 >= spec.base_y:
+                        _set_cell(
+                            volume,
+                            back_pos,
+                            backing_full_block,
+                            source_id=sid_backing,
+                            role="roof_backing",
+                            element="ridge_compact_backing",
+                        )
+                    _set_cell(
+                        volume,
+                        pos,
+                        ridge_cap_block,
+                        source_id=sid_ridge,
+                        role="roof_ridge_cap",
+                        element="ridge_cap",
+                    )
+                    ridge_cells.append(pos)
+                # compact_slab では y+1 への突出を配置しない
+                needs_cap = False
+            else:
+                has_ew_ridge = (
+                    heights.get((x - 1, z), -1) == h or heights.get((x + 1, z), -1) == h
+                )
+                beam = ridge_beam_x if has_ew_ridge else ridge_beam_z
+                _set_cell(
+                    volume,
+                    pos,
+                    beam,
+                    source_id=sid_ridge,
+                    role="roof_ridge_beam",
+                    element="ridge_beam",
+                )
+                ridge_cells.append(pos)
+                # beam_and_cap の棟冠は y_lo + 1 に配置
+                if needs_cap:
+                    cap_pos = Vec3(x, y_lo + 1, z)
+                    _set_cell(
+                        volume,
+                        cap_pos,
+                        ridge_cap_block,
+                        source_id=sid_ridge,
+                        role="roof_ridge_cap",
+                        element="ridge_cap",
+                    )
+                    needs_cap = False
         elif kind == "flat":
+            pos = Vec3(x, y_lo, z)
             _set_cell(
                 volume,
                 pos,
@@ -908,31 +1201,74 @@ def compile_compound_roof(
             if kind == "valley":
                 cell_sid = sid_valley
                 cell_role = "roof_valley"
-                valley_cells.append(pos)
+                valley_cells.append(Vec3(x, y_hi, z))
             elif kind == "hip":
                 cell_sid = sid_hip
                 cell_role = "roof_hip"
-                hip_cells.append(pos)
+                hip_cells.append(Vec3(x, y_hi, z))
             elif kind == "ridge_stair":
                 cell_sid = sid_ridge
                 cell_role = "roof_ridge"
-                ridge_cells.append(pos)
+                ridge_cells.append(Vec3(x, y_hi, z))
             else:
                 cell_sid = sid_slope
-                cell_role = "roof_stairs"
-            _set_cell(
-                volume,
-                pos,
-                stair_blocks[facing],
-                source_id=cell_sid,
-                role=cell_role,
-                element=kind,
-                face=facing,
-            )
+                cell_role = trim_role_key if use_trim else "roof_stairs"
 
-        # (b) 棟冠スラブ（奇数幅 1 列・偶数幅 2 列）
-        if needs_cap:
-            cap_pos = Vec3(x, y + 1, z)
+            active_stairs = trim_stair_blocks if use_trim else stair_blocks
+            assert active_stairs is not None
+
+            if rise_kind == "bottom_slab":
+                _set_cell(
+                    volume,
+                    Vec3(x, y_lo, z),
+                    slab_bottom_block,
+                    source_id=cell_sid,
+                    role=cell_role,
+                    element=kind,
+                    face=facing,
+                )
+            elif rise_kind == "top_slab":
+                _set_cell(
+                    volume,
+                    Vec3(x, y_lo, z),
+                    backing_full_block,
+                    source_id=cell_sid,
+                    role=cell_role,
+                    element=f"{kind}_full",
+                    face=facing,
+                )
+            elif rise_kind == "double_step":
+                _set_cell(
+                    volume,
+                    Vec3(x, y_lo, z),
+                    backing_full_block,
+                    source_id=cell_sid,
+                    role="roof_backing_full",
+                    element=f"{kind}_lower",
+                )
+                _set_cell(
+                    volume,
+                    Vec3(x, y_hi, z),
+                    active_stairs[facing],
+                    source_id=cell_sid,
+                    role=cell_role,
+                    element=kind,
+                    face=facing,
+                )
+            else:
+                _set_cell(
+                    volume,
+                    Vec3(x, y_lo, z),
+                    active_stairs[facing],
+                    source_id=cell_sid,
+                    role=cell_role,
+                    element=kind,
+                    face=facing,
+                )
+
+        # (b) 棟冠スラブ（偶数幅 2 列対向階段の上端; bottom_slab 上には置かない）
+        if needs_cap and rise_kind != "bottom_slab":
+            cap_pos = Vec3(x, y_hi + 1, z)
             _set_cell(
                 volume,
                 cap_pos,
@@ -942,12 +1278,10 @@ def compile_compound_roof(
                 element="ridge_cap",
             )
 
-        # (c) 裏打ち（soffit backing）: 全段 h >= 1 の直下 y - 1 へ配置
-        if spec.backing and h >= 1:
-            back_pos = Vec3(x, y - 1, z)
+        # (c) 裏打ち（soffit backing）: 全段 y_lo > base_y の直下 y_lo - 1 へ配置
+        if spec.backing and h >= 1 and y_lo > spec.base_y:
+            back_pos = Vec3(x, y_lo - 1, z)
             if back_pos not in filled_wall_cells:
-                # 谷樋・隅棟・棟・入母屋境界の直下はフルブロックで 100% 密閉
-                # 通常直進斜面の直下は逆さ階段で軒下・天井裏の意匠と密閉を両立
                 if kind == "valley":
                     _set_cell(
                         volume,
@@ -957,7 +1291,10 @@ def compile_compound_roof(
                         role="roof_valley_backing",
                         element="valley_backing",
                     )
-                elif kind in ("hip", "ridge_beam", "ridge_stair", "flat"):
+                elif kind in ("hip", "ridge_beam", "ridge_stair", "flat") or rise_kind in (
+                    "bottom_slab",
+                    "top_slab",
+                ):
                     _set_cell(
                         volume,
                         back_pos,
@@ -968,7 +1305,6 @@ def compile_compound_roof(
                     )
                 else:
                     assert facing is not None
-                    # 4近傍に谷樋や隅棟が接する場合はフルブロックで対角シームを完全防止
                     has_corner_nbr = False
                     for _, dx, dz in _CARDINAL_OFFSETS:
                         if (x + dx, z + dz) in roof_mask:
@@ -1005,9 +1341,10 @@ def compile_compound_roof(
             spec,
             dormer,
             geometry,
-            heights,
+            eff_heights,
             dormer_wall_block=dormer_wall_block,
             glazing_block=glazing_block,
+            dormer_trim_blocks=dormer_trim_blocks,
             stair_blocks=stair_blocks,
             back_stair_blocks=back_stair_blocks,
             backing_full_block=backing_full_block,
