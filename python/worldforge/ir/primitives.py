@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
+from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.ir.parts import (
     _derive_variant_id,
     _is_empty_cell,
@@ -23,11 +24,14 @@ from worldforge.ir.parts import (
 from worldforge.ir.schema import ClearanceReservation, LocalFrame, NormalizedPart
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
-from worldforge.model.transform import DIRECTIONS, HORIZONTAL
+from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import Volume
 
 _AIR = BlockState.of("minecraft:air")
+_AIR_IDS = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
+_FULL_FACE_WORD = 0xFFFFFFFFFFFFFFFF
+_FULL_CUBE_CACHE: dict[BlockState, bool] = {}
 
 _CW: dict[str, str] = {
     "north": "east",
@@ -144,6 +148,124 @@ def _disc_offsets(radius: float) -> set[tuple[int, int]]:
     }
 
 
+def _morphological_inner_disc(
+    outer_set: set[tuple[int, int]],
+    r_in: float,
+) -> set[tuple[int, int]]:
+    """8近傍すべてが ``outer_set`` に含まれる内側円板セル集合を返す（4連結気密保証）。"""
+    if r_in <= 0.0:
+        return set()
+    r_in_sq = r_in * r_in - 1e-9
+    raw_inner = {
+        (dx, dz)
+        for dx, dz in outer_set
+        if dx * dx + dz * dz < r_in_sq
+    }
+    return {
+        (dx, dz)
+        for dx, dz in raw_inner
+        if all(
+            (dx + ox, dz + oz) in outer_set
+            for ox in (-1, 0, 1)
+            for oz in (-1, 0, 1)
+        )
+    }
+
+
+def eval_curve_profile(
+    t: float,
+    profile: str = "semicircular",
+    *,
+    power: float = 2.0,
+    sagitta: float = 0.45,
+) -> float:
+    """正規化距離 ``t in [0, 1]`` に対する 2D 曲線プロファイル比（``[0, 1]``）を決定論的に返す。
+
+    ``t=0`` で最大 ``1.0``、``t=1`` で ``0.0`` となる単調非増加プロファイルを評価する。
+    対応プロファイル: ``semicircular``（円弧）, ``pointed``（尖頭弧）, ``segmental``（欠円弧）,
+    ``convex``（むくり）, ``concave``（反り）, ``linear``（直線）。
+    """
+    tc = min(1.0, max(0.0, float(t)))
+    if profile == "semicircular":
+        return math.sqrt(max(0.0, 1.0 - tc * tc))
+    if profile == "pointed":
+        s = (1.0 + tc) / 2.0
+        return math.sqrt(max(0.0, 1.0 - s * s)) / math.sqrt(0.75)
+    if profile == "segmental":
+        k = float(sagitta)
+        if k <= 0.0 or k > 1.0:
+            raise WorldForgeError(f"sagitta は (0, 1] の範囲が必要です: {sagitta}")
+        r_seg = (1.0 + k * k) / (2.0 * k)
+        y_val = math.sqrt(max(0.0, r_seg * r_seg - tc * tc)) - (r_seg - k)
+        return max(0.0, min(1.0, y_val / k))
+    if profile == "convex":
+        if power <= 0.0:
+            raise WorldForgeError(f"power は正の値が必要です: {power}")
+        return max(0.0, 1.0 - (tc ** power))
+    if profile == "concave":
+        if power <= 0.0:
+            raise WorldForgeError(f"power は正の値が必要です: {power}")
+        return max(0.0, (1.0 - tc) ** power)
+    if profile == "linear":
+        return 1.0 - tc
+    raise WorldForgeError(
+        "profile は semicircular / pointed / segmental / convex / concave / linear のいずれかが必要です: "
+        f"{profile!r}"
+    )
+
+
+def sample_curve_profile_2d(
+    span: int,
+    rise: int,
+    profile: str = "semicircular",
+    *,
+    symmetric: bool = True,
+    power: float = 2.0,
+    sagitta: float = 0.45,
+) -> tuple[int, ...]:
+    """離散 2D 曲線プロファイル高さ列（長さ ``span``）を決定論的に生成する。
+
+    - ``symmetric=True``: 中央が最大 ``rise`` となる左右対称プロファイル（各要素 ``1..rise``）
+    - ``symmetric=False``: ``0`` から ``rise`` へ単調非減少で登る片側プロファイル（各要素 ``0..rise``）
+    """
+    if span < 1:
+        raise WorldForgeError(f"span は 1 以上が必要です: {span}")
+    if rise < 1:
+        raise WorldForgeError(f"rise は 1 以上が必要です: {rise}")
+
+    if symmetric:
+        u_mid = (span - 1) / 2.0
+        half = span / 2.0
+        out: list[int] = []
+        for u in range(span):
+            t = abs(u - u_mid) / half
+            ratio = eval_curve_profile(t, profile, power=power, sagitta=sagitta)
+            out.append(max(1, min(rise, int(math.floor(ratio * rise + 0.5)))))
+        return tuple(out)
+
+    # 非対称単調増加（軒先 -> 棟）
+    if span == 1:
+        return (rise,)
+    out_mono: list[int] = []
+    prev = 0
+    for i in range(span):
+        s = i / (span - 1)
+        if profile == "convex":
+            if power <= 0.0:
+                raise WorldForgeError(f"power は正の値が必要です: {power}")
+            ratio = 1.0 - ((1.0 - s) ** power)
+        elif profile == "concave":
+            if power <= 0.0:
+                raise WorldForgeError(f"power は正の値が必要です: {power}")
+            ratio = s ** power
+        else:
+            ratio = eval_curve_profile(1.0 - s, profile, power=power, sagitta=sagitta)
+        val = max(prev, min(rise, int(math.floor(ratio * rise + 0.5))))
+        out_mono.append(val)
+        prev = val
+    return tuple(out_mono)
+
+
 def _wrap_angle_diff(a_deg: float, b_deg: float) -> float:
     diff = (a_deg - b_deg + 180.0) % 360.0 - 180.0
     return abs(diff)
@@ -224,22 +346,7 @@ def generate_cylinder_wall(
     state = _to_block_state(block)
     outer_set = _disc_offsets(r_out)
     r_in = max(0.0, r_out - float(thickness))
-
-    raw_inner = {
-        (dx, dz)
-        for dx, dz in outer_set
-        if dx * dx + dz * dz < r_in * r_in - 1e-9
-    }
-    # 形態学的保護: 内側セルの 8近傍がすべて outer_set に含まれるセルのみ内側とする
-    inner_set = {
-        (dx, dz)
-        for dx, dz in raw_inner
-        if all(
-            (dx + ox, dz + oz) in outer_set
-            for ox in (-1, 0, 1)
-            for oz in (-1, 0, 1)
-        )
-    }
+    inner_set = _morphological_inner_disc(outer_set, r_in)
     wall_offsets = outer_set - inner_set
 
     # 開口セル表: y_offset -> set[(dx, dz)]
@@ -340,29 +447,12 @@ def _arch_curve_height(
     arch_type: str,
 ) -> int:
     """開口スパン位置 ``u`` におけるアーチ曲線高さ（``1..arch_rise``）を返す。"""
-    u_mid = (span - 1) / 2.0
-    half = span / 2.0
-    t = abs(u - u_mid) / half
-    t = min(1.0, max(0.0, t))
-
-    if arch_type == "semicircular":
-        ratio = math.sqrt(max(0.0, 1.0 - t * t))
-    elif arch_type == "pointed":
-        # 2円弧交差（正三角形ゴシックアーチ）を 0..1 へ正規化
-        s = (1.0 + t) / 2.0
-        ratio = math.sqrt(max(0.0, 1.0 - s * s)) / math.sqrt(0.75)
-    elif arch_type == "segmental":
-        # 欠円アーチ（矢高比 k=0.45 の浅い円弧）
-        k = 0.45
-        r_seg = (1.0 + k * k) / (2.0 * k)
-        y_val = math.sqrt(max(0.0, r_seg * r_seg - t * t)) - (r_seg - k)
-        ratio = max(0.0, y_val / k)
-    else:
+    if arch_type not in ("semicircular", "pointed", "segmental", "convex", "concave"):
         raise WorldForgeError(
-            f"arch_type は semicircular / pointed / segmental のいずれかが必要です: {arch_type!r}"
+            "arch_type は semicircular / pointed / segmental / convex / concave のいずれかが必要です: "
+            f"{arch_type!r}"
         )
-
-    return max(1, min(arch_rise, int(math.floor(ratio * arch_rise + 0.5))))
+    return sample_curve_profile_2d(span, arch_rise, arch_type, symmetric=True)[u]
 
 
 def generate_arch(
@@ -1274,3 +1364,581 @@ def expand_large_building_part(
         return []
 
     raise WorldForgeError(f"未対応の大型建築部品タイプです: {ptype!r}")
+
+
+# ---------------------------------------------------------------------------
+# 段階 1 基本形状プリミティブ群（回転体シェル・斜面・凹凸・断面押し出し）
+# ---------------------------------------------------------------------------
+
+
+def _inward_direction(dx: int, dz: int, target_set: set[tuple[int, int]]) -> str | None:
+    """外周段差セル ``(dx, dz)`` から ``target_set`` へ 4近傍面接触する内向き方位を返す。"""
+    candidates: list[tuple[int, str]] = []
+    for name, (ox, oz) in (("east", (1, 0)), ("west", (-1, 0)), ("south", (0, 1)), ("north", (0, -1))):
+        nx, nz = dx + ox, dz + oz
+        if (nx, nz) in target_set:
+            dist_sq = nx * nx + nz * nz
+            candidates.append((dist_sq, name))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][1]
+
+
+def generate_revolved_shell(
+    volume: Volume,
+    center: Vec3,
+    height: int,
+    radius_fn: Callable[[float], float] | Sequence[float],
+    *,
+    thickness: int = 1,
+    block: BlockState | str = "minecraft:stone_bricks",
+    stair_block: BlockState | str | None = None,
+    slab_block: BlockState | str | None = None,
+    smooth_profile: bool = True,
+    backing: bool = True,
+    cap_top: bool = False,
+    cap_bottom: bool = False,
+    source_id: str = "primitive.revolved_shell",
+) -> PrimitiveResult:
+    """半径関数 ``r(t)``（``t in [0, 1]``）または半径列から 8 セクタ連続の回転体シェルを生成する。
+
+    各段で ``_disc_offsets`` と ``_morphological_inner_disc`` を共用し、さらに隣接段との
+    垂直・斜め段差を裏打ち保護（``backing=True``）することで 4連結気密ラスタライズを保証する。
+    ``smooth_profile=True`` では気密殻の外側段差に面接触する階段/スラブを付加して輪郭を平滑化する。
+    """
+    if height < 1:
+        raise WorldForgeError(f"height は 1 以上が必要です: {height}")
+    if thickness < 1:
+        raise WorldForgeError(f"thickness は 1 以上が必要です: {thickness}")
+
+    radii: list[float] = []
+    if callable(radius_fn):
+        denom = max(1, height - 1)
+        for dy in range(height):
+            t = dy / denom if height > 1 else 0.0
+            r_val = float(radius_fn(t))
+            if r_val < 0.0:
+                raise WorldForgeError(f"半径は 0 以上が必要です (dy={dy}): {r_val}")
+            radii.append(r_val)
+    else:
+        if len(radius_fn) != height:
+            raise WorldForgeError(
+                f"radius_fn の長さ ({len(radius_fn)}) は height ({height}) と一致する必要があります"
+            )
+        for dy, r_raw in enumerate(radius_fn):
+            r_val = float(r_raw)
+            if r_val < 0.0:
+                raise WorldForgeError(f"半径は 0 以上が必要です (dy={dy}): {r_val}")
+            radii.append(r_val)
+
+    state = _to_block_state(block)
+    outer_layers: list[set[tuple[int, int]]] = [_disc_offsets(r) for r in radii]
+    inner_layers: list[set[tuple[int, int]]] = [
+        _morphological_inner_disc(outer_layers[dy], max(0.0, radii[dy] - float(thickness)))
+        for dy in range(height)
+    ]
+
+    if backing:
+        # 隣接段の水平気密空洞との共通部分のみを空洞として残すことで、
+        # 急な半径段差（例: [5, 5, 2, 2]）でも上下段の外周壁同士が必ず面接触し気密を保つ。
+        sealed_inner: list[set[tuple[int, int]]] = []
+        for dy in range(height):
+            cand = set(inner_layers[dy])
+            if dy > 0:
+                cand &= inner_layers[dy - 1]
+            if dy + 1 < height:
+                cand &= inner_layers[dy + 1]
+            sealed_inner.append(cand)
+        inner_layers = sealed_inner
+
+    if cap_bottom:
+        inner_layers[0] = set()
+    if cap_top:
+        inner_layers[height - 1] = set()
+
+    shell_layers: list[set[tuple[int, int]]] = [
+        outer_layers[dy] - inner_layers[dy] for dy in range(height)
+    ]
+
+    placed_map: dict[Vec3, BlockState] = {}
+    for dy in range(height):
+        y = center.y + dy
+        for dx, dz in sorted(shell_layers[dy], key=lambda p: (p[1], p[0])):
+            placed_map[Vec3(center.x + dx, y, center.z + dz)] = state
+
+    if smooth_profile and height >= 2:
+        resolved_stair = (
+            _to_block_state(stair_block)
+            if stair_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
+        )
+        resolved_slab = (
+            _to_block_state(slab_block)
+            if slab_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "slab", "minecraft:stone_brick_slab"))
+        )
+        for dy in range(height - 1):
+            lower_outer = outer_layers[dy]
+            upper_outer = outer_layers[dy + 1]
+            # 上段へ絞り込む段差: 下段フルブロック直上 (dy + 1) に下付き階段またはスラブを配置
+            step_in = lower_outer - upper_outer
+            for dx, dz in sorted(step_in, key=lambda p: (p[1], p[0])):
+                if (dx, dz) not in shell_layers[dy]:
+                    continue
+                pos = Vec3(center.x + dx, center.y + dy + 1, center.z + dz)
+                if pos in placed_map:
+                    continue
+                inward = _inward_direction(dx, dz, shell_layers[dy + 1])
+                if inward is not None:
+                    placed_map[pos] = (
+                        resolved_stair.with_property("facing", inward)
+                        .with_property("half", "bottom")
+                        .with_property("shape", "straight")
+                    )
+                elif any(
+                    (dx + ox, dz + oz) in shell_layers[dy + 1]
+                    for ox in (-1, 1)
+                    for oz in (-1, 1)
+                ):
+                    placed_map[pos] = resolved_slab.with_property("type", "bottom")
+
+            # 上段へ広がるオーバーハング段差: 上段フルブロック直下 (dy) に逆さ階段または上付きスラブを配置
+            step_out = upper_outer - lower_outer
+            for dx, dz in sorted(step_out, key=lambda p: (p[1], p[0])):
+                if (dx, dz) not in shell_layers[dy + 1]:
+                    continue
+                pos = Vec3(center.x + dx, center.y + dy, center.z + dz)
+                if pos in placed_map:
+                    continue
+                inward = _inward_direction(dx, dz, shell_layers[dy])
+                if inward is not None:
+                    placed_map[pos] = (
+                        resolved_stair.with_property("facing", inward)
+                        .with_property("half", "top")
+                        .with_property("shape", "straight")
+                    )
+                elif any(
+                    (dx + ox, dz + oz) in shell_layers[dy]
+                    for ox in (-1, 1)
+                    for oz in (-1, 1)
+                ):
+                    placed_map[pos] = resolved_slab.with_property("type", "top")
+
+    placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    for pos in placed_cells:
+        volume.set(pos, placed_map[pos], source_id=source_id)
+
+    return PrimitiveResult(
+        source_id=source_id,
+        placed_cells=placed_cells,
+        carved_cells=(),
+    )
+
+
+def _resolve_slope_ratio(slope_ratio: tuple[int, int] | float | int) -> float:
+    if isinstance(slope_ratio, tuple):
+        if len(slope_ratio) != 2:
+            raise WorldForgeError(f"slope_ratio タプルは (rise, run) の2要素が必要です: {slope_ratio}")
+        num, den = slope_ratio
+        if den <= 0 or num <= 0:
+            raise WorldForgeError(f"slope_ratio の分子・分母は正の値が必要です: {slope_ratio}")
+        ratio = float(num) / float(den)
+    else:
+        ratio = float(slope_ratio)
+    if ratio < (1.0 / 3.0) - 1e-9 or ratio > 3.0 + 1e-9:
+        raise WorldForgeError(f"slope_ratio は 1:3 (0.333..) 〜 3:1 (3.0) の範囲が必要です: {slope_ratio}")
+    return ratio
+
+
+def generate_pitched_plane(
+    volume: Volume,
+    origin: Vec3,
+    width: int,
+    run: int,
+    *,
+    facing: str = "south",
+    slope_ratio: tuple[int, int] | float | int = (1, 1),
+    curve: str = "linear",
+    curve_strength: float = 0.35,
+    block: BlockState | str = "minecraft:spruce_planks",
+    stair_block: BlockState | str | None = None,
+    slab_block: BlockState | str | None = None,
+    backing: bool = True,
+    backing_block: BlockState | str | None = None,
+    source_id: str = "primitive.pitched_plane",
+) -> PrimitiveResult:
+    """任意勾配比（``1:3``〜``3:1``）および曲線勾配（直線・むくり・反り）の斜面を生成する。
+
+    ``facing`` は斜面が下りて向いている方位（軒先法線）とし、登り方向は ``_OPPOSITE[facing]``、
+    幅方向は ``_CW[facing]`` へ展開する。階段・スラブ・フルブロックを勾配段差に応じて選択し、
+    ``backing=True`` で対角ピンホールゼロの背面気密裏打ちを自動配置する。
+    """
+    if width < 1:
+        raise WorldForgeError(f"width は 1 以上が必要です: {width}")
+    if run < 1:
+        raise WorldForgeError(f"run は 1 以上が必要です: {run}")
+    if facing not in HORIZONTAL:
+        raise WorldForgeError(f"facing は north/south/east/west のいずれかが必要です: {facing!r}")
+    if curve not in ("linear", "convex", "concave"):
+        raise WorldForgeError(f"curve は linear / convex / concave のいずれかが必要です: {curve!r}")
+    if curve_strength < 0.0 or curve_strength > 0.8:
+        raise WorldForgeError(f"curve_strength は 0.0〜0.8 の範囲が必要です: {curve_strength}")
+
+    ratio = _resolve_slope_ratio(slope_ratio)
+    full_state = _to_block_state(block)
+    back_full_state = _to_block_state(backing_block) if backing_block is not None else full_state
+    base_stair = (
+        _to_block_state(stair_block)
+        if stair_block is not None
+        else BlockState.of(_derive_variant_id(full_state.id, "stairs", "minecraft:spruce_stairs"))
+    )
+    base_slab = (
+        _to_block_state(slab_block)
+        if slab_block is not None
+        else BlockState.of(_derive_variant_id(full_state.id, "slab", "minecraft:spruce_slab"))
+    )
+
+    up_dir = _OPPOSITE[facing]
+    up_vec = DIRECTIONS[up_dir]
+    lat_vec = DIRECTIONS[_CW[facing]]
+
+    stair_up = base_stair.with_property("facing", up_dir).with_property("half", "bottom").with_property("shape", "straight")
+    stair_back = base_stair.with_property("facing", facing).with_property("half", "top").with_property("shape", "straight")
+    slab_bottom = base_slab.with_property("type", "bottom")
+
+    # 半ブロック単位 (0.5 マス) の単調非減少表面高さを算出 (half_y=2 が y=0 フル/階段上面)
+    half_heights: list[int] = []
+    if run == 1:
+        half_heights = [2]
+    else:
+        total_rise = ratio * (run - 1)
+        prev_h = 2
+        for k in range(run):
+            s = k / (run - 1)
+            if curve == "linear":
+                f_val = s
+            elif curve == "convex":
+                f_val = s + curve_strength * s * (1.0 - s)
+            else:
+                f_val = s - curve_strength * s * (1.0 - s)
+            h_val = 2 + int(math.floor(f_val * total_rise * 2.0 + 0.5))
+            if k == 0:
+                h_val = 2
+            else:
+                h_val = max(prev_h, h_val)
+            half_heights.append(h_val)
+            prev_h = h_val
+
+    placed_map: dict[Vec3, BlockState] = {}
+    for k in range(run):
+        h_curr = half_heights[k]
+        y_surf = (h_curr - 1) // 2
+        is_half = (h_curr % 2) == 1
+        delta = (h_curr - half_heights[k - 1]) if k > 0 else 2
+
+        if is_half:
+            surf_state = slab_bottom
+        elif delta >= 1:
+            surf_state = stair_up
+        else:
+            surf_state = full_state
+
+        # 背面裏打ち範囲の決定（k > 0 で前段との段差・部分ブロック底面を完全に気密接続）
+        back_cells: list[tuple[int, BlockState]] = []
+        if backing and k > 0:
+            h_prev = half_heights[k - 1]
+            y_prev = (h_prev - 1) // 2
+            prev_is_half = (h_prev % 2) == 1
+            if y_surf > y_prev:
+                if y_surf == y_prev + 1 and surf_state == stair_up and not prev_is_half:
+                    back_cells.append((y_surf - 1, stair_back))
+                else:
+                    for yy in range(y_prev, y_surf):
+                        back_cells.append((yy, back_full_state))
+            elif y_surf == y_prev and y_surf > 0 and (is_half or surf_state == stair_up):
+                back_cells.append((y_surf - 1, back_full_state))
+
+        for u in range(width):
+            base_xz = origin + (lat_vec * u) + (up_vec * k)
+            for yy, b_state in back_cells:
+                placed_map[Vec3(base_xz.x, origin.y + yy, base_xz.z)] = b_state
+            placed_map[Vec3(base_xz.x, origin.y + y_surf, base_xz.z)] = surf_state
+
+    placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    for pos in placed_cells:
+        volume.set(pos, placed_map[pos], source_id=source_id)
+
+    end_pos = origin + (up_vec * (run - 1)) + Vec3(0, (half_heights[-1] - 1) // 2, 0)
+    return PrimitiveResult(
+        source_id=source_id,
+        placed_cells=placed_cells,
+        carved_cells=(),
+        end_pos=end_pos,
+    )
+
+
+def _is_full_opaque_cell(volume: Volume, pos: Vec3) -> bool:
+    """セルが 6 面すべて 256px 占有の完全フルブロックであるか VisualShape 正本から判定する。"""
+    state = volume.get(pos)
+    if state is None or state.id in _AIR_IDS:
+        return False
+    cached = _FULL_CUBE_CACHE.get(state)
+    if cached is not None:
+        return cached
+    try:
+        shape = visual_shape_for_state(state)
+        is_full = bool(all(int(word) == _FULL_FACE_WORD for word in shape.vis_face16.flat))
+    except WorldForgeError:
+        is_full = False
+    _FULL_CUBE_CACHE[state] = is_full
+    return is_full
+
+
+def generate_depth_relief(
+    volume: Volume,
+    origin: Vec3,
+    width: int,
+    height: int,
+    depth: int,
+    *,
+    normal: str = "south",
+    block: BlockState | str = "minecraft:stone_bricks",
+    stepped: bool = True,
+    auto_backing: bool = True,
+    backing_block: BlockState | str | None = None,
+    source_id: str = "primitive.depth_relief",
+) -> PrimitiveResult:
+    """壁面指定領域に対する多段張り出し（``depth > 0``）および壁内彫込み（``depth < 0``）を生成する。
+
+    ``origin`` は対象領域の左端底面（壁面局所座標 ``u=0, v=0, w=0``）とし、
+    ``w = normal``, ``v = +Y``, ``u = v × w`` で展開する。
+    彫込み時に ``auto_backing=True`` を指定すると、彫込み空間の背面・側面・上下の空きセルを
+    自動裏打ちして外皮気密（``ENVELOPE_GAP == 0``）を保持する。
+    """
+    if width < 1:
+        raise WorldForgeError(f"width は 1 以上が必要です: {width}")
+    if height < 1:
+        raise WorldForgeError(f"height は 1 以上が必要です: {height}")
+    if depth == 0:
+        raise WorldForgeError("depth は 0 以外（正=張り出し / 負=彫込み）が必要です")
+    if normal not in HORIZONTAL:
+        raise WorldForgeError(f"normal は north/south/east/west のいずれかが必要です: {normal!r}")
+
+    state = _to_block_state(block)
+    back_state = _to_block_state(backing_block) if backing_block is not None else state
+    w_axis = DIRECTIONS[normal]
+    v_axis = Vec3(0, 1, 0)
+    u_axis = _cross(v_axis, w_axis)
+
+    def _to_world(u: int, v: int, w: int) -> Vec3:
+        return origin + (u_axis * u) + (v_axis * v) + (w_axis * w)
+
+    placed: list[Vec3] = []
+    carved: list[Vec3] = []
+
+    if depth > 0:
+        for layer in range(1, depth + 1):
+            inset = (layer - 1) if stepped else 0
+            inset_u = min(inset, (width - 1) // 2)
+            inset_v = min(inset, (height - 1) // 2)
+            for v in range(inset_v, height - inset_v):
+                for u in range(inset_u, width - inset_u):
+                    pos = _to_world(u, v, layer)
+                    volume.set(pos, state, source_id=source_id)
+                    placed.append(pos)
+        return PrimitiveResult(
+            source_id=source_id,
+            placed_cells=tuple(placed),
+            carved_cells=(),
+        )
+
+    # depth < 0: 壁内彫込み + 任意自動背面裏打ち
+    abs_d = -depth
+    carved_local: set[tuple[int, int, int]] = set()
+    for layer in range(abs_d):
+        w = -layer
+        inset = layer if stepped else 0
+        inset_u = min(inset, (width - 1) // 2)
+        inset_v = min(inset, (height - 1) // 2)
+        for v in range(inset_v, height - inset_v):
+            for u in range(inset_u, width - inset_u):
+                carved_local.add((u, v, w))
+
+    for u, v, w in sorted(carved_local, key=lambda c: (c[2], c[1], c[0])):
+        pos = _to_world(u, v, w)
+        volume.set(pos, _AIR, source_id=source_id)
+        carved.append(pos)
+
+    if auto_backing:
+        backing_local: set[tuple[int, int, int]] = set()
+        for u, v, w in carved_local:
+            for du in (-1, 0, 1):
+                for dv in (-1, 0, 1):
+                    for dw in (-1, 0):
+                        if du == 0 and dv == 0 and dw == 0:
+                            continue
+                        nu, nv, nw = u + du, v + dv, w + dw
+                        if nw <= 0 and (nu, nv, nw) not in carved_local:
+                            backing_local.add((nu, nv, nw))
+        for u, v, w in sorted(backing_local, key=lambda c: (c[2], c[1], c[0])):
+            pos = _to_world(u, v, w)
+            if not _is_full_opaque_cell(volume, pos):
+                volume.set(pos, back_state, source_id=source_id)
+                placed.append(pos)
+
+    return PrimitiveResult(
+        source_id=source_id,
+        placed_cells=tuple(placed),
+        carved_cells=tuple(carved),
+    )
+
+
+_SECTION_ROTATION_TRANSFORMS: dict[str, Transform] = {
+    "east": Transform.identity(),
+    "south": Transform.rotation(90, Vec3(0, 0, 0)),
+    "west": Transform.rotation(180, Vec3(0, 0, 0)),
+    "north": Transform.rotation(270, Vec3(0, 0, 0)),
+}
+
+
+def _orient_section_state(state: BlockState, seg_dir: str) -> BlockState:
+    """基準進行方向 ``east`` で記述された断面ブロック状態を既存 ``Transform.apply_state`` で回転する。"""
+    return _SECTION_ROTATION_TRANSFORMS[seg_dir].apply_state(state)
+
+
+def extrude_profile_section(
+    volume: Volume,
+    section_cells: Sequence[tuple[int, int] | tuple[int, int, BlockState | str]],
+    *,
+    origin: Vec3 | None = None,
+    direction: str = "east",
+    length: int | None = None,
+    path: Sequence[Vec3] | None = None,
+    block: BlockState | str = "minecraft:stone_bricks",
+    corner_mode: str = "miter",
+    closed_loop: bool = False,
+    source_id: str = "primitive.section_extrusion",
+) -> PrimitiveResult:
+    """2D 断面セル列 ``(s, v[, block])`` を指定軸または直交折れ線パスに沿って押し出す。
+
+    - ``s``: パス進行方向に対する右方向（``_CW[dir]``）オフセット
+    - ``v``: 鉛直 ``+Y`` オフセット
+    - ``corner_mode="miter"``: 90度折れ曲がりコーナーで外角の自動連続充填・内角の重複トリミングを行う。
+    """
+    if not section_cells:
+        raise WorldForgeError("section_cells は 1 セル以上が必要です")
+    if corner_mode not in ("miter", "none"):
+        raise WorldForgeError(f"corner_mode は miter / none のいずれかが必要です: {corner_mode!r}")
+
+    default_state = _to_block_state(block)
+    parsed_section: list[tuple[int, int, BlockState]] = []
+    for item in section_cells:
+        if len(item) == 2:
+            s_off, v_off = item
+            parsed_section.append((int(s_off), int(v_off), default_state))
+        elif len(item) == 3:
+            s_off, v_off, cell_blk = item
+            parsed_section.append((int(s_off), int(v_off), _to_block_state(cell_blk)))
+        else:
+            raise WorldForgeError(f"section_cells の要素は (s, v) または (s, v, block) が必要です: {item!r}")
+
+    # パス頂点列を正規化
+    if path is not None:
+        if origin is not None or length is not None:
+            raise WorldForgeError("path と origin/length は同時に指定できません")
+        if len(path) < 2:
+            raise WorldForgeError("path には 2 点以上が必要です")
+        pts = list(path)
+        if closed_loop and pts[-1] != pts[0]:
+            pts.append(pts[0])
+    else:
+        if origin is None or length is None:
+            raise WorldForgeError("path 未指定時は origin と length の双方が必要です")
+        if direction not in HORIZONTAL:
+            raise WorldForgeError(f"direction は north/south/east/west のいずれかが必要です: {direction!r}")
+        if length < 1:
+            raise WorldForgeError(f"length は 1 以上が必要です: {length}")
+        if length == 1:
+            # 単一スライス配置
+            r_vec = DIRECTIONS[_CW[direction]]
+            placed_single: dict[Vec3, BlockState] = {}
+            for s_off, v_off, st in parsed_section:
+                pos = origin + (r_vec * s_off) + Vec3(0, v_off, 0)
+                placed_single[pos] = _orient_section_state(st, direction)
+            ordered = tuple(sorted(placed_single.keys(), key=lambda p: (p.y, p.z, p.x)))
+            for pos in ordered:
+                volume.set(pos, placed_single[pos], source_id=source_id)
+            return PrimitiveResult(source_id=source_id, placed_cells=ordered, carved_cells=(), end_pos=origin)
+        pts = [origin, origin + DIRECTIONS[direction] * (length - 1)]
+
+    # 頂点列 -> 水平直交セグメント列へ圧縮正規化
+    segments: list[tuple[Vec3, Vec3, str, int]] = []
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        if p0 == p1:
+            continue
+        dx, dy, dz = p1.x - p0.x, p1.y - p0.y, p1.z - p0.z
+        if dy != 0 or ((dx != 0) and (dz != 0)):
+            raise WorldForgeError(f"path の各区間は水平直交である必要があります: {p0} -> {p1}")
+        seg_len = abs(dx) + abs(dz)
+        unit = Vec3(dx // seg_len, 0, dz // seg_len)
+        seg_dir = _vec_to_direction(unit)
+        if segments and segments[-1][2] == seg_dir:
+            prev_p0, _, _, prev_len = segments[-1]
+            segments[-1] = (prev_p0, p1, seg_dir, prev_len + seg_len)
+        else:
+            segments.append((p0, p1, seg_dir, seg_len))
+
+    if not segments:
+        raise WorldForgeError("有効な押し出し区間がありません")
+
+    n_seg = len(segments)
+    placed_map: dict[Vec3, BlockState] = {}
+
+    for idx, (p0, _p1, seg_dir, seg_len) in enumerate(segments):
+        d_vec = DIRECTIONS[seg_dir]
+        r_vec = DIRECTIONS[_CW[seg_dir]]
+
+        prev_dir: str | None = None
+        if idx > 0:
+            prev_dir = segments[idx - 1][2]
+        elif closed_loop and n_seg >= 2:
+            prev_dir = segments[-1][2]
+
+        next_dir: str | None = None
+        if idx + 1 < n_seg:
+            next_dir = segments[idx + 1][2]
+        elif closed_loop and n_seg >= 2:
+            next_dir = segments[0][2]
+
+        for s_off, v_off, raw_state in parsed_section:
+            t_start = 0
+            t_end = seg_len
+            if corner_mode == "miter":
+                if prev_dir is not None and prev_dir != seg_dir:
+                    r_prev = DIRECTIONS[_CW[prev_dir]]
+                    dot_prev = r_prev.x * d_vec.x + r_prev.z * d_vec.z
+                    t_start = s_off * dot_prev
+                if next_dir is not None and next_dir != seg_dir:
+                    r_next = DIRECTIONS[_CW[next_dir]]
+                    dot_next = r_next.x * d_vec.x + r_next.z * d_vec.z
+                    t_end = seg_len + s_off * dot_next
+
+            if t_start > t_end:
+                continue
+            cell_state = _orient_section_state(raw_state, seg_dir)
+            for t in range(t_start, t_end + 1):
+                pos = p0 + (d_vec * t) + (r_vec * s_off) + Vec3(0, v_off, 0)
+                placed_map[pos] = cell_state
+
+    placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    for pos in placed_cells:
+        volume.set(pos, placed_map[pos], source_id=source_id)
+
+    return PrimitiveResult(
+        source_id=source_id,
+        placed_cells=placed_cells,
+        carved_cells=(),
+        end_pos=segments[-1][1],
+    )
