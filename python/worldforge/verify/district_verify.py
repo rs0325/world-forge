@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
+from worldforge.blockdata.index import representative_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import (
     BlockPhysicalShape,
@@ -22,6 +24,7 @@ from worldforge.contracts.types import (
     ViolationReport,
 )
 from worldforge.ir.district import CompiledDistrictBuilding, DistrictCompileResult
+from worldforge.ir.palette_resolver import validate_layer_group_mixing
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.verify.clearance import detect_clearance_intrusions
@@ -43,6 +46,9 @@ from worldforge.verify.semantic import (
 )
 from worldforge.verify.traversal import verify_traversal
 
+if TYPE_CHECKING:
+    from worldforge.ir.site_fusion import SiteFusionResult
+
 _DISTRICT_CODE_ORDER: dict[str, int] = {
     "BUILDING_OVERLAP": 0,
     "SETBACK_VIOLATION": 1,
@@ -54,6 +60,95 @@ _DISTRICT_CODE_ORDER: dict[str, int] = {
     "FORBIDDEN_BLOCK_POLICY": 7,
     "VANILLA_SURVIVAL_VIOLATION": 8,
 }
+
+
+def _palette_error(building: CompiledDistrictBuilding, code: str, message: str) -> ViolationItem:
+    return ViolationItem(
+        violation_id=f"{building.plot_id}_{code}", badge="V", code=code, severity="error",
+        source_id=building.source_id_prefix, bounds=building.envelope_bounds,
+        cells=(building.entry_anchor,), message=f"区画 {building.plot_id}: {message}",
+    )
+
+
+def detect_district_hierarchy(buildings: tuple[CompiledDistrictBuilding, ...]) -> list[ViolationItem]:
+    """主棟・背景棟の密度、規模、基礎と屋根の共通軸を確認する。"""
+    errors = []
+    ranked = [b for b in buildings if b.hierarchy_role != "standard"]
+    largest_background = max(
+        (len(b.occupied_cells) for b in ranked if b.hierarchy_role == "background"), default=0,
+    )
+    for b in ranked:
+        low, high = (0.75, 0.90) if b.hierarchy_role == "landmark" else (0.25, 0.45)
+        if b.decoration_density is None or not low <= b.decoration_density <= high:
+            errors.append(_palette_error(b, "DISTRICT_HIERARCHY", "装飾密度が階層の範囲外です"))
+        if any(
+            b.applied_roles.get(k) != ranked[0].applied_roles.get(k)
+            for k in ("foundation", "roof", "roof_stairs")
+        ):
+            errors.append(_palette_error(b, "DISTRICT_PALETTE_AXIS", "基礎または屋根が街区の共通材から外れています"))
+        if b.hierarchy_role == "landmark" and len(b.occupied_cells) <= largest_background:
+            errors.append(_palette_error(b, "DISTRICT_HIERARCHY", "主棟の占有規模が背景棟以下です"))
+    return errors
+
+
+def detect_environment_disharmony(result: SiteFusionResult) -> list[ViolationItem]:
+    """現地石材、外壁と屋根の明度差、設計層と施工後の各混色層を検査する。"""
+    env = result.environment
+    harmony = result.harmonized_palette
+    if env is None or harmony is None:
+        return []
+    errors = []
+    index = representative_block_index()
+    first = result.buildings[0].building
+    masonry = env.local_masonry
+    if result.road_palette["road_curb"] != masonry or any(
+        (state := result.volume.get(p)) is None or state.id != masonry
+        for seg in result.road_network.segments for p in seg.curb_cells
+    ):
+        errors.append(_palette_error(first, "TERRAIN_PALETTE_MISMATCH", "道路縁石と現地の岩種が一致しません"))
+
+    resolved = harmony.resolved
+    for slot in (resolved.foundation, resolved.wall, resolved.floor, resolved.roof):
+        if not validate_layer_group_mixing(slot.all_layer_blocks, index).compatible:
+            errors.append(_palette_error(first, "DISTRICT_LAYER_MIXING", f"{slot.slot} に混色不可の材質があります"))
+
+    for rec in result.buildings:
+        b = rec.building
+        roles = b.applied_roles
+        wall = index.get(roles["wall"])
+        roof = index.get(roles["roof_stairs"])
+        wall_lab = wall.face_oklab.get("side") if wall else None
+        roof_lab = roof.face_oklab.get("side") if roof else None
+        if (
+            roles["foundation"] != masonry or not wall_lab or not roof_lab
+            or not 0.10 <= abs(wall_lab[0] - roof_lab[0]) <= 0.60
+        ):
+            errors.append(_palette_error(b, "TERRAIN_PALETTE_MISMATCH", "基礎の岩種または外壁と屋根の明度差が不適切です"))
+
+        layers = {name: {roles[name]} for name in ("foundation", "wall", "floor", "roof")}
+        for pos in b.occupied_cells:
+            attrs = rec.building_volume.attributes(pos)
+            role = attrs.role
+            state = result.volume.get(pos)
+            if state is None:
+                continue
+            # 平棟の屋根面 (ridge_flat) も roof_ridge_beam を使うため、実際の梁だけを除く。
+            if attrs.element in ("ridge_beam", "dormer_ridge") or (
+                role == "roof" and state.id == roles.get("roof_ridge_beam")
+                and (rec.building_volume.source_id_at(pos) or "").endswith(".ridge")
+            ):
+                continue
+            if role and (role.startswith("roof_") or role == "bargeboard"):
+                role = "roof"
+            elif role == "gable_wall":
+                role = "wall"
+            if role in layers:
+                material = index.get(state.id)
+                layers[role].add(material.family_variants.get("full", state.id) if material else state.id)
+        for role, blocks in layers.items():
+            if not validate_layer_group_mixing(sorted(blocks), index).compatible:
+                errors.append(_palette_error(b, "DISTRICT_LAYER_MIXING", f"{role} の混色が不適合です: {sorted(blocks)}"))
+    return errors
 
 
 def _aabb_intersects_3d(a: AABB, b: AABB) -> bool:
@@ -274,6 +369,7 @@ def verify_district(
     occupied_positions = set(cells[0].keys())
 
     raw_violations: list[ViolationItem] = []
+    raw_violations.extend(detect_district_hierarchy(result.buildings))
 
     # 1. 棟間重複・軒先干渉 & 最小セットバック
     raw_violations.extend(

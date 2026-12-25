@@ -16,11 +16,12 @@ import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from zlib import crc32
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import OPPOSITE_FACE, BlockPhysicalShape
-from worldforge.ir.auto_state import AutoStateLinker, AutoStateResult
-from worldforge.ir.compiler import compile_authoring_ir
+from worldforge.ir.auto_state import AutoStateLinker, AutoStateResult, filter_locked_stair_positions
+from worldforge.ir.compiler import _building_outline, compile_authoring_ir
 from worldforge.ir.compound_roof import (
     AxisKind,
     CardinalFace,
@@ -31,8 +32,21 @@ from worldforge.ir.compound_roof import (
     compile_compound_roof,
     wing_footprint,
 )
+from worldforge.ir.decoration import (
+    apply_building_decorations,
+    evaluate_building_decoration,
+    resolve_building_decoration_profile,
+)
+from worldforge.ir.palette_resolver import PaletteIntent
 from worldforge.ir.parts import resolve_role_block
-from worldforge.ir.schema import ClearanceReservation, CompileResult
+from worldforge.ir.schema import (
+    ClearanceReservation,
+    CompileResult,
+    NormalizedBuilding,
+    NormalizedRoof,
+    NormalizedStory,
+    load_parts_catalog,
+)
 from worldforge.ir.vertical_support import supported_climbers
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -43,6 +57,7 @@ from worldforge.storage.volume import BlockVolume, CellAttributes
 StreetKind = Literal["avenue", "side_street", "alley"]
 BuildingKind = Literal["authoring_ir", "compound_roof"]
 VerticalAccessKind = Literal["ladder", "scaffolding"]
+HierarchyRole = Literal["landmark", "standard", "background"]
 
 _AIR = BlockState.parse("minecraft:air")
 
@@ -83,6 +98,13 @@ DEFAULT_DISTRICT_PALETTE: dict[str, str] = {
 
 _BUILDING_PALETTE_KEYS: frozenset[str] = frozenset(
     {
+        "roof",
+        "roof_slab",
+        "trim",
+        "trim_slab",
+        "accent",
+        "door_frame",
+        "door_hood",
         "foundation",
         "floor",
         "pillar",
@@ -260,10 +282,14 @@ class PlotSpec:
     building: DistrictBuildingSpec
     base_y: int | None = None
     facing: CardinalFace = "south"
+    hierarchy_role: HierarchyRole = "standard"
+    variation_seed: int | None = None
 
     def __post_init__(self) -> None:
         if not self.plot_id:
             raise WorldForgeError("PlotSpec.plot_id は空でない文字列である必要があります")
+        if self.hierarchy_role not in ("landmark", "standard", "background"):
+            raise WorldForgeError(f"区画の階層が不正です: {self.hierarchy_role!r}")
         if self.size[0] < 3 or self.size[1] < 3:
             raise WorldForgeError(f"PlotSpec.size は 3x3 以上である必要があります: {self.size}")
         if self.facing not in ("north", "south", "east", "west"):
@@ -304,6 +330,10 @@ class CompiledDistrictBuilding:
     structural_source_ids: frozenset[str]
     clearances: tuple[ClearanceReservation, ...]
     applied_roles: Mapping[str, str]
+    hierarchy_role: HierarchyRole = "standard"
+    decoration_density: float | None = None
+    normalized_ir: dict[str, Any] | None = None
+    locked_stair_positions: frozenset[Vec3] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +354,7 @@ class DistrictCompileResult:
     lantern_positions: tuple[Vec3, ...]
     source_ids: frozenset[str]
     auto_state_result: AutoStateResult
+    locked_stairs_by_plot: Mapping[str, frozenset[Vec3]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -487,11 +518,13 @@ def _apply_vertical_access(
     prefix: str,
     roles: Mapping[str, str],
     physical_shapes: Mapping[str, BlockPhysicalShape],
-) -> list[Vec3]:
-    """棟ボリュームへはしご / 足場シャフトを配置し、上端の到達ターゲット座標を返す。"""
+    locked_stairs: frozenset[Vec3] = frozenset(),
+) -> tuple[list[Vec3], frozenset[Vec3]]:
+    """垂直設備を施工し、上端の到達目標と上書きされなかった彫刻階段を返す。"""
     wall_block = resolve_role_block(roles, "wall", "minecraft:oak_planks")
     extra_targets: list[Vec3] = []
     shafts: set[Vec3] = set()
+    overwritten: set[Vec3] = set()
 
     for idx, va in enumerate(access_specs, start=1):
         ax = plot_origin[0] + va.position[0] if va.relative else va.position[0]
@@ -516,6 +549,7 @@ def _apply_vertical_access(
                 back_pos = pos + back_delta
                 back_st = volume.get(back_pos)
                 if back_st is None or back_st.id == "minecraft:air":
+                    overwritten.add(back_pos)
                     volume.set(
                         back_pos,
                         wall_block,
@@ -540,6 +574,7 @@ def _apply_vertical_access(
             existing_sid = volume.source_id_at(head_pos) or ""
             if existing is not None and existing.id != "minecraft:air" and "roof" not in existing_sid:
                 volume.set(head_pos, _AIR, source_id=f"{sid}.headroom")
+                overwritten.add(head_pos)
 
         if va.upper_target_offset is not None:
             dx, dy, dz = va.upper_target_offset
@@ -553,16 +588,76 @@ def _apply_vertical_access(
         )
         if unsupported:
             raise WorldForgeError(f"はしご・足場の支持がありません: {next(iter(unsupported))}")
-    return extra_targets
+    return extra_targets, filter_locked_stair_positions(volume, locked_stairs.difference(shafts, overwritten))
 
 
 def _building_roles_from_palette(
     palette: Mapping[str, str],
-    overrides: Mapping[str, str],
+    plot: PlotSpec,
     enforce_palette: bool,
 ) -> dict[str, str]:
     roles = {k: v for k, v in palette.items() if k in _BUILDING_PALETTE_KEYS}
+    overrides = plot.building.role_overrides
+    if plot.hierarchy_role == "landmark":
+        roles.update(
+            trim="minecraft:polished_blackstone_bricks",
+            trim_stairs="minecraft:polished_blackstone_brick_stairs",
+            trim_slab="minecraft:polished_blackstone_brick_slab",
+            corbel_stairs="minecraft:polished_blackstone_brick_stairs",
+            capital_stairs="minecraft:polished_blackstone_brick_stairs",
+            accent="minecraft:dark_oak_planks",
+        )
     return {**overrides, **roles} if enforce_palette else {**roles, **overrides}
+
+
+def _variation_seed(plot: PlotSpec) -> int:
+    return plot.variation_seed if plot.variation_seed is not None else crc32(plot.plot_id.encode())
+
+
+def _decoration_density(plot: PlotSpec) -> float | None:
+    seed = _variation_seed(plot)
+    if plot.hierarchy_role == "landmark":
+        return (75 + seed % 16) / 100
+    if plot.hierarchy_role == "background":
+        return (25 + seed % 21) / 100
+    return None
+
+
+def _vary_background(building: dict[str, Any], seed: int, style: str) -> None:
+    """既存の開口同士を干渉させず、単独の窓と空いた壁面の持送りに個体差を付ける。"""
+    catalog = load_parts_catalog()
+    roof = building.get("roof")
+    if roof is None:
+        roof = dict(catalog["styles"].get(style, {}).get("defaultRoof", {}))
+        building["roof"] = roof
+    if roof:
+        roof["pitch"] = ("standard", "shallow", "steep")[seed % 3]
+    w, d = building["size"]
+    spans = {"east": d, "west": d, "north": w, "south": w}
+    for i, story in enumerate(building["stories"]):
+        if story.get("ops") or building.get("ops"):
+            continue
+        parts = story.setdefault("parts", [])
+        for part in parts:
+            host = part.get("host")
+            kind = part.get("type", "")
+            if host not in spans or not kind.endswith("_window") or "u" not in part:
+                continue
+            if sum(p.get("host") == host for p in parts) != 1:
+                continue
+            span = spans[host]
+            width = (part.get("size") or catalog["parts"][kind]["defaultSize"])[0]
+            if span >= width + 4:
+                part["u"] = 2 + seed % (span - width - 3)
+        if i != 0:
+            continue
+        free = [face for face in spans if all(p.get("host") != face for p in parts)]
+        if free:
+            face = free[seed % len(free)]
+            parts.append({
+                "type": "joint.beam_corbel", "host": face,
+                "u": 1 + seed % (spans[face] - 2), "v": story.get("height", 4) - 2,
+            })
 
 
 def prepare_plot_authoring_ir(
@@ -571,12 +666,22 @@ def prepare_plot_authoring_ir(
     base_y: int,
     palette: Mapping[str, str],
     enforce_palette: bool,
+    palette_intent: PaletteIntent | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """区画用 Authoring IR へ座標・向き・共通パレットを注入して正規化前辞書と適用ロールを返す。"""
     spec = plot.building
     assert spec.authoring_ir is not None
     ir_copy = copy.deepcopy(dict(spec.authoring_ir))
-    palette_roles = _building_roles_from_palette(palette, spec.role_overrides, enforce_palette)
+    palette_roles = _building_roles_from_palette(palette, plot, enforce_palette)
+    seed = _variation_seed(plot)
+    density = _decoration_density(plot)
+    if palette_intent is not None:
+        ir_copy["palette"] = palette_intent.to_dict()
+    if density is not None:
+        ir_copy["decorationDensity"] = density
+        ir_copy["weathering"] = {
+            "age": 0.35, "cracks": {"amount": 0.25}, **(ir_copy.get("weathering") or {}), "seed": seed,
+        }
 
     existing_top_roles = (
         dict(ir_copy.get("roles", {})) if isinstance(ir_copy.get("roles"), Mapping) else {}
@@ -599,6 +704,12 @@ def prepare_plot_authoring_ir(
         b.setdefault("origin", [plot.origin[0], plot.origin[1]])
         b.setdefault("baseY", base_y)
         b.setdefault("facing", plot.facing)
+        if palette_intent is not None and enforce_palette:
+            b.pop("palette", None)
+        if density is not None:
+            b["decorationDensity"] = density
+        if plot.hierarchy_role == "background":
+            _vary_background(b, seed, ir_copy.get("style", "medieval_cottage"))
         if enforce_palette:
             for scope in (b, *b.get("stories", ()), b.get("roof")):
                 if scope:
@@ -614,20 +725,21 @@ def finalize_compiled_authoring_plot(
     *,
     base_y: int,
     prefix: str,
-    applied_roles: Mapping[str, str],
     physical_shapes: Mapping[str, BlockPhysicalShape],
     fallback_entry_anchor: Vec3 | None = None,
 ) -> tuple[BlockVolume, CompiledDistrictBuilding]:
     """コンパイル済み Authoring IR 棟へ垂直移動・階層 ``sourceId``・メタデータを確定付与する。"""
     spec = plot.building
-    va_targets = _apply_vertical_access(
+    building = compiled.normalized_ir.buildings[0]
+    va_targets, locks = _apply_vertical_access(
         compiled.volume,
         spec.vertical_access,
         plot_origin=plot.origin,
         base_y=base_y,
         prefix=prefix,
-        roles=applied_roles,
+        roles=building.roles,
         physical_shapes=physical_shapes,
+        locked_stairs=compiled.locked_stair_positions,
     )
 
     remapped_vol = BlockVolume()
@@ -704,7 +816,11 @@ def finalize_compiled_authoring_plot(
         all_targets=tuple(all_targets_list),
         structural_source_ids=remapped_structural,
         clearances=remapped_clearances,
-        applied_roles=dict(applied_roles),
+        applied_roles=dict(building.roles),
+        hierarchy_role=plot.hierarchy_role,
+        decoration_density=building.decoration_density,
+        normalized_ir=compiled.normalized_ir.to_dict(),
+        locked_stair_positions=locks,
     )
     return remapped_vol, meta
 
@@ -717,12 +833,14 @@ def _compile_authoring_plot(
     palette: Mapping[str, str],
     enforce_palette: bool,
     physical_shapes: Mapping[str, BlockPhysicalShape],
+    palette_intent: PaletteIntent | None = None,
 ) -> tuple[BlockVolume, CompiledDistrictBuilding]:
-    ir_copy, palette_roles = prepare_plot_authoring_ir(
+    ir_copy, _ = prepare_plot_authoring_ir(
         plot,
         base_y=base_y,
         palette=palette,
         enforce_palette=enforce_palette,
+        palette_intent=palette_intent,
     )
     compiled = compile_authoring_ir(
         ir_copy,
@@ -734,7 +852,6 @@ def _compile_authoring_plot(
         plot,
         base_y=base_y,
         prefix=prefix,
-        applied_roles=palette_roles,
         physical_shapes=physical_shapes,
     )
 
@@ -751,7 +868,7 @@ def _compile_compound_plot(
     spec = plot.building
     cfg = spec.compound
     assert cfg is not None
-    roles = _building_roles_from_palette(palette, spec.role_overrides, enforce_palette)
+    roles = _building_roles_from_palette(palette, plot, enforce_palette)
 
     ox, oz = plot.origin
     shifted_wings = tuple(
@@ -945,6 +1062,10 @@ def _compile_compound_plot(
     # WF-22 複合屋根を展開
     roof_spec = CompoundRoofSpec(
         roof_type=cfg.roof_type,
+        pitch=(
+            ("standard", "shallow", "steep")[_variation_seed(plot) % 3]
+            if plot.hierarchy_role == "background" else "standard"
+        ),
         wings=shifted_wings,
         base_y=base_y + total_wall_height + 1,
         overhang=cfg.overhang,
@@ -976,8 +1097,48 @@ def _compile_compound_plot(
                         source_id=sid_pillar,
                     )
 
-    # 垂直移動シャフト（はしご / 足場）の適用
-    va_targets = _apply_vertical_access(
+    entry_anchor = spec.entry_anchor_override or Vec3(dx, base_y + 1, dz)
+    clearances = (*door_clearances, *roof_res.clearances)
+    density = _decoration_density(plot)
+    locked_stairs: set[Vec3] = set()
+    if density is not None and spec.target_stage == "props_weathering":
+        # 翼の実輪郭と各階の高さを通常棟と同じ装飾処理に渡す。
+        building = NormalizedBuilding(
+            id=spec.building_id,
+            source_id=prefix,
+            origin=(min_x, min_z),
+            base_y=base_y,
+            size=(max_x - min_x + 1, max_z - min_z + 1),
+            facing=cfg.door_face,
+            entry_anchor=entry_anchor,
+            roles=roles,
+            stories=tuple(
+                NormalizedStory(
+                    id=f"s{i + 1}", source_id=f"{prefix}.s{i + 1}",
+                    base_y=base_y + i * cfg.wall_height, height=cfg.wall_height, roles=roles,
+                )
+                for i in range(cfg.stories)
+            ),
+            roof=NormalizedRoof(
+                source_id=roof_spec.source_id, roof_type=cfg.roof_type, axis=cfg.axis,
+                overhang=cfg.overhang, backing=cfg.backing, base_y=roof_spec.base_y,
+                roles=roles, pitch=roof_spec.pitch,
+                wings=tuple(
+                    {"x0": w.x0, "z0": w.z0, "width": w.width, "depth": w.depth}
+                    for w in shifted_wings
+                ),
+            ),
+            decoration_density=density,
+        )
+        style = "irimoya_manor" if cfg.roof_type == "irimoya" else "compound_cottage"
+        profile = resolve_building_decoration_profile(style)
+        apply_building_decorations(
+            vol, building, _building_outline(building),
+            evaluate_building_decoration(profile, density), clearances,
+            locked_stairs_out=locked_stairs,
+        )
+
+    va_targets, locks = _apply_vertical_access(
         vol,
         spec.vertical_access,
         plot_origin=plot.origin,
@@ -985,6 +1146,7 @@ def _compile_compound_plot(
         prefix=prefix,
         roles=roles,
         physical_shapes=physical_shapes,
+        locked_stairs=frozenset(locked_stairs),
     )
 
     occupied = frozenset(pos for pos, st in vol if st.id != "minecraft:air")
@@ -993,7 +1155,6 @@ def _compile_compound_plot(
     footprint_bounds = AABB.from_points(Vec3(x, base_y, z) for x, z in wall_mask)
     assert footprint_bounds is not None
 
-    entry_anchor = spec.entry_anchor_override or Vec3(dx, base_y + 1, dz)
     interior_entry_target = Vec3(dx, base_y + 1, dz) + in_dir
 
     upper_targets: list[Vec3] = []
@@ -1031,8 +1192,11 @@ def _compile_compound_plot(
         upper_targets=tuple(upper_targets),
         all_targets=tuple(all_targets_list),
         structural_source_ids=frozenset(),
-        clearances=(*door_clearances, *roof_res.clearances),
+        clearances=clearances,
         applied_roles=roles,
+        hierarchy_role=plot.hierarchy_role,
+        decoration_density=density,
+        locked_stair_positions=locks,
     )
     return vol, meta
 
@@ -1357,7 +1521,10 @@ def compile_district(
 
     # 7. 全出力へ扉整合＋AutoStateLinker を適用（sourceId・CellAttributes 完全保持）
     _sync_door_pairs(volume)
-    auto_state_result = AutoStateLinker(runtime_shapes=physical_shapes).apply(volume)
+    locks = {b.plot_id: b.locked_stair_positions for b in compiled_buildings}
+    auto_state_result = AutoStateLinker(runtime_shapes=physical_shapes).apply(
+        volume, locked_positions=frozenset().union(*locks.values())
+    )
 
     # 8. 街区道路起点（road_origin）を決定
     if spec.road_origin is not None:
@@ -1394,4 +1561,5 @@ def compile_district(
         lantern_positions=tuple(lantern_positions),
         source_ids=source_ids,
         auto_state_result=auto_state_result,
+        locked_stairs_by_plot=locks,
     )

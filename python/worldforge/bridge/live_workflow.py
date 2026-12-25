@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import tempfile
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +39,10 @@ from worldforge.contracts.types import BlockPhysicalShape, ViolationReport
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
 from worldforge.ir.district import (
-    DEFAULT_DISTRICT_PALETTE,
-    CompiledDistrictBuilding,
     PlotSpec,
+    _apply_vertical_access,
     _sync_door_pairs,
     finalize_compiled_authoring_plot,
-    prepare_plot_authoring_ir,
 )
 from worldforge.ir.grading import (
     GradingResult,
@@ -408,6 +406,7 @@ class LiveFusionWorkflow:
         max_natural_step: int,
         allow_vertical_movement: bool,
         verify_all_stages: bool,
+        plot: PlotSpec,
         rec: FusedBuildingRecord,
         fusion_result: SiteFusionResult,
     ) -> ViolationReport:
@@ -422,6 +421,13 @@ class LiveFusionWorkflow:
                 target_stage=st,
                 catalog=self.service._catalog,
             )
+            if STAGE_INDEX[st] >= STAGE_INDEX["structural_frame"] and plot.building.vertical_access:
+                _apply_vertical_access(
+                    compiled.volume, plot.building.vertical_access,
+                    plot_origin=plot.origin, base_y=grading_result.building_base_y,
+                    prefix=rec.building.source_id_prefix, roles=compiled.normalized_ir.buildings[0].roles,
+                    physical_shapes=self._physical_shapes,
+                )
             rep = self.verification_engine.verify(
                 compiled.volume,
                 build_id=build_id,
@@ -462,6 +468,8 @@ class LiveFusionWorkflow:
         palette: Mapping[str, str] | None = None,
         road_palette: Mapping[str, str] | None = None,
         enforce_palette: bool = True,
+        harmonize_palette: bool = False,
+        theme: str | None = None,
         road_width: int = 3,
         road_clearance_height: int = 4,
         lantern_spacing: int = 8,
@@ -482,6 +490,8 @@ class LiveFusionWorkflow:
             palette=dict(palette) if palette is not None else {},
             road_palette=dict(road_palette) if road_palette is not None else {},
             enforce_palette=enforce_palette,
+            harmonize_palette=harmonize_palette,
+            theme=theme,
             road_width=road_width,
             road_clearance_height=road_clearance_height,
             lantern_spacing=lantern_spacing,
@@ -501,19 +511,14 @@ class LiveFusionWorkflow:
             physical_shapes=self._physical_shapes,
         )
 
-        effective_palette = {**DEFAULT_DISTRICT_PALETTE, **dict(spec.palette)}
         stage_reports: dict[str, ViolationReport] = {}
         authoring_build_ids: dict[str, str] = {}
 
         for placement, rec in zip(spec.placements, fusion_result.buildings, strict=True):
             plot = placement.plot
             if plot.building.kind == "authoring_ir":
-                prepared_ir, _roles = prepare_plot_authoring_ir(
-                    plot,
-                    base_y=rec.grading.building_base_y,
-                    palette=effective_palette,
-                    enforce_palette=spec.enforce_palette,
-                )
+                prepared_ir = rec.building.normalized_ir
+                assert prepared_ir is not None
                 svc_build_id = f"{fusion_id}__{plot.plot_id}"
                 existing = self.service.state_store.load(svc_build_id)
                 grading_ctx = serialize_grading_context(
@@ -542,6 +547,7 @@ class LiveFusionWorkflow:
                     max_natural_step=max_natural_step,
                     allow_vertical_movement=allow_vertical_movement,
                     verify_all_stages=verify_all_stages,
+                    plot=plot,
                     rec=rec,
                     fusion_result=fusion_result,
                 )
@@ -739,7 +745,6 @@ class LiveFusionWorkflow:
             plot,
             base_y=base_y,
             prefix=prefix,
-            applied_roles=rec.building.applied_roles,
             physical_shapes=self._physical_shapes,
             fallback_entry_anchor=rec.building.entry_anchor,
         )
@@ -753,54 +758,19 @@ class LiveFusionWorkflow:
             updated_vol.set(pos, state, new_b_vol.attributes(pos), source_id=new_b_vol.source_id_at(pos))
 
         _sync_door_pairs(updated_vol)
-        auto_state_result = AutoStateLinker(runtime_shapes=self._physical_shapes).apply(updated_vol)
+        locks = dict(plan.fusion_result.locked_stairs_by_plot)
+        locks[plot_id] = updated_meta.locked_stair_positions
+        auto_state_result = AutoStateLinker(runtime_shapes=self._physical_shapes).apply(
+            updated_vol, locked_positions=frozenset().union(*locks.values())
+        )
         _restore_untouched_existing_block_entities(updated_vol, plan.terrain)
 
         updated_buildings: list[FusedBuildingRecord] = []
         updated_all_clearances: list[ClearanceReservation] = []
         for idx, existing_rec in enumerate(plan.fusion_result.buildings):
-            g = existing_rec.grading
-            refreshed_grading = GradingResult(
-                volume=updated_vol,
-                heightmap=g.heightmap,
-                origin_x=g.origin_x,
-                origin_z=g.origin_z,
-                min_y=g.min_y,
-                water_mask=g.water_mask,
-                strategy=g.strategy,
-                pad_y=g.pad_y,
-                footprint_cells=g.footprint_cells,
-                pad_cells=g.pad_cells,
-                foundation_contact_cells=g.foundation_contact_cells,
-                retaining_wall_cells=g.retaining_wall_cells,
-                stilt_cells=g.stilt_cells,
-                vegetation_cells=g.vegetation_cells,
-                modified_bounds=g.modified_bounds,
-                source_ids=g.source_ids,
-                cut_volume=g.cut_volume,
-                fill_volume=g.fill_volume,
-                building_offset_y=g.building_offset_y,
-            )
+            new_rec = replace(existing_rec, grading=replace(existing_rec.grading, volume=updated_vol))
             if idx == rec_idx:
-                new_rec = FusedBuildingRecord(
-                    plot_id=existing_rec.plot_id,
-                    building_id=existing_rec.building_id,
-                    building=updated_meta,
-                    grading=refreshed_grading,
-                    pre_grading_heightmap=existing_rec.pre_grading_heightmap,
-                    approach_goal_xz=existing_rec.approach_goal_xz,
-                    building_volume=new_b_vol,
-                )
-            else:
-                new_rec = FusedBuildingRecord(
-                    plot_id=existing_rec.plot_id,
-                    building_id=existing_rec.building_id,
-                    building=existing_rec.building,
-                    grading=refreshed_grading,
-                    pre_grading_heightmap=existing_rec.pre_grading_heightmap,
-                    approach_goal_xz=existing_rec.approach_goal_xz,
-                    building_volume=existing_rec.building_volume,
-                )
+                new_rec = replace(new_rec, building=updated_meta, building_volume=new_b_vol)
             updated_buildings.append(new_rec)
             updated_all_clearances.extend(new_rec.building.clearances)
 
@@ -809,21 +779,16 @@ class LiveFusionWorkflow:
             for pos, _st in updated_vol
             if (sid := updated_vol.source_id_at(pos)) is not None
         )
-        updated_fusion_result = SiteFusionResult(
-            fusion_id=plan.fusion_result.fusion_id,
+        updated_fusion_result = replace(
+            plan.fusion_result,
             volume=updated_vol,
-            natural_surface=plan.fusion_result.natural_surface,
-            graded_heightmap=plan.fusion_result.graded_heightmap,
             buildings=tuple(updated_buildings),
-            road_network=plan.fusion_result.road_network,
-            road_origin=plan.fusion_result.road_origin,
-            road_clearances=plan.fusion_result.road_clearances,
+            road_network=replace(plan.fusion_result.road_network, volume=updated_vol),
             building_clearances=tuple(updated_all_clearances),
             source_ids=updated_sids,
             auto_state_result=auto_state_result,
+            locked_stairs_by_plot=locks,
         )
-
-        # 累積再検証: Stage 0〜4（Stage 0 造成ゲート込み）＋街区/地形融合到達性
         updated_rec = updated_buildings[rec_idx]
         stage_report = self._verify_authoring_stages(
             patched_compile.normalized_ir.to_dict(),
@@ -835,6 +800,7 @@ class LiveFusionWorkflow:
             max_natural_step=plan.max_natural_step,
             allow_vertical_movement=plan.allow_vertical_movement,
             verify_all_stages=True,
+            plot=plot,
             rec=updated_rec,
             fusion_result=updated_fusion_result,
         )
