@@ -1,0 +1,743 @@
+"""WF-32: 街区×大型地形 融合コンパイラ＆統合検証（M3 Fusion）。
+
+傾斜・河川を含む地形 ``Volume``（``terrain.py`` / ``large_terrain.py`` / 既存ワールド）上に、
+複数棟（単体コテージ・L字多翼複合屋根棟・高床見張り塔など）を WF-31 ``grade_site`` により
+局所勾配に応じた最適方式（``cut_and_fill`` / ``retaining_wall`` / ``stilts`` / ``auto``）で
+造成融合し、造成後の統合標高マップ上で WF-32 ``build_terrain_road_network`` により
+街区道路起点から河川橋・アプローチ階段経由で全棟の ``entryAnchor`` を接続する。
+
+``verify_terrain_district_fusion`` は以下を一括検証する:
+- 全棟に対する WF-31 ``verify_grading``（基礎接地 100%・垂直断崖 0 件・擁壁/束柱正常）
+- 棟間実占有セル重複・最小セットバック・道路頭上クリアランス検証
+- 街区道路起点から橋・アプローチ階段を経由した全棟 ``entryAnchor`` および上階ターゲットへの
+  ``verify_traversal(..., allow_vertical_movement=True)`` 到達率 100% 検証
+- 橋・階段・街灯・建物の接地連結性・擬似浮遊・禁止ブロック・バニラ生存検証
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from worldforge.blockdata.physical import get_default_physical_shape_registry
+from worldforge.contracts.types import (
+    BlockPhysicalShape,
+    ViolationItem,
+    ViolationReport,
+)
+from worldforge.ir.auto_state import AutoStateLinker, AutoStateResult
+from worldforge.ir.compound_roof import RoofWing, wing_footprint
+from worldforge.ir.district import (
+    DEFAULT_DISTRICT_PALETTE,
+    CompiledDistrictBuilding,
+    PlotSpec,
+    _compile_authoring_plot,
+    _compile_compound_plot,
+    _find_exterior_entry_xz,
+    _sync_door_pairs,
+)
+from worldforge.ir.grading import (
+    GradingResult,
+    GradingStrategy,
+    SurfaceHeightmap,
+    extract_surface_heightmap,
+    grade_site,
+    is_structural_solid_block,
+    resolve_footprint_mask,
+)
+from worldforge.ir.schema import ClearanceReservation
+from worldforge.ir.terrain_roads import (
+    DEFAULT_TERRAIN_ROAD_PALETTE,
+    RoadRouteSpec,
+    TerrainRoadNetworkResult,
+    build_terrain_road_network,
+)
+from worldforge.model.block import BlockState
+from worldforge.model.errors import WorldForgeError
+from worldforge.model.vec import AABB, Vec3
+from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
+from worldforge.storage.volume import BlockVolume, Volume
+from worldforge.verify.clearance import detect_clearance_intrusions
+from worldforge.verify.connectivity import detect_ungrounded_components
+from worldforge.verify.contact import (
+    DEFAULT_CONTACT_PIXEL_THRESHOLD,
+    VisualShapeCache,
+    analyze_contacts,
+    detect_edge_or_point_only_contacts,
+    extract_non_air_cells,
+)
+from worldforge.verify.district_verify import detect_building_overlap_and_setback
+from worldforge.verify.engine import (
+    _default_visual_shape_resolver,
+    suggest_camera_for_violation,
+)
+from worldforge.verify.grading_verify import verify_grading
+from worldforge.verify.semantic import (
+    detect_forbidden_blocks,
+    detect_vanilla_survival_violations,
+)
+from worldforge.verify.traversal import verify_traversal
+
+_AIR_NAMES = frozenset({"air", "cave_air", "void_air"})
+
+_FUSION_CODE_ORDER: dict[str, int] = {
+    "UNGROUNDED_FOUNDATION": 0,
+    "ARTIFICIAL_CLIFF_SEAM": 1,
+    "RETAINING_WALL_GAP": 2,
+    "STILT_PIER_UNGROUNDED": 3,
+    "BUILDING_OVERLAP": 4,
+    "SETBACK_VIOLATION": 5,
+    "FUSION_ROAD_CLEARANCE_INTRUSION": 6,
+    "FUSION_ROAD_UNREACHABLE": 7,
+    "UNGROUNDED_COMPONENT": 8,
+    "EDGE_OR_POINT_ONLY_CONTACT": 9,
+    "CLEARANCE_INTRUSION": 10,
+    "FORBIDDEN_BLOCK_POLICY": 11,
+    "VANILLA_SURVIVAL_VIOLATION": 12,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class FusedBuildingPlacement:
+    """地形上へ造成融合配置する単一棟の仕様。"""
+
+    plot: PlotSpec
+    strategy: GradingStrategy = "auto"
+    target_y: int | None = None
+    pad_margin: int = 1
+    max_slope_ratio: int = 1
+    stilt_spacing: int = 4
+    enable_vegetation: bool = True
+    road_width: int = 3
+    road_clearance_height: int = 4
+
+
+@dataclass(frozen=True, slots=True)
+class SiteFusionSpec:
+    """街区×大型地形 融合コンパイル仕様。"""
+
+    fusion_id: str
+    terrain_volume: Volume
+    placements: tuple[FusedBuildingPlacement, ...]
+    road_origin_xz: tuple[int, int] | None = None
+    road_origin_y: int | None = None
+    palette: Mapping[str, str] = field(default_factory=dict)
+    road_palette: Mapping[str, str] = field(default_factory=dict)
+    enforce_palette: bool = True
+    road_width: int = 3
+    road_clearance_height: int = 4
+    lantern_spacing: int = 8
+    seed: int = 0
+    bounds: AABB | None = None
+
+    def __post_init__(self) -> None:
+        if not self.fusion_id:
+            raise WorldForgeError("SiteFusionSpec.fusion_id は空でない文字列である必要があります")
+        if not self.placements:
+            raise WorldForgeError("SiteFusionSpec.placements は 1 棟以上指定する必要があります")
+        if self.road_width < 1:
+            raise WorldForgeError(f"SiteFusionSpec.road_width は 1 以上である必要があります: {self.road_width}")
+        if self.road_clearance_height < 3:
+            raise WorldForgeError(
+                f"SiteFusionSpec.road_clearance_height は 3 以上である必要があります: {self.road_clearance_height}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class FusedBuildingRecord:
+    """造成・配置・道路接続が完了した 1 棟の融合メタデータ。"""
+
+    plot_id: str
+    building_id: str
+    building: CompiledDistrictBuilding
+    grading: GradingResult
+    pre_grading_heightmap: np.ndarray
+    approach_goal_xz: tuple[int, int]
+    building_volume: BlockVolume
+
+
+@dataclass(frozen=True, slots=True)
+class SiteFusionResult:
+    """``compile_terrain_district_fusion`` の統合出力。"""
+
+    fusion_id: str
+    volume: BlockVolume
+    natural_surface: SurfaceHeightmap
+    graded_heightmap: np.ndarray
+    buildings: tuple[FusedBuildingRecord, ...]
+    road_network: TerrainRoadNetworkResult
+    road_origin: Vec3
+    road_clearances: tuple[ClearanceReservation, ...]
+    building_clearances: tuple[ClearanceReservation, ...]
+    source_ids: frozenset[str]
+    auto_state_result: AutoStateResult
+
+
+def _clone_volume(volume: Volume) -> BlockVolume:
+    out = BlockVolume()
+    for pos, state in volume:
+        out.set(pos, state, volume.attributes(pos), source_id=volume.source_id_at(pos))
+    return out
+
+
+def _plot_footprint_cells(plot: PlotSpec) -> frozenset[tuple[int, int]]:
+    """PlotSpec から建物 2D フットプリント XZ 集合を算出する。"""
+    spec = plot.building
+    ox, oz = plot.origin
+    if spec.kind == "compound_roof" and spec.compound is not None:
+        cfg = spec.compound
+        shifted = tuple(
+            RoofWing(
+                x0=(ox + w.x0) if cfg.wings_relative else w.x0,
+                z0=(oz + w.z0) if cfg.wings_relative else w.z0,
+                width=w.width,
+                depth=w.depth,
+                axis=w.axis,
+                overhang=w.overhang,
+                wing_id=w.wing_id,
+            )
+            for w in cfg.wings
+        )
+        return wing_footprint(shifted)
+
+    # authoring_ir: buildings[0].size があればそちらを優先、なければ plot.size
+    w, d = plot.size
+    if spec.authoring_ir is not None:
+        raw_buildings = spec.authoring_ir.get("buildings")
+        if isinstance(raw_buildings, Sequence) and raw_buildings:
+            b0 = raw_buildings[0]
+            if isinstance(b0, Mapping):
+                sz = b0.get("size")
+                if isinstance(sz, Sequence) and len(sz) == 2:
+                    w, d = int(sz[0]), int(sz[1])
+                orig = b0.get("origin")
+                if isinstance(orig, Sequence) and len(orig) == 2:
+                    ox, oz = int(orig[0]), int(orig[1])
+    return resolve_footprint_mask((ox, oz, w, d))
+
+
+def _default_road_origin_xz(
+    surface: SurfaceHeightmap,
+    blocked_xz: frozenset[tuple[int, int]],
+) -> tuple[int, int]:
+    """明示指定がない場合、非水没・非障害物の南西側平坦セルを街区道路起点に選ぶ。"""
+    ox, oz = surface.origin_x, surface.origin_z
+    for lz in range(2, surface.size_z - 2):
+        for lx in range(2, surface.size_x - 2):
+            wx, wz = ox + lx, oz + lz
+            if surface.water_mask[lz, lx] or (wx, wz) in blocked_xz:
+                continue
+            return (wx, wz)
+    return (ox + 1, oz + 1)
+
+
+def compile_terrain_district_fusion(
+    spec: SiteFusionSpec,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+) -> SiteFusionResult:
+    """傾斜・河川付き地形上へ複数棟の造成融合＋等高線街路・橋・階段ネットワークを構築する。"""
+    if physical_shapes is None:
+        physical_shapes = get_default_physical_shape_registry()
+
+    seen_plots: set[str] = set()
+    for p in spec.placements:
+        if p.plot.plot_id in seen_plots:
+            raise WorldForgeError(f"重複する plot_id です: {p.plot.plot_id!r}")
+        seen_plots.add(p.plot.plot_id)
+
+    natural_surface = extract_surface_heightmap(spec.terrain_volume, bounds=spec.bounds)
+    work_vol = _clone_volume(spec.terrain_volume)
+    current_hmap = natural_surface.heights.copy()
+    current_wmask = natural_surface.water_mask.copy()
+    current_wlevel = natural_surface.water_level.copy()
+    ox, oz, min_y = natural_surface.origin_x, natural_surface.origin_z, natural_surface.min_y
+
+    palette = {**DEFAULT_DISTRICT_PALETTE, **dict(spec.palette)}
+    road_palette = {**DEFAULT_TERRAIN_ROAD_PALETTE, **dict(spec.road_palette)}
+
+    building_records: list[FusedBuildingRecord] = []
+    all_building_occupied: set[Vec3] = set()
+    all_building_footprint_xz: set[tuple[int, int]] = set()
+    all_building_clearances: list[ClearanceReservation] = []
+
+    # 1. 各棟を WF-31 grade_site で局所勾配に応じた最適方式により造成し、pad_y + 1 へ融合配置
+    for idx, placement in enumerate(spec.placements):
+        plot = placement.plot
+        fp_cells = _plot_footprint_cells(plot)
+        pre_hmap = current_hmap.copy()
+
+        # 現時点の地形標高・水域を使って敷地造成
+        surface_now = SurfaceHeightmap(
+            origin_x=ox,
+            origin_z=oz,
+            min_y=min_y,
+            max_y=natural_surface.max_y,
+            heights=current_hmap,
+            water_mask=current_wmask,
+            water_level=current_wlevel,
+        )
+        grading_res = grade_site(
+            fp_cells,
+            volume=work_vol,
+            heightmap=surface_now,
+            strategy=placement.strategy,
+            target_y=placement.target_y,
+            pad_margin=placement.pad_margin,
+            max_slope_ratio=placement.max_slope_ratio,
+            stilt_spacing=placement.stilt_spacing,
+            enable_vegetation=placement.enable_vegetation,
+            seed=spec.seed + idx * 97,
+        )
+        work_vol = grading_res.volume
+        current_hmap = grading_res.heightmap.copy()
+        current_wmask = grading_res.water_mask.copy()
+
+        base_y = grading_res.building_base_y  # pad_y + 1
+        prefix = f"site.fusion.{spec.fusion_id}.plot.{plot.plot_id}"
+        if plot.building.kind == "authoring_ir":
+            b_vol, meta = _compile_authoring_plot(
+                plot,
+                base_y=base_y,
+                prefix=prefix,
+                palette=palette,
+                enforce_palette=spec.enforce_palette,
+                physical_shapes=physical_shapes,
+            )
+        else:
+            b_vol, meta = _compile_compound_plot(
+                plot,
+                base_y=base_y,
+                prefix=prefix,
+                palette=palette,
+                physical_shapes=physical_shapes,
+                enforce_palette=spec.enforce_palette,
+            )
+
+        # 建物セルを統合ボリュームへ書き込み
+        for pos, state in b_vol:
+            if state.id.partition(":")[2] in _AIR_NAMES:
+                continue
+            work_vol.set(
+                pos,
+                state,
+                b_vol.attributes(pos),
+                source_id=b_vol.source_id_at(pos),
+            )
+
+        door_face = (
+            plot.building.compound.door_face
+            if plot.building.kind == "compound_roof" and plot.building.compound is not None
+            else plot.facing
+        )
+        approach_goal_xz = _find_exterior_entry_xz(meta.entry_anchor, door_face, fp_cells)
+
+        all_building_occupied.update(meta.occupied_cells)
+        all_building_footprint_xz.update(fp_cells)
+        all_building_clearances.extend(meta.clearances)
+
+        building_records.append(
+            FusedBuildingRecord(
+                plot_id=plot.plot_id,
+                building_id=plot.building.building_id,
+                building=meta,
+                grading=grading_res,
+                pre_grading_heightmap=pre_hmap,
+                approach_goal_xz=approach_goal_xz,
+                building_volume=b_vol,
+            )
+        )
+
+    # 2. 造成後の統合標高マップ上で街区道路起点から河川橋・アプローチ階段経由で全棟玄関を接続
+    blocked_xz: set[tuple[int, int]] = set(all_building_footprint_xz)
+    approach_goals = {rec.approach_goal_xz for rec in building_records}
+    blocked_xz -= approach_goals
+
+    road_origin_xz = (
+        spec.road_origin_xz
+        if spec.road_origin_xz is not None
+        else _default_road_origin_xz(natural_surface, frozenset(blocked_xz))
+    )
+    blocked_xz.discard(road_origin_xz)
+
+    route_specs: list[RoadRouteSpec] = []
+    for placement, rec in zip(spec.placements, building_records, strict=True):
+        # 玄関ドア下半分 entry_anchor.y に対し、玄関前路面天端は entry_anchor.y - 1 (= base_y)
+        goal_y = rec.building.entry_anchor.y - 1
+        route_specs.append(
+            RoadRouteSpec(
+                road_id=f"to_{rec.plot_id}",
+                start=road_origin_xz,
+                goal=rec.approach_goal_xz,
+                width=min(spec.road_width, placement.road_width),
+                start_y=spec.road_origin_y,
+                goal_y=goal_y,
+                clearance_height=max(spec.road_clearance_height, placement.road_clearance_height),
+                lantern_spacing=spec.lantern_spacing,
+                place_curbs=True,
+                place_lanterns=True,
+            )
+        )
+
+    graded_surface = SurfaceHeightmap(
+        origin_x=ox,
+        origin_z=oz,
+        min_y=min_y,
+        max_y=max(natural_surface.max_y, (work_vol.bounds().max.y if work_vol.bounds() else natural_surface.max_y)),
+        heights=current_hmap,
+        water_mask=current_wmask,
+        water_level=current_wlevel,
+    )
+
+    road_network = build_terrain_road_network(
+        work_vol,
+        route_specs,
+        heightmap=graded_surface,
+        blocked_mask=blocked_xz,
+        building_occupied=all_building_occupied,
+        palette=road_palette,
+        seed=spec.seed + 7919,
+        apply_auto_state=False,
+        physical_shapes=physical_shapes,
+    )
+    final_vol = road_network.volume
+
+    # 3. 全出力へ扉整合＋AutoStateLinker を一括適用（sourceId・CellAttributes 完全保持）
+    _sync_door_pairs(final_vol)
+    auto_state_result = AutoStateLinker(runtime_shapes=physical_shapes).apply(final_vol)
+
+    # 最終ボリューム参照を持つ FusedBuildingRecord へ更新
+    finalized_records = tuple(
+        FusedBuildingRecord(
+            plot_id=rec.plot_id,
+            building_id=rec.building_id,
+            building=rec.building,
+            grading=GradingResult(
+                volume=final_vol,
+                heightmap=rec.grading.heightmap,
+                origin_x=rec.grading.origin_x,
+                origin_z=rec.grading.origin_z,
+                min_y=rec.grading.min_y,
+                water_mask=rec.grading.water_mask,
+                strategy=rec.grading.strategy,
+                pad_y=rec.grading.pad_y,
+                footprint_cells=rec.grading.footprint_cells,
+                pad_cells=rec.grading.pad_cells,
+                foundation_contact_cells=rec.grading.foundation_contact_cells,
+                retaining_wall_cells=rec.grading.retaining_wall_cells,
+                stilt_cells=rec.grading.stilt_cells,
+                vegetation_cells=rec.grading.vegetation_cells,
+                modified_bounds=rec.grading.modified_bounds,
+                source_ids=rec.grading.source_ids,
+                cut_volume=rec.grading.cut_volume,
+                fill_volume=rec.grading.fill_volume,
+                building_offset_y=rec.grading.building_offset_y,
+            ),
+            pre_grading_heightmap=rec.pre_grading_heightmap,
+            approach_goal_xz=rec.approach_goal_xz,
+            building_volume=rec.building_volume,
+        )
+        for rec in building_records
+    )
+
+    all_sids = frozenset(
+        sid
+        for pos, _st in final_vol
+        if (sid := final_vol.source_id_at(pos)) is not None
+    )
+
+    return SiteFusionResult(
+        fusion_id=spec.fusion_id,
+        volume=final_vol,
+        natural_surface=natural_surface,
+        graded_heightmap=road_network.heightmap,
+        buildings=finalized_records,
+        road_network=road_network,
+        road_origin=road_network.road_origin,
+        road_clearances=road_network.clearances,
+        building_clearances=tuple(all_building_clearances),
+        source_ids=all_sids,
+        auto_state_result=auto_state_result,
+    )
+
+
+def _detect_fusion_road_unreachable(
+    result: SiteFusionResult,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    allow_vertical_movement: bool = True,
+) -> list[ViolationItem]:
+    """街区道路起点から橋・アプローチ階段経由で全棟 entryAnchor および上階ターゲットへの到達性を検証する。"""
+    target_owner: dict[Vec3, tuple[FusedBuildingRecord, str]] = {}
+    ordered_targets: list[Vec3] = []
+    for rec in result.buildings:
+        for tgt in rec.building.all_targets:
+            if tgt not in target_owner:
+                role = "entryAnchor" if tgt == rec.building.entry_anchor else "上階/室内ターゲット"
+                target_owner[tgt] = (rec, role)
+                ordered_targets.append(tgt)
+
+    if not ordered_targets:
+        return []
+
+    raw = verify_traversal(
+        result.volume,
+        entry_anchor=result.road_origin,
+        targets=ordered_targets,
+        physical_shapes=physical_shapes,
+        allow_vertical_movement=allow_vertical_movement,
+    )
+    violations: list[ViolationItem] = []
+    for idx, item in enumerate(raw, start=1):
+        tgt = item.cells[0]
+        owner = target_owner.get(tgt)
+        if owner is not None:
+            rec, role = owner
+            sid = item.source_id or rec.building.source_id_prefix
+            msg = (
+                f"街区道路起点 {result.road_origin} から区画 {rec.plot_id!r} ({rec.building_id}) の"
+                f" {role} {tgt} へ橋・アプローチ階段経由で通行到達できません。"
+            )
+        else:
+            sid = item.source_id
+            msg = f"街区道路起点 {result.road_origin} から目標座標 {tgt} へ通行到達できません。"
+        violations.append(
+            ViolationItem(
+                violation_id=f"fusion_road_unreachable_{idx}",
+                badge=f"V{idx}",
+                code="FUSION_ROAD_UNREACHABLE",
+                severity="error",
+                source_id=sid,
+                bounds=item.bounds,
+                cells=item.cells,
+                message=msg,
+            )
+        )
+    return violations
+
+
+def _detect_fusion_road_clearance_intrusions(
+    result: SiteFusionResult,
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+) -> list[ViolationItem]:
+    """道路頭上クリアランス予約箱への障害物侵入を検出する。"""
+    if not result.road_clearances:
+        return []
+    raw = detect_clearance_intrusions(
+        result.volume,
+        [(c.owner_id, c.kind, c.bounds) for c in result.road_clearances],
+        physical_shapes=physical_shapes,
+    )
+    return [
+        ViolationItem(
+            violation_id=f"fusion_road_clearance_intrusion_{idx}",
+            badge=f"V{idx}",
+            code="FUSION_ROAD_CLEARANCE_INTRUSION",
+            severity="error",
+            source_id=item.source_id,
+            bounds=item.bounds,
+            cells=item.cells,
+            message=f"道路頭上クリアランス侵入: {item.message}",
+        )
+        for idx, item in enumerate(raw, start=1)
+    ]
+
+
+def verify_terrain_district_fusion(
+    fusion_result: SiteFusionResult,
+    *,
+    min_setback: int = 2,
+    max_natural_step: int = 2,
+    allow_vertical_movement: bool = True,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    min_contact_pixels: int = DEFAULT_CONTACT_PIXEL_THRESHOLD,
+    revision: int = 1,
+    minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
+) -> ViolationReport:
+    """街区×大型地形融合結果 ``SiteFusionResult`` を総合検証し ``ViolationReport`` を返す。"""
+    if physical_shapes is None:
+        physical_shapes = get_default_physical_shape_registry()
+
+    vol = fusion_result.volume
+    shape_cache = VisualShapeCache(
+        lambda state: _default_visual_shape_resolver(state, physical_shapes)
+    )
+    cells = extract_non_air_cells(vol, shape_cache)
+    occupied_positions = set(cells[0].keys())
+
+    raw_violations: list[ViolationItem] = []
+
+    # 1. 全棟に対する WF-31 verify_grading（基礎接地 100%・垂直断崖 0 件・擁壁/束柱正常）
+    # 他棟の擁壁/束柱・道路橋脚の列は他要素の構造物であり、当該棟の ARTIFICIAL_CLIFF_SEAM 対象外
+    road_structure_xz: set[tuple[int, int]] = set()
+    rn = fusion_result.road_network
+    for p in (*rn.paving_cells, *rn.stair_cells, *rn.bridge_cells, *rn.bridge_pier_cells, *rn.railing_cells):
+        road_structure_xz.add((p.x, p.z))
+
+    for rec in fusion_result.buildings:
+        g_report = verify_grading(
+            rec.grading,
+            natural_heightmap=rec.pre_grading_heightmap,
+            building_volume=rec.building_volume,
+            max_natural_step=max_natural_step,
+            build_id=f"{fusion_result.fusion_id}:{rec.plot_id}",
+            revision=revision,
+            minecraft_version=minecraft_version,
+        )
+        mod_bounds = rec.grading.modified_bounds
+        for v in g_report.violations:
+            if v.code == "ARTIFICIAL_CLIFF_SEAM":
+                # 当該棟の造成変更範囲内かつ道路/橋構造外の断崖セルのみを残す
+                own_cells = tuple(
+                    c
+                    for c in v.cells
+                    if (c.x, c.z) not in road_structure_xz
+                    and (
+                        mod_bounds is None
+                        or (
+                            mod_bounds.min.x - 1 <= c.x <= mod_bounds.max.x + 1
+                            and mod_bounds.min.z - 1 <= c.z <= mod_bounds.max.z + 1
+                        )
+                    )
+                )
+                if not own_cells:
+                    continue
+                own_bounds = AABB.from_points(own_cells)
+                assert own_bounds is not None
+                raw_violations.append(
+                    ViolationItem(
+                        violation_id=f"{rec.plot_id}_{v.violation_id}",
+                        badge=v.badge,
+                        code=v.code,
+                        severity=v.severity,
+                        source_id=v.source_id,
+                        bounds=own_bounds,
+                        cells=own_cells,
+                        message=f"[区画 {rec.plot_id}] {v.message}",
+                    )
+                )
+                continue
+            raw_violations.append(
+                ViolationItem(
+                    violation_id=f"{rec.plot_id}_{v.violation_id}",
+                    badge=v.badge,
+                    code=v.code,
+                    severity=v.severity,
+                    source_id=v.source_id,
+                    bounds=v.bounds,
+                    cells=v.cells,
+                    message=f"[区画 {rec.plot_id}] {v.message}",
+                )
+            )
+
+    # 2. 棟間実占有セル重複・最小セットバック
+    compiled_buildings = tuple(rec.building for rec in fusion_result.buildings)
+    raw_violations.extend(
+        detect_building_overlap_and_setback(compiled_buildings, min_setback=min_setback)
+    )
+
+    # 3. 道路頭上クリアランス侵入検証
+    raw_violations.extend(
+        _detect_fusion_road_clearance_intrusions(
+            fusion_result,
+            physical_shapes=physical_shapes,
+        )
+    )
+
+    # 4. 街区道路起点 -> 橋・アプローチ階段経由 -> 全棟 entryAnchor ＆ 上階ターゲット到達 100% 検証
+    raw_violations.extend(
+        _detect_fusion_road_unreachable(
+            fusion_result,
+            physical_shapes=physical_shapes,
+            allow_vertical_movement=allow_vertical_movement,
+        )
+    )
+
+    # 5. 橋・階段・街灯・建物の接地連結性・擬似浮遊・開口クリアランス・禁止ブロック・バニラ生存検証
+    raw_violations.extend(detect_forbidden_blocks(vol))
+
+    ground_y = fusion_result.natural_surface.min_y
+    contact_analysis = analyze_contacts(
+        vol,
+        ground_y=ground_y,
+        min_contact_pixels=min_contact_pixels,
+        shape_cache=shape_cache,
+        cells=cells,
+    )
+    raw_violations.extend(
+        detect_ungrounded_components(
+            vol,
+            ground_y=ground_y,
+            min_contact_pixels=min_contact_pixels,
+            shape_cache=shape_cache,
+            contact_analysis=contact_analysis,
+            suppress_pseudo_floating_only=True,
+        )
+    )
+    raw_violations.extend(
+        detect_edge_or_point_only_contacts(
+            vol,
+            ground_y=ground_y,
+            min_contact_pixels=min_contact_pixels,
+            shape_cache=shape_cache,
+            contact_analysis=contact_analysis,
+        )
+    )
+    if fusion_result.building_clearances:
+        raw_violations.extend(
+            detect_clearance_intrusions(
+                vol,
+                [(c.owner_id, c.kind, c.bounds) for c in fusion_result.building_clearances],
+                physical_shapes=physical_shapes,
+            )
+        )
+    raw_violations.extend(
+        detect_vanilla_survival_violations(
+            vol,
+            physical_shapes=physical_shapes,
+        )
+    )
+
+    raw_violations.sort(
+        key=lambda item: (
+            _FUSION_CODE_ORDER.get(item.code, 99),
+            item.bounds.min.y,
+            item.bounds.min.z,
+            item.bounds.min.x,
+            item.source_id is None,
+            item.source_id or "",
+        )
+    )
+
+    volume_bounds = AABB.from_points(occupied_positions) if occupied_positions else None
+    final_violations: list[ViolationItem] = []
+    for idx, item in enumerate(raw_violations, start=1):
+        camera = suggest_camera_for_violation(
+            item.bounds,
+            occupied_positions,
+            volume_bounds=volume_bounds,
+        )
+        final_violations.append(
+            ViolationItem(
+                violation_id=f"v{idx}_{item.code.lower()}",
+                badge=f"V{idx}",
+                code=item.code,
+                severity=item.severity,
+                source_id=item.source_id,
+                bounds=item.bounds,
+                cells=item.cells,
+                message=item.message,
+                suggested_camera=camera,
+            )
+        )
+
+    return ViolationReport(
+        build_id=f"site_fusion:{fusion_result.fusion_id}",
+        revision=revision,
+        violations=tuple(final_violations),
+        minecraft_version=minecraft_version,
+    )
