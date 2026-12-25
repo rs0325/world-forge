@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from worldforge.blockdata.classification import (
     COPPER_OXIDATION_STAGES,
+    DEGRADATION_KINDS,
+    DEGRADATION_STAGES,
     MATERIALS,
+    SEMANTIC_TEXTURES,
+    SEMANTIC_USAGES,
     SHAPES,
     classify_blocks,
     copper_oxidation_chain,
     copper_oxidation_stage,
+    extract_semantic_attributes,
 )
 from worldforge.blockdata.colors import (
     extract_faces_from_client_jar,
@@ -40,10 +45,18 @@ from worldforge.blockdata.geometry import (
     visual_shape_for_state,
 )
 from worldforge.blockdata.index import (
+    COLOR_PRESETS,
+    MATERIAL_SIMILARITY,
+    TEXTURE_SIMILARITY,
     BlockIndex,
     BlockRecordV3,
+    BlockSelectionQuery,
+    HardConstraints,
+    ScoredBlockCandidate,
     SearchCandidate,
     SearchQuery,
+    SoftConstraints,
+    SoftWeights,
     representative_block_index,
 )
 from worldforge.blockdata.jars import (
@@ -75,16 +88,28 @@ from worldforge.blockdata.sidecar import (
 
 __all__ = [
     "BLOCKDATA_V3_SCHEMA_VERSION",
+    "COLOR_PRESETS",
     "COPPER_OXIDATION_STAGES",
     "DEFAULT_EXCLUDE_TAGS",
+    "DEGRADATION_KINDS",
+    "DEGRADATION_STAGES",
+    "MATERIAL_SIMILARITY",
     "MATERIALS",
+    "SEMANTIC_TEXTURES",
+    "SEMANTIC_USAGES",
     "SHAPES",
+    "TEXTURE_SIMILARITY",
     "VERSION_MANIFEST_URL",
     "BlockIndex",
     "BlockRecordV3",
+    "BlockSelectionQuery",
+    "HardConstraints",
     "PhysicalShapeExtractionResult",
+    "ScoredBlockCandidate",
     "SearchCandidate",
     "SearchQuery",
+    "SoftConstraints",
+    "SoftWeights",
     "build_blockdata_v3",
     "build_representative_blockdata_v3",
     "build_sidecar",
@@ -103,6 +128,7 @@ __all__ = [
     "extract_models_from_client_jar",
     "extract_physical_shapes_from_server_jar",
     "extract_rgba_oklab_stats",
+    "extract_semantic_attributes",
     "extract_visual_shape_from_blockstate",
     "extract_visual_shape_from_elements",
     "find_jdk25_tools",

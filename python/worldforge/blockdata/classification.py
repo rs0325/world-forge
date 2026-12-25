@@ -80,6 +80,67 @@ COPPER_OXIDATION_STAGES: tuple[str, ...] = (
     "oxidized",
 )
 
+SEMANTIC_TEXTURES: tuple[str, ...] = (
+    "brick",
+    "tile",
+    "cobbled",
+    "polished",
+    "cut",
+    "chiseled",
+    "rough",
+    "planks",
+    "log",
+    "metallic",
+    "matte",
+    "fabric",
+    "glass",
+    "organic",
+    "other",
+)
+
+SEMANTIC_USAGES: tuple[str, ...] = (
+    "wall",
+    "roof",
+    "floor",
+    "foundation",
+    "trim",
+    "glazing",
+    "decor",
+)
+
+DEGRADATION_KINDS: tuple[str, ...] = (
+    "none",
+    "oxidation",
+    "cracked",
+    "mossy",
+    "red_rust",
+)
+
+DEGRADATION_STAGES: tuple[str, ...] = (
+    "clean",
+    "exposed",
+    "weathered",
+    "oxidized",
+    "cracked",
+    "mossy",
+    "red_rust",
+)
+
+_WOOD_SUB_SPECIES: tuple[str, ...] = (
+    "pale_oak",
+    "dark_oak",
+    "oak",
+    "spruce",
+    "birch",
+    "jungle",
+    "acacia",
+    "mangrove",
+    "cherry",
+    "crimson",
+    "warped",
+    "bamboo",
+)
+
 _COPPER_UNWAXED_CHAINS: tuple[tuple[str, str, str, str], ...] = (
     ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper"),
     ("cut_copper", "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper"),
@@ -205,7 +266,395 @@ def classify_blocks(
             blocks[bid]["family"] = family_id
             if full_id:
                 blocks[bid]["material"] = blocks[full_id]["material"]
-    return {key: value for key, value in sorted(families.items()) if len(value) > 1}
+    resolved_families = {key: value for key, value in sorted(families.items()) if len(value) > 1}
+    for block_id, block in blocks.items():
+        block["attributes"] = extract_semantic_attributes(block_id, block, resolved_families)
+    return resolved_families
+
+
+def extract_semantic_attributes(
+    block_id: str,
+    block: Mapping[str, Any],
+    families: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """ブロック定義とファミリー情報から意味属性（subMaterial/texture/usages/degradation）を規則ベースで抽出する。
+
+    実 JAR 生成と代表生成で 100% 同一関数を使用し、個別ブロック ID の例外分岐を持たない。
+    """
+    _, sep, path = block_id.partition(":")
+    if not sep:
+        path = block_id
+    material = str(block.get("material", "other"))
+    shape = str(block.get("shape", "full"))
+    family_name = block.get("family")
+    family_members = families.get(str(family_name), {}) if (families and family_name) else {}
+
+    sub_material = _extract_semantic_sub_material(path, material)
+    texture = _extract_semantic_texture(path, material, shape)
+    usages = _extract_semantic_usages(material, shape, texture, sub_material, family_members)
+    degradation = _extract_semantic_degradation(block_id, path, block)
+
+    return {
+        "subMaterial": sub_material,
+        "texture": texture,
+        "usages": usages,
+        "degradation": degradation,
+    }
+
+
+def _extract_semantic_sub_material(path: str, material: str) -> str | None:
+    if material == "metal":
+        if "copper" in path:
+            return "copper"
+        if "netherite" in path:
+            return "netherite"
+        if "gold" in path or "bell" in path:
+            return "gold"
+        if any(tok in path for tok in ("iron", "anvil", "chain", "hopper", "cauldron", "rail")):
+            return "iron"
+        return None
+
+    if material in {"stone", "brick", "mineral"}:
+        for key, sub in (
+            ("deepslate", "deepslate"),
+            ("blackstone", "blackstone"),
+            ("andesite", "andesite"),
+            ("granite", "granite"),
+            ("diorite", "diorite"),
+            ("tuff", "tuff"),
+            ("sandstone", "sandstone"),
+            ("prismarine", "prismarine"),
+            ("quartz", "quartz"),
+            ("calcite", "calcite"),
+            ("basalt", "basalt"),
+            ("obsidian", "obsidian"),
+            ("mud_brick", "mud"),
+            ("nether_brick", "nether"),
+            ("netherrack", "nether"),
+            ("end_stone", "end_stone"),
+            ("purpur", "purpur"),
+            ("cobble", "cobblestone"),
+            ("amethyst", "amethyst"),
+            ("diamond", "diamond"),
+            ("emerald", "emerald"),
+            ("lapis", "lapis"),
+            ("coal", "coal"),
+            ("redstone", "redstone"),
+            ("dripstone", "dripstone"),
+        ):
+            if key in path:
+                return sub
+        if "stone" in path:
+            return "stone"
+        if "brick" in path:
+            return "clay_brick"
+        return None
+
+    if material == "wood":
+        for species in _WOOD_SUB_SPECIES:
+            if path.startswith(f"{species}_") or f"_{species}_" in path or path == species:
+                return species
+        return None
+
+    if material == "terracotta":
+        return "glazed_terracotta" if "glazed" in path else "terracotta"
+    if material == "concrete":
+        return "concrete_powder" if "powder" in path else "concrete"
+    if material == "glass":
+        if "tinted" in path:
+            return "tinted_glass"
+        if "stained" in path:
+            return "stained_glass"
+        return "clear_glass"
+    if material == "wool":
+        return "carpet" if "carpet" in path else "wool"
+    if material == "ice_snow":
+        return "snow" if "snow" in path else "ice"
+    return None
+
+
+def _extract_semantic_texture(path: str, material: str, shape: str) -> str:
+    if "tile" in path:
+        return "tile"
+    if "brick" in path:
+        return "brick"
+    if "cobble" in path:
+        return "cobbled"
+    if "chiseled" in path:
+        return "chiseled"
+    if "polished" in path or "smooth" in path:
+        return "polished"
+    if "cut" in path:
+        return "cut"
+    if "planks" in path or (
+        material == "wood"
+        and shape
+        in {
+            "stairs",
+            "slab",
+            "fence",
+            "fence_gate",
+            "door",
+            "trapdoor",
+            "sign",
+            "hanging_sign",
+            "button",
+            "pressure_plate",
+        }
+    ):
+        return "planks"
+    if any(tok in path for tok in ("log", "stem", "hyphae")) or path.endswith("_wood"):
+        return "log"
+    if material == "metal":
+        return "metallic"
+    if material == "glass":
+        return "glass"
+    if material == "wool":
+        return "fabric"
+    if material in {"concrete", "terracotta", "plaster"}:
+        return "matte"
+    if material in {"plant", "soil"}:
+        return "organic"
+    if material in {"stone", "sand", "ore", "ice_snow"}:
+        return "rough"
+    if material == "mineral":
+        return "polished" if any(tok in path for tok in ("block", "quartz")) else "rough"
+    return "other"
+
+
+def _extract_semantic_usages(
+    material: str,
+    shape: str,
+    texture: str,
+    sub_material: str | None,
+    family_members: Mapping[str, str],
+) -> dict[str, float]:
+    has_roof_variants = "stairs" in family_members or "slab" in family_members
+    structural_mat = material in {"stone", "brick", "wood", "metal", "concrete", "terracotta", "plaster"}
+
+    if shape == "stairs":
+        roof = 0.95 if structural_mat else 0.45
+        raw = {
+            "wall": 0.25,
+            "roof": roof,
+            "floor": 0.20,
+            "foundation": 0.25,
+            "trim": 0.85,
+            "glazing": 0.0,
+            "decor": 0.65,
+        }
+    elif shape == "slab":
+        roof = 0.92 if structural_mat else 0.45
+        raw = {
+            "wall": 0.30,
+            "roof": roof,
+            "floor": 0.72 if structural_mat else 0.35,
+            "foundation": 0.35,
+            "trim": 0.82,
+            "glazing": 0.0,
+            "decor": 0.65,
+        }
+    elif shape == "wall":
+        raw = {
+            "wall": 0.72,
+            "roof": 0.15,
+            "floor": 0.10,
+            "foundation": 0.60,
+            "trim": 0.82,
+            "glazing": 0.0,
+            "decor": 0.68,
+        }
+    elif shape in {"fence", "fence_gate"}:
+        raw = {
+            "wall": 0.20,
+            "roof": 0.10,
+            "floor": 0.05,
+            "foundation": 0.10,
+            "trim": 0.78,
+            "glazing": 0.0,
+            "decor": 0.78,
+        }
+    elif shape == "pane":
+        raw = {
+            "wall": 0.15,
+            "roof": 0.05,
+            "floor": 0.0,
+            "foundation": 0.0,
+            "trim": 0.55,
+            "glazing": 0.96 if material == "glass" else 0.30,
+            "decor": 0.65,
+        }
+    elif shape in {"door", "trapdoor"}:
+        raw = {
+            "wall": 0.15,
+            "roof": 0.15,
+            "floor": 0.25,
+            "foundation": 0.0,
+            "trim": 0.72,
+            "glazing": 0.10,
+            "decor": 0.72,
+        }
+    elif shape in {"carpet", "sign", "hanging_sign", "button", "pressure_plate"}:
+        raw = {
+            "wall": 0.05,
+            "roof": 0.0,
+            "floor": 0.35 if shape == "carpet" else 0.05,
+            "foundation": 0.0,
+            "trim": 0.60,
+            "glazing": 0.0,
+            "decor": 0.82,
+        }
+    elif shape in {"plant", "rail", "fluid"}:
+        raw = {
+            "wall": 0.0,
+            "roof": 0.0,
+            "floor": 0.0,
+            "foundation": 0.0,
+            "trim": 0.10,
+            "glazing": 0.0,
+            "decor": 0.55 if shape == "plant" else 0.15,
+        }
+    elif material in {"stone", "brick"}:
+        refined = texture in {"brick", "tile", "polished", "cut", "chiseled"}
+        roof = 0.82 + (0.05 if has_roof_variants else 0.0) + (0.04 if texture in {"brick", "tile", "polished"} else 0.0)
+        raw = {
+            "wall": 0.95 if refined else 0.86,
+            "roof": min(0.92, roof),
+            "floor": 0.88 if refined else 0.80,
+            "foundation": 0.95 if texture in {"cobbled", "rough"} or sub_material in {"deepslate", "blackstone"} else 0.90,
+            "trim": 0.85 if texture in {"chiseled", "polished", "cut"} else 0.70,
+            "glazing": 0.0,
+            "decor": 0.58,
+        }
+    elif material == "wood":
+        is_log = texture == "log"
+        raw = {
+            "wall": 0.80 if is_log else 0.88,
+            "roof": 0.45 if is_log else (0.86 if has_roof_variants else 0.80),
+            "floor": 0.65 if is_log else 0.92,
+            "foundation": 0.60 if is_log else 0.35,
+            "trim": 0.90 if is_log else 0.76,
+            "glazing": 0.0,
+            "decor": 0.72,
+        }
+    elif material == "metal":
+        is_copper = sub_material == "copper"
+        raw = {
+            "wall": 0.80 if is_copper else 0.76,
+            "roof": 0.84 if is_copper else 0.68,
+            "floor": 0.74,
+            "foundation": 0.75,
+            "trim": 0.88,
+            "glazing": 0.0,
+            "decor": 0.80,
+        }
+    elif material in {"concrete", "terracotta", "plaster"}:
+        raw = {
+            "wall": 0.92,
+            "roof": 0.74 if material == "terracotta" else 0.62,
+            "floor": 0.78,
+            "foundation": 0.65,
+            "trim": 0.66,
+            "glazing": 0.0,
+            "decor": 0.66,
+        }
+    elif material == "wool":
+        raw = {
+            "wall": 0.35,
+            "roof": 0.20,
+            "floor": 0.45,
+            "foundation": 0.05,
+            "trim": 0.35,
+            "glazing": 0.0,
+            "decor": 0.85,
+        }
+    elif material == "glass":
+        raw = {
+            "wall": 0.30,
+            "roof": 0.35,
+            "floor": 0.25,
+            "foundation": 0.0,
+            "trim": 0.30,
+            "glazing": 0.98,
+            "decor": 0.70,
+        }
+    elif material == "mineral":
+        raw = {
+            "wall": 0.76,
+            "roof": 0.56,
+            "floor": 0.72,
+            "foundation": 0.65,
+            "trim": 0.80,
+            "glazing": 0.0,
+            "decor": 0.82,
+        }
+    elif material == "ice_snow":
+        raw = {
+            "wall": 0.35,
+            "roof": 0.40,
+            "floor": 0.30,
+            "foundation": 0.15,
+            "trim": 0.30,
+            "glazing": 0.25 if sub_material == "ice" else 0.0,
+            "decor": 0.65,
+        }
+    elif material == "light":
+        raw = {
+            "wall": 0.15,
+            "roof": 0.10,
+            "floor": 0.15,
+            "foundation": 0.0,
+            "trim": 0.60,
+            "glazing": 0.15,
+            "decor": 0.90,
+        }
+    else:
+        raw = {
+            "wall": 0.20,
+            "roof": 0.15,
+            "floor": 0.20,
+            "foundation": 0.20,
+            "trim": 0.20,
+            "glazing": 0.0,
+            "decor": 0.35,
+        }
+
+    return {k: round(max(0.0, min(1.0, float(raw[k]))), 4) for k in SEMANTIC_USAGES}
+
+
+def _extract_semantic_degradation(
+    block_id: str,
+    path: str,
+    block: Mapping[str, Any],
+) -> dict[str, Any]:
+    ox = block.get("oxidation")
+    ox_stage: str | None = None
+    if isinstance(ox, Mapping) and isinstance(ox.get("stage"), str):
+        ox_stage = str(ox["stage"])
+    else:
+        stage_info = copper_oxidation_stage(block_id)
+        if stage_info is not None:
+            ox_stage = stage_info[0]
+
+    if ox_stage is not None:
+        if ox_stage == "unaffected":
+            return {"kind": "none", "stage": "clean", "level": 0.0}
+        if ox_stage == "exposed":
+            return {"kind": "oxidation", "stage": "exposed", "level": 0.35}
+        if ox_stage == "weathered":
+            return {"kind": "oxidation", "stage": "weathered", "level": 0.7}
+        if ox_stage == "oxidized":
+            return {"kind": "oxidation", "stage": "oxidized", "level": 1.0}
+
+    if path.startswith("cracked_") or "_cracked_" in path:
+        return {"kind": "cracked", "stage": "cracked", "level": 0.6}
+    if path.startswith("mossy_") or "_mossy_" in path:
+        return {"kind": "mossy", "stage": "mossy", "level": 0.6}
+    if path.startswith("chipped_"):
+        return {"kind": "cracked", "stage": "cracked", "level": 0.4}
+    if path.startswith("damaged_"):
+        return {"kind": "cracked", "stage": "cracked", "level": 0.8}
+    return {"kind": "none", "stage": "clean", "level": 0.0}
 
 
 def _shape_and_base(path: str) -> tuple[str, str]:

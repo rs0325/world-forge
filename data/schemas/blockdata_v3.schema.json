@@ -148,6 +148,52 @@
         }
       }
     },
+    "SemanticAttributes": {
+      "type": "object",
+      "required": ["subMaterial", "texture", "usages", "degradation"],
+      "additionalProperties": false,
+      "properties": {
+        "subMaterial": {
+          "type": ["string", "null"]
+        },
+        "texture": {
+          "type": "string",
+          "minLength": 1
+        },
+        "usages": {
+          "type": "object",
+          "required": ["wall", "roof", "floor", "foundation", "trim", "glazing", "decor"],
+          "additionalProperties": false,
+          "properties": {
+            "wall": { "type": "number", "minimum": 0, "maximum": 1 },
+            "roof": { "type": "number", "minimum": 0, "maximum": 1 },
+            "floor": { "type": "number", "minimum": 0, "maximum": 1 },
+            "foundation": { "type": "number", "minimum": 0, "maximum": 1 },
+            "trim": { "type": "number", "minimum": 0, "maximum": 1 },
+            "glazing": { "type": "number", "minimum": 0, "maximum": 1 },
+            "decor": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "degradation": {
+          "type": "object",
+          "required": ["kind", "stage", "level"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": ["none", "oxidation", "cracked", "mossy", "red_rust"]
+            },
+            "stage": {
+              "enum": ["clean", "exposed", "weathered", "oxidized", "cracked", "mossy", "red_rust"]
+            },
+            "level": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
     "Box24": {
       "type": "array",
       "minItems": 6,
@@ -219,6 +265,7 @@
           "additionalProperties": { "type": "string" }
         },
         "oxidation": { "$ref": "#/$defs/OxidationSpec" },
+        "attributes": { "$ref": "#/$defs/SemanticAttributes" },
         "modelFlags": {
           "type": "object",
           "properties": {

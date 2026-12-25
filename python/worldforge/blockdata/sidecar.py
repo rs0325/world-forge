@@ -356,8 +356,7 @@ def _is_nether(path: str) -> bool:
     if path in _NETHER_EXACT:
         return True
     return (
-        path.startswith(("crimson_", "warped_", "soul_", "blackstone", "polished_blackstone"))
-        or "blackstone" in path
+        path.startswith(("crimson_", "warped_", "soul_"))
         or "nether_brick" in path
         or "netherrack" in path
     )
