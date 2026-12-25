@@ -11,7 +11,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -19,6 +19,9 @@ from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
+
+if TYPE_CHECKING:
+    from worldforge.ir.vegetation import TreePlacement, VegetationSpec
 
 TerrainKind = Literal["plain", "hill", "mountain_ridge", "valley", "coastal"]
 
@@ -391,6 +394,37 @@ class StrataShaderConfig:
     underwater_bed: WeightedPalette
     alpine_surface: WeightedPalette
     snow_surface: WeightedPalette
+    slab_slope_min: float = 0.15
+    slab_slope_max: float = 1.15
+    snow_layer_slope_max: float = 1.10
+    slope_slab: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:stone_slab[type=bottom]", 0.36],
+                ["minecraft:andesite_slab[type=bottom]", 0.30],
+                ["minecraft:cobblestone_slab[type=bottom]", 0.18],
+                ["minecraft:mossy_cobblestone_slab[type=bottom]", 0.16],
+            ]
+        )
+    )
+    shore_slab: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:sandstone_slab[type=bottom]", 0.55],
+                ["minecraft:smooth_sandstone_slab[type=bottom]", 0.25],
+                ["minecraft:andesite_slab[type=bottom]", 0.20],
+            ]
+        )
+    )
+    alpine_slab: WeightedPalette = field(
+        default_factory=lambda: WeightedPalette.from_pairs(
+            [
+                ["minecraft:stone_slab[type=bottom]", 0.42],
+                ["minecraft:andesite_slab[type=bottom]", 0.34],
+                ["minecraft:cobblestone_slab[type=bottom]", 0.24],
+            ]
+        )
+    )
 
     def __post_init__(self) -> None:
         if not (6.0 <= self.wavelength <= 14.0):
@@ -399,6 +433,8 @@ class StrataShaderConfig:
             )
         if self.gentle_slope_max >= self.steep_slope_min:
             raise WorldForgeError("gentle_slope_max は steep_slope_min より小さくする必要があります")
+        if self.slab_slope_min < 0.0 or self.slab_slope_min >= self.slab_slope_max:
+            raise WorldForgeError("slab_slope_min は 0 以上かつ slab_slope_max 未満である必要があります")
         if not self.cliff_bands:
             raise WorldForgeError("cliff_bands は1層以上必要です")
 
@@ -443,6 +479,43 @@ def load_strata_preset(path: Path | str | None = None) -> StrataShaderConfig:
         underwater_bed=WeightedPalette.from_pairs(materials["underwater_bed"]),
         alpine_surface=WeightedPalette.from_pairs(materials["alpine_surface"]),
         snow_surface=WeightedPalette.from_pairs(materials["snow_surface"]),
+        slab_slope_min=float(thresholds.get("slab_slope_min", 0.15)),
+        slab_slope_max=float(thresholds.get("slab_slope_max", 1.15)),
+        snow_layer_slope_max=float(thresholds.get("snow_layer_slope_max", 1.10)),
+        slope_slab=(
+            WeightedPalette.from_pairs(materials["slope_slab"])
+            if "slope_slab" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:stone_slab[type=bottom]", 0.36],
+                    ["minecraft:andesite_slab[type=bottom]", 0.30],
+                    ["minecraft:cobblestone_slab[type=bottom]", 0.18],
+                    ["minecraft:mossy_cobblestone_slab[type=bottom]", 0.16],
+                ]
+            )
+        ),
+        shore_slab=(
+            WeightedPalette.from_pairs(materials["shore_slab"])
+            if "shore_slab" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:sandstone_slab[type=bottom]", 0.55],
+                    ["minecraft:smooth_sandstone_slab[type=bottom]", 0.25],
+                    ["minecraft:andesite_slab[type=bottom]", 0.20],
+                ]
+            )
+        ),
+        alpine_slab=(
+            WeightedPalette.from_pairs(materials["alpine_slab"])
+            if "alpine_slab" in materials
+            else WeightedPalette.from_pairs(
+                [
+                    ["minecraft:stone_slab[type=bottom]", 0.42],
+                    ["minecraft:andesite_slab[type=bottom]", 0.34],
+                    ["minecraft:cobblestone_slab[type=bottom]", 0.24],
+                ]
+            )
+        ),
     )
 
 
@@ -460,6 +533,10 @@ class TerrainSpec:
     relief: float | None = None
     water_level: int | None = None
     shader: StrataShaderConfig | None = None
+    smooth_slopes: bool = False
+    snow_layers: bool = False
+    cold_biome: bool = False
+    vegetation: VegetationSpec | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_TERRAIN_KINDS:
@@ -481,6 +558,8 @@ class TerrainField:
     slope: np.ndarray  # shape=(size_z, size_x), dtype=float32
     water_level: int | None
     volume: BlockVolume
+    float_heights: np.ndarray | None = None
+    tree_placements: tuple[TreePlacement, ...] = ()
 
 
 def _generate_heightfield(spec: TerrainSpec) -> tuple[np.ndarray, int | None]:
@@ -589,6 +668,9 @@ def _build_volume_with_strata_shader(
     slope: np.ndarray,
     water_level: int | None,
     shader: StrataShaderConfig,
+    *,
+    slab_mask: np.ndarray | None = None,
+    snow_layer_counts: np.ndarray | None = None,
 ) -> BlockVolume:
     """傾斜・高度・3D 低周波ノイズに応じて地層シェーダを適用し BlockVolume を構築する。"""
     sx, sz, sy = spec.size_x, spec.size_z, spec.size_y
@@ -597,6 +679,11 @@ def _build_volume_with_strata_shader(
     max_y = int(heights.max())
     if water_level is not None:
         max_y = max(max_y, min(water_level, oy + sy - 1))
+    has_overlay = (slab_mask is not None and bool(np.any(slab_mask))) or (
+        snow_layer_counts is not None and bool(np.any(snow_layer_counts > 0))
+    )
+    if has_overlay:
+        max_y = min(max_y + 1, oy + sy - 1)
     active_sy = max_y - oy + 1
 
     # 3D ワールド座標グリッド (Y, Z, X)
@@ -663,6 +750,13 @@ def _build_volume_with_strata_shader(
     underwater_lut = _palette_lut(shader.underwater_bed)
     alpine_lut = _palette_lut(shader.alpine_surface)
     snow_lut = _palette_lut(shader.snow_surface)
+    slope_slab_lut = _palette_lut(shader.slope_slab)
+    shore_slab_lut = _palette_lut(shader.shore_slab)
+    alpine_slab_lut = _palette_lut(shader.alpine_slab)
+    snow_layer_luts = np.array(
+        [0] + [_reg_state(BlockState.of("minecraft:snow", layers=str(n))) for n in range(1, 8)],
+        dtype=np.uint16,
+    )
 
     source_names = (
         None,
@@ -677,6 +771,8 @@ def _build_volume_with_strata_shader(
         "terrain.surface.alpine",
         "terrain.surface.snow",
         "terrain.water",
+        "terrain.surface.slab",
+        "terrain.surface.snow_layer",
     )
     SRC_BEDROCK = 1
     SRC_DEEP = 2
@@ -689,6 +785,8 @@ def _build_volume_with_strata_shader(
     SRC_ALPINE = 9
     SRC_SNOW = 10
     SRC_WATER = 11
+    SRC_SLAB = 12
+    SRC_SNOW_LAYER = 13
 
     blocks = np.zeros((active_sy, sz, sx), dtype=np.uint16)
     sources = np.zeros((active_sy, sz, sx), dtype=np.uint8)
@@ -713,8 +811,9 @@ def _build_volume_with_strata_shader(
         0.5 * (y_int - h_min) / h_range,
     )
 
+    effective_snow_ratio = min(shader.snow_line_ratio, 0.25) if spec.cold_biome else shader.snow_line_ratio
     is_alpine = norm_y >= shader.alpine_rock_ratio
-    is_snow_band = norm_y >= shader.snow_line_ratio
+    is_snow_band = norm_y >= effective_snow_ratio
 
     if water_level is not None:
         is_underwater = h_grid < water_level
@@ -797,6 +896,79 @@ def _build_volume_with_strata_shader(
             blocks[water_mask] = water_idx
             sources[water_mask] = SRC_WATER
 
+    # 8. 緩斜面ハーフブロック・寒冷/高標高積雪層補間（直下支持固体・非水没・非急崖を厳格確認）
+    if has_overlay:
+        top_local = heights - oy
+        above_local = top_local + 1
+        in_bounds_above = above_local < active_sy
+        clamped_above = np.minimum(above_local, active_sy - 1)
+        zz_idx, xx_idx = np.meshgrid(
+            np.arange(sz, dtype=np.int32), np.arange(sx, dtype=np.int32), indexing="ij"
+        )
+        support_blocks = blocks[top_local, zz_idx, xx_idx]
+        above_blocks = blocks[clamped_above, zz_idx, xx_idx]
+        support_sources = sources[top_local, zz_idx, xx_idx]
+
+        # 直下が支持固体（空気・水以外）かつ配置先が空気で水面より上
+        valid_support = (
+            in_bounds_above
+            & (support_blocks != 0)
+            & (support_blocks != water_idx)
+            & (above_blocks == 0)
+            & (slope < shader.steep_slope_min)
+        )
+        if water_level is not None:
+            valid_support &= heights >= water_level
+
+        placed_overlay = np.zeros((sz, sx), dtype=bool)
+
+        # 8a. 積雪層（snow[layers=1..7]）を優先配置
+        if snow_layer_counts is not None:
+            snow_ok = (
+                valid_support
+                & (snow_layer_counts >= 1)
+                & (snow_layer_counts <= 7)
+                & (slope <= shader.snow_layer_slope_max)
+            )
+            if np.any(snow_ok):
+                sz_i, sx_i = np.nonzero(snow_ok)
+                ay_i = above_local[sz_i, sx_i]
+                layers_i = snow_layer_counts[sz_i, sx_i]
+                blocks[ay_i, sz_i, sx_i] = snow_layer_luts[layers_i]
+                sources[ay_i, sz_i, sx_i] = SRC_SNOW_LAYER
+                placed_overlay[sz_i, sx_i] = True
+
+        # 8b. 緩〜中斜面ハーフブロック（slab[type=bottom]）
+        if slab_mask is not None:
+            slab_ok = (
+                valid_support
+                & (~placed_overlay)
+                & slab_mask
+                & (slope >= shader.slab_slope_min)
+                & (slope <= shader.slab_slope_max)
+            )
+            if np.any(slab_ok):
+                sz_i, sx_i = np.nonzero(slab_ok)
+                ay_i = above_local[sz_i, sx_i]
+                ty_i = top_local[sz_i, sx_i]
+                u_vals = cluster_u[ty_i, sz_i, sx_i]
+                sup_src = support_sources[sz_i, sx_i]
+
+                chosen_slab = slope_slab_lut[shader.slope_slab.select_indices(u_vals)]
+                shore_sel = sup_src == SRC_SHORE
+                if np.any(shore_sel):
+                    chosen_slab[shore_sel] = shore_slab_lut[
+                        shader.shore_slab.select_indices(u_vals[shore_sel])
+                    ]
+                alpine_sel = sup_src == SRC_ALPINE
+                if np.any(alpine_sel):
+                    chosen_slab[alpine_sel] = alpine_slab_lut[
+                        shader.alpine_slab.select_indices(u_vals[alpine_sel])
+                    ]
+
+                blocks[ay_i, sz_i, sx_i] = chosen_slab
+                sources[ay_i, sz_i, sx_i] = SRC_SLAB
+
     # BlockVolume へ書き込み（不変 sourceId 付与）
     bounds = AABB(
         spec.origin,
@@ -823,21 +995,125 @@ def _build_volume_with_strata_shader(
     return volume
 
 
+def _compute_overlay_masks(
+    spec: TerrainSpec,
+    float_heights: np.ndarray,
+    water_level: int | None,
+    shader: StrataShaderConfig,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """連続ハイトフィールドからベース整数高さとハーフ/積雪層補間マスクを算出する。"""
+    oy = spec.origin.y
+    lo = oy + 1
+    hi = oy + spec.size_y - 1
+
+    if not spec.smooth_slopes and not spec.snow_layers:
+        heights = np.clip(np.rint(float_heights).astype(np.int32), lo, hi)
+        return heights, None, None
+
+    dz_f, dx_f = np.gradient(float_heights.astype(np.float32))
+    slope_f = np.hypot(dx_f, dz_f).astype(np.float32)
+
+    # 基準整数高さ
+    if spec.smooth_slopes:
+        q2 = np.floor(float_heights * 2.0 + 0.5).astype(np.int32)
+        is_half_step = (q2 & 1) == 1
+        heights = np.where(is_half_step, (q2 - 1) // 2, q2 // 2).astype(np.int32)
+    else:
+        is_half_step = np.zeros(float_heights.shape, dtype=bool)
+        heights = np.rint(float_heights).astype(np.int32)
+
+    snow_layer_counts: np.ndarray | None = None
+    snow_zone = np.zeros(float_heights.shape, dtype=bool)
+    if spec.snow_layers:
+        h_min = float(float_heights.min())
+        h_max = float(float_heights.max())
+        h_range = max(h_max - h_min, 1.0)
+        surf_norm_y = np.maximum(
+            (float_heights - float(oy)) / max(float(spec.size_y - 1), 1.0),
+            0.5 * (float_heights - h_min) / h_range,
+        )
+        effective_snow_ratio = (
+            min(shader.snow_line_ratio, 0.25) if spec.cold_biome else shader.snow_line_ratio
+        )
+        snow_zone = (
+            (surf_norm_y >= effective_snow_ratio)
+            & (slope_f <= min(shader.snow_layer_slope_max, shader.steep_slope_min - 1e-4))
+        )
+        if water_level is not None:
+            snow_zone &= np.floor(float_heights) >= water_level
+
+        floor_h = np.floor(float_heights).astype(np.int32)
+        heights = np.where(snow_zone, floor_h, heights)
+        frac = np.clip(float_heights - floor_h.astype(np.float32), 0.0, 0.9999)
+        layers = np.clip(np.floor(frac * 8.0).astype(np.int32), 0, 7)
+        snow_layer_counts = np.where(snow_zone, layers, 0).astype(np.int32)
+
+    heights = np.clip(heights, lo, hi)
+
+    slab_mask: np.ndarray | None = None
+    if spec.smooth_slopes:
+        # 4近傍の最大高さを求め、一段高い隣接ブロックの裾野で段差を橋渡しするセルのみハーフ化
+        padded = np.pad(heights, ((1, 1), (1, 1)), mode="edge")
+        max_nb = np.maximum.reduce(
+            [
+                padded[:-2, 1:-1],
+                padded[2:, 1:-1],
+                padded[1:-1, :-2],
+                padded[1:-1, 2:],
+            ]
+        )
+        slab_mask = (
+            is_half_step
+            & (~snow_zone)
+            & (max_nb >= heights + 1)
+            & (slope_f >= shader.slab_slope_min)
+            & (slope_f <= min(shader.slab_slope_max, shader.steep_slope_min - 1e-4))
+        )
+        if water_level is not None:
+            slab_mask &= heights >= water_level
+
+    return heights, slab_mask, snow_layer_counts
+
+
 def generate_basic_terrain(spec: TerrainSpec) -> TerrainField:
     """仕様 ``spec`` から決定論的に基本ハイトフィールド地形と地層シェーダ適用済み BlockVolume を生成する。"""
     shader = spec.shader if spec.shader is not None else load_strata_preset()
     float_heights, water_level = _generate_heightfield(spec)
-    heights = np.rint(float_heights).astype(np.int32)
-    heights = np.clip(heights, spec.origin.y + 1, spec.origin.y + spec.size_y - 1)
+    heights, slab_mask, snow_layer_counts = _compute_overlay_masks(
+        spec, float_heights, water_level, shader
+    )
 
     dz, dx = np.gradient(heights.astype(np.float32))
     slope = np.hypot(dx, dz).astype(np.float32)
 
-    volume = _build_volume_with_strata_shader(spec, heights, slope, water_level, shader)
-    return TerrainField(
+    volume = _build_volume_with_strata_shader(
+        spec,
+        heights,
+        slope,
+        water_level,
+        shader,
+        slab_mask=slab_mask,
+        snow_layer_counts=snow_layer_counts,
+    )
+    field = TerrainField(
         spec=spec,
         heights=heights,
         slope=slope,
         water_level=water_level,
         volume=volume,
+        float_heights=float_heights,
     )
+    if spec.vegetation is not None:
+        from worldforge.ir.vegetation import populate_vegetation
+
+        placements = populate_vegetation(field, spec.vegetation)
+        return TerrainField(
+            spec=field.spec,
+            heights=field.heights,
+            slope=field.slope,
+            water_level=field.water_level,
+            volume=field.volume,
+            float_heights=field.float_heights,
+            tree_placements=placements,
+        )
+    return field
