@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { Box3, PerspectiveCamera, Vector3 } from 'three'
 import { decodeScene } from '../src/scene/load'
-import { inspectCells, clipPlanes, localBox, type Bounds } from '../src/render/section_clip'
+import { CLIP_PLANE_EPSILON, inspectCells, clipPlanes, localBox, type Bounds } from '../src/render/section_clip'
 import { Overlays } from '../src/render/overlays'
 import { frameBounds, type View } from '../src/render/still'
 import { initialQuality } from '../src/render/quality'
@@ -27,6 +27,22 @@ it('両端を含む clipBox を原点補正し、全軸の外側を切る', () =
     expect(planes.every(plane => plane.distanceToPoint(p) >= 0)).toBe(v >= 0 && v <= 1)
   }
   expect(clipPlanes(null)).toEqual([])
+})
+
+it('境界面の微小な丸め誤差でクリップ破棄されないよう正のオフセットを保つ', () => {
+  expect(CLIP_PLANE_EPSILON).toBe(1e-3)
+  const planes = clipPlanes(localBox(bounds, [1, 0, 0]))
+  const eps = 1e-5
+  for (const axis of [0, 1, 2]) {
+    for (const v of [0 - eps, 0, 0 + eps, 1 - eps, 1, 1 + eps]) {
+      const p = new Vector3().setComponent(axis, v)
+      expect(planes.every(plane => plane.distanceToPoint(p) > 0)).toBe(true)
+    }
+    for (const v of [-0.1, 1.1]) {
+      const p = new Vector3().setComponent(axis, v)
+      expect(planes.some(plane => plane.distanceToPoint(p) < 0)).toBe(true)
+    }
+  }
 })
 
 it('同じ座標の違反と不変 ID を凡例で区別し、断面外の情報を消す', () => {
