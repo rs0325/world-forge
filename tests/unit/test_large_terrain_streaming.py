@@ -161,6 +161,9 @@ def test_different_tile_sizes_produce_identical_output(tmp_path: Path) -> None:
     spool_32 = RegionSpool(tmp_path / "tiles_32.spool", spec_32.bounds, store_sources=True)
     stats_32 = generate_large_terrain_to_spool(spec_32, spool_32)
     assert stats_32.tile_count == 9
+    report = verify_tile_boundary_continuity(spool_32)
+    assert report.tile_size == (32, 32)
+    assert report.x_boundaries_checked == report.z_boundaries_checked == 2
     _assert_spool_equals_volume(spool_32, vol)
 
 
@@ -330,9 +333,20 @@ def test_boundary_checker_detects_severed_tree(tmp_path: Path) -> None:
         clip_bounds=left_box,
     )
 
+    right.set(Vec3(16, 14, 8), BlockState.of("minecraft:oak_leaves"), source_id="vegetation.tree.oak.other.leaves")
+    right.set(Vec3(16, 25, 8), BlockState.of("minecraft:oak_log"), source_id="vegetation.tree.oak.other.trunk")
     spool = _write_two_tiles_spool(tmp_path / "severed_tree.spool", left, right)
     report = verify_tile_boundary_continuity(spool, tile_x=16, tile_z=16)
 
     assert not report.ok
     assert report.severed_trees >= 1
     assert any(i.kind == "SEVERED_TREE" for i in report.issues)
+
+
+def test_boundary_trunk_without_crossing_canopy_is_natural(tmp_path):
+    left = RegionVolume(AABB(Vec3(0, 0, 0), Vec3(15, 31, 15)))
+    right = RegionVolume(AABB(Vec3(16, 0, 0), Vec3(31, 31, 15)))
+    for y in range(5):
+        left.set(Vec3(15, y, 8), BlockState.of("minecraft:oak_log"), source_id="vegetation.tree.oak.15_8.trunk")
+    spool = _write_two_tiles_spool(tmp_path / "natural.spool", left, right)
+    assert verify_tile_boundary_continuity(spool, tile_x=16, tile_z=16).ok

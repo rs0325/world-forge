@@ -35,6 +35,12 @@ from worldforge.verify.contact import (
     is_air_state,
     is_valid_structural_contact,
 )
+from worldforge.verify.district_verify import (
+    detect_building_overlap_and_setback,
+    detect_district_entry_unreachable,
+    detect_street_clearance_intrusions,
+    verify_district,
+)
 from worldforge.verify.engine import VerificationEngine, suggest_camera_for_violation
 from worldforge.verify.pinhole import PinholeCandidate, detect_envelope_pinholes
 from worldforge.verify.semantic import (
@@ -48,6 +54,8 @@ from worldforge.verify.traversal import (
     WalkNode,
     analyze_traversal,
     detect_traversal_unreachable,
+    story_targets,
+    verify_traversal,
 )
 
 __all__ = [
@@ -76,11 +84,14 @@ __all__ = [
     "analyze_connectivity",
     "analyze_contacts",
     "analyze_traversal",
+    "detect_building_overlap_and_setback",
     "detect_cantilever_and_column_violations",
     "detect_clearance_intrusions",
+    "detect_district_entry_unreachable",
     "detect_edge_or_point_only_contacts",
     "detect_envelope_pinholes",
     "detect_forbidden_blocks",
+    "detect_street_clearance_intrusions",
     "detect_traversal_unreachable",
     "detect_ungrounded_components",
     "detect_vanilla_survival_violations",
@@ -89,5 +100,8 @@ __all__ = [
     "has_canonical_support",
     "is_air_state",
     "is_valid_structural_contact",
+    "story_targets",
     "suggest_camera_for_violation",
+    "verify_district",
+    "verify_traversal",
 ]

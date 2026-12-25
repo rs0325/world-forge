@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,7 +44,9 @@ import worldforge.fabricbridge.WorldBridgeBackend.FailedOperation;
  */
 public final class BridgeHttpServer implements AutoCloseable {
     private static final String BEARER_PREFIX = "Bearer ";
-    private static final long REQUEST_TIMEOUT_SECONDS = 60L;
+    private static final long REQUEST_TIMEOUT_SECONDS = TickBudgetedApplyQueue.TIMEOUT_SECONDS;
+    private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_OPS = 32768;
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
     private final BridgeConfig config;
@@ -188,6 +191,15 @@ public final class BridgeHttpServer implements AutoCloseable {
                 sendError(exchange, 400, "dx, dy, dz must be positive integers");
                 return;
             }
+            if (dx > 512 || dy > 512 || dz > 512 || (long) dx * dy * dz > 262144) {
+                sendError(exchange, 413, "region too large");
+                return;
+            }
+            if ((long) x + dx > Integer.MAX_VALUE || (long) y + dy > Integer.MAX_VALUE
+                || (long) z + dz > Integer.MAX_VALUE) {
+                sendError(exchange, 400, "region endpoint overflow");
+                return;
+            }
             boolean includeNbt = !"false".equalsIgnoreCase(query.getOrDefault("includeNbt", "true"));
             String dimension = query.get("dimension");
 
@@ -254,7 +266,12 @@ public final class BridgeHttpServer implements AutoCloseable {
 
             JsonObject payload;
             try (InputStream in = exchange.getRequestBody()) {
-                String raw = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                byte[] bytes = in.readNBytes(MAX_BODY_BYTES + 1);
+                if (bytes.length > MAX_BODY_BYTES) {
+                    sendError(exchange, 413, "request body too large");
+                    return;
+                }
+                String raw = new String(bytes, StandardCharsets.UTF_8);
                 JsonElement parsed = JsonParser.parseString(raw);
                 if (!parsed.isJsonObject()) {
                     sendError(exchange, 400, "request body must be a JSON object");
@@ -277,6 +294,10 @@ public final class BridgeHttpServer implements AutoCloseable {
                 return;
             }
 
+            if (opsElement.getAsJsonArray().size() > MAX_OPS) {
+                sendError(exchange, 413, "too many operations");
+                return;
+            }
             List<BlockOperation> ops;
             try {
                 ops = parseOperations(opsElement.getAsJsonArray());
@@ -286,18 +307,40 @@ public final class BridgeHttpServer implements AutoCloseable {
             }
 
             ApplyBatchResult result;
+            var future = applyQueue.submit(ops, suppressUpdates, spawnDrops, tickBudgetMs, dimension);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(REQUEST_TIMEOUT_SECONDS);
             try {
-                result = applyQueue
-                    .submit(ops, suppressUpdates, spawnDrops, tickBudgetMs, dimension)
-                    .get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            } catch (TimeoutException ex) {
+                while (true) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) {
+                        throw new TimeoutException();
+                    }
+                    try {
+                        result = future.get(Math.min(remaining, 250_000_000L), TimeUnit.NANOSECONDS);
+                        break;
+                    } catch (TimeoutException waiting) {
+                        // 待機中も JSON の先頭空白を書き込み、切断を検知する。
+                        if (exchange.getResponseCode() < 0) {
+                            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+                            exchange.sendResponseHeaders(200, 0);
+                        }
+                        exchange.getResponseBody().write(' ');
+                        exchange.getResponseBody().flush();
+                    }
+                }
+            } catch (TimeoutException | CancellationException ex) {
+                future.cancel(false);
                 sendError(exchange, 504, "apply timed out waiting for server ticks");
                 return;
             } catch (ExecutionException ex) {
                 Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                 sendError(exchange, 500, safeMessage(cause));
                 return;
+            } catch (IOException ex) {
+                future.cancel(false);
+                throw ex;
             } catch (InterruptedException ex) {
+                future.cancel(false);
                 Thread.currentThread().interrupt();
                 sendError(exchange, 503, "interrupted");
                 return;
@@ -374,7 +417,7 @@ public final class BridgeHttpServer implements AutoCloseable {
             throw new IllegalArgumentException("missing integer field '" + key + "' at index " + index);
         }
         try {
-            return obj.get(key).getAsInt();
+            return Integer.parseInt(obj.get(key).getAsString());
         } catch (RuntimeException ex) {
             throw new IllegalArgumentException("invalid integer field '" + key + "' at index " + index);
         }
@@ -449,8 +492,10 @@ public final class BridgeHttpServer implements AutoCloseable {
 
     private static void sendJson(HttpExchange exchange, int status, JsonElement body) throws IOException {
         byte[] bytes = GSON.toJson(body).getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        exchange.sendResponseHeaders(status, bytes.length);
+        if (exchange.getResponseCode() < 0) {
+            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+            exchange.sendResponseHeaders(status, bytes.length);
+        }
         try (OutputStream out = exchange.getResponseBody()) {
             out.write(bytes);
         }

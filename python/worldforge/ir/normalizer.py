@@ -7,6 +7,8 @@ import re
 from collections.abc import Mapping, MutableMapping
 from typing import Any
 
+from worldforge.ir.compound_roof import RoofWing, wing_footprint
+from worldforge.ir.parts import resolve_part_template
 from worldforge.ir.schema import (
     AUTHORING_IR_VERSION,
     NORMALIZED_IR_VERSION,
@@ -25,6 +27,7 @@ from worldforge.model.vec import Vec3
 CARDINAL_HOSTS = ("north", "south", "east", "west")
 HORIZONTAL_HOSTS = ("floor", "ceiling")
 ALL_HOSTS = (*CARDINAL_HOSTS, *HORIZONTAL_HOSTS, "eaves", "gable")
+SUPPORTED_ROOF_TYPES = ("gable", "hip", "gable_multi", "irimoya")
 
 # 基準方位 south (+Z) から各方位への Y 軸時計回り回転角（度）
 _FACING_ROTATION_DEG: dict[str, int] = {
@@ -407,6 +410,58 @@ def _infer_entry_anchor(
     return frame.to_world(span_u // 2, 0, 0)
 
 
+def _wing_pair(raw: Mapping[str, Any], pair: str, a: str, b: str) -> tuple[int, int]:
+    values = raw.get(pair, (raw.get(a), raw.get(b)))
+    if (pair in raw and (a in raw or b in raw)) or not (
+        isinstance(values, (list, tuple)) and len(values) == 2 and all(type(n) is int for n in values)
+    ):
+        raise WorldForgeError(f"屋根 wing には {pair} または {a}, {b} の整数2要素が必要です")
+    return values[0], values[1]
+
+
+def building_wings(building: NormalizedBuilding) -> tuple[RoofWing, ...]:
+    """屋根と躯体で共有する翼を返す。省略時は建物の矩形を使う。"""
+    if building.roof and building.roof.wings:
+        return tuple(
+            RoofWing(w["x0"], w["z0"], w["width"], w["depth"], axis=w.get("axis"),
+                     overhang=w.get("overhang"), wing_id=w.get("wingId", ""))
+            for w in building.roof.wings
+        )
+    return (RoofWing(*building.origin, *building.size, axis=building.roof.axis if building.roof else None, wing_id=building.id),)
+
+
+def _validate_wing_parts(building: NormalizedBuilding, catalog: Mapping[str, Any]) -> None:
+    roof = building.roof
+    if not roof or not roof.wings:
+        return
+    mask = wing_footprint(building_wings(building))
+    eaves = ("north", "south") if roof.axis == "x" else ("east", "west")
+    gables = ("east", "west") if roof.axis == "x" else ("north", "south")
+    for scope in (*building.stories, roof):
+        for part in scope.parts:
+            hosts = {"eaves": eaves, "gable": gables}.get(part.host, (part.host,))
+            for host in hosts:
+                horizontal = host in HORIZONTAL_HOSTS
+                if horizontal:
+                    frame = make_horizontal_frame(host, building.facing, building.origin, building.size, 0)
+                    span = horizontal_host_span(building.facing, building.size)
+                else:
+                    frame = make_wall_frame(host, building.origin, building.size, 0)
+                    span = wall_host_span(host, building.size, 1 if scope is roof else scope.height - 1)
+                _, (width, depth), _ = resolve_part_template(part, span, catalog)
+                starts = (part.u if part.u is not None else (span[0] - width) // 2,)
+                if part.host in ("eaves", "gable") and part.u is None:
+                    starts = (0, span[0] // 2, span[0] - 1)
+                v = part.v if part.v is not None else span[1] // 2
+                for start in starts:
+                    for u in range(start, start + width):
+                        for offset in range(depth if horizontal else 1):
+                            pos = frame.to_world(u, v + offset, 0)
+                            outside = pos + frame.w_axis
+                            if (pos.x, pos.z) not in mask or (not horizontal and (outside.x, outside.z) in mask):
+                                raise WorldForgeError(f"部品 {part.source_id} の配置先が翼のホスト範囲外です")
+
+
 def normalize_authoring_ir(
     ir_data: Mapping[str, Any] | NormalizedIR,
     *,
@@ -535,7 +590,7 @@ def normalize_authoring_ir(
         roof: NormalizedRoof | None = None
         if raw_roof:
             roof_type = str(raw_roof.get("type", "gable"))
-            if roof_type != "gable":
+            if roof_type not in SUPPORTED_ROOF_TYPES:
                 raise WorldForgeError(f"未対応の屋根タイプです: {roof_type!r}")
             axis = str(raw_roof.get("axis", "x"))
             if axis not in ("x", "z"):
@@ -544,6 +599,83 @@ def normalize_authoring_ir(
             if overhang < 0:
                 raise WorldForgeError(f"屋根 overhang は 0 以上が必要です: {overhang}")
             backing = bool(raw_roof.get("backing", True))
+            raw_hip_h = raw_roof.get("irimoyaHipHeight", raw_roof.get("irimoya_hip_height"))
+            irimoya_hip_height: int | None = None
+            if raw_hip_h is not None:
+                irimoya_hip_height = int(raw_hip_h)
+                if irimoya_hip_height < 1:
+                    raise WorldForgeError(
+                        f"屋根 irimoyaHipHeight は 1 以上が必要です: {irimoya_hip_height}"
+                    )
+
+            normalized_wings: list[dict[str, Any]] = []
+            for w_idx, raw_w in enumerate(raw_roof.get("wings", ()), start=1):
+                if not isinstance(raw_w, Mapping):
+                    raise WorldForgeError("屋根 wing はオブジェクトで指定してください")
+                w_x0, w_z0 = _wing_pair(raw_w, "origin", "x0", "z0")
+                w_width, w_depth = _wing_pair(raw_w, "size", "width", "depth")
+                if w_width < 3 or w_depth < 3:
+                    raise WorldForgeError(
+                        f"屋根 wing の幅・奥行は 3 以上が必要です: width={w_width}, depth={w_depth}"
+                    )
+                wing_entry: dict[str, Any] = {
+                    "x0": w_x0,
+                    "z0": w_z0,
+                    "width": w_width,
+                    "depth": w_depth,
+                    "wingId": str(raw_w.get("wingId", raw_w.get("wing_id", raw_w.get("id", f"wing_{w_idx}")))),
+                }
+                if raw_w.get("axis") is not None:
+                    w_axis = str(raw_w["axis"])
+                    if w_axis not in ("x", "z"):
+                        raise WorldForgeError(f"屋根 wing axis は 'x' または 'z' が必要です: {w_axis!r}")
+                    wing_entry["axis"] = w_axis
+                if raw_w.get("overhang") is not None:
+                    w_oh = int(raw_w["overhang"])
+                    if w_oh < 0:
+                        raise WorldForgeError(f"屋根 wing overhang は 0 以上が必要です: {w_oh}")
+                    wing_entry["overhang"] = w_oh
+                normalized_wings.append(wing_entry)
+
+            normalized_dormers: list[dict[str, Any]] = []
+            for d_idx, raw_d in enumerate(raw_roof.get("dormers", ()), start=1):
+                d_face = str(raw_d["face"])
+                if d_face not in CARDINAL_HOSTS:
+                    raise WorldForgeError(f"ドーマー face が不正です: {d_face!r}")
+                raw_cu = raw_d.get("centerU", raw_d.get("center_u", raw_d.get("u")))
+                if raw_cu is not None:
+                    center_u = int(raw_cu)
+                else:
+                    center_u = (
+                        origin_xz[0] + size_wd[0] // 2
+                        if d_face in ("north", "south")
+                        else origin_xz[1] + size_wd[1] // 2
+                    )
+                d_width = int(raw_d.get("width", 3))
+                if d_width < 3:
+                    raise WorldForgeError(f"ドーマー width は 3 以上が必要です: {d_width}")
+                d_win_h = int(raw_d.get("windowHeight", raw_d.get("window_height", 2)))
+                if d_win_h < 1:
+                    raise WorldForgeError(f"ドーマー windowHeight は 1 以上が必要です: {d_win_h}")
+                d_oh = int(raw_d.get("overhang", 1))
+                if d_oh < 0:
+                    raise WorldForgeError(f"ドーマー overhang は 0 以上が必要です: {d_oh}")
+                dormer_entry: dict[str, Any] = {
+                    "face": d_face,
+                    "centerU": center_u,
+                    "width": d_width,
+                    "windowHeight": d_win_h,
+                    "overhang": d_oh,
+                    "dormerId": str(raw_d.get("dormerId", raw_d.get("dormer_id", raw_d.get("id", f"dormer_{d_idx}")))),
+                }
+                raw_fc = raw_d.get("frontCoord", raw_d.get("front_coord"))
+                if raw_fc is not None:
+                    dormer_entry["frontCoord"] = int(raw_fc)
+                raw_by = raw_d.get("baseY", raw_d.get("base_y"))
+                if raw_by is not None:
+                    dormer_entry["baseY"] = int(raw_by)
+                normalized_dormers.append(dormer_entry)
+
             roof_source_id = f"{b_id}.roof"
             r_roles = _merge_roles(b_roles, raw_roof.get("roles"))
             raw_roof_parts = raw_roof.get("parts", ())
@@ -579,6 +711,9 @@ def normalize_authoring_ir(
                 base_y=cursor_y + 1,
                 roles=r_roles,
                 parts=roof_parts,
+                irimoya_hip_height=irimoya_hip_height,
+                wings=tuple(normalized_wings),
+                dormers=tuple(normalized_dormers),
             )
 
         stories_tuple = tuple(stories)
@@ -603,6 +738,8 @@ def normalize_authoring_ir(
                 roof=roof,
             )
         )
+
+        _validate_wing_parts(buildings[-1], resolved_catalog)
 
     site_base_y = min(b.base_y for b in buildings)
     site: dict[str, Any] = {"mode": "flat_virtual", "groundY": site_base_y}

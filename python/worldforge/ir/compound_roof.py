@@ -186,17 +186,23 @@ class CompoundRoofResult:
     bounds: AABB | None
 
 
+def wing_footprint(wings: Sequence[RoofWing]) -> set[tuple[int, int]]:
+    """軒の張り出しを除いた全翼の占有範囲をワールド座標で返す。"""
+    return {
+        (x, z) for w in wings
+        for x in range(w.x0, w.x1 + 1)
+        for z in range(w.z0, w.z1 + 1)
+    }
+
+
 def _build_masks(
     wings: Sequence[RoofWing],
     default_overhang: int,
 ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
-    wall_mask: set[tuple[int, int]] = set()
+    wall_mask = wing_footprint(wings)
     roof_mask: set[tuple[int, int]] = set()
     for w in wings:
         oh = w.resolved_overhang(default_overhang)
-        for x in range(w.x0, w.x1 + 1):
-            for z in range(w.z0, w.z1 + 1):
-                wall_mask.add((x, z))
         for x in range(w.x0 - oh, w.x1 + oh + 1):
             for z in range(w.z0 - oh, w.z1 + oh + 1):
                 roof_mask.add((x, z))
@@ -477,12 +483,11 @@ def _dormer_geometry(
 
     # 内側へ進み、ベース屋根高さがドーマー棟高さに達する位置まで伸ばす
     w_back = w_front
-    for step in range(1, 32):
-        cand_w = w_front + inward_step * step
-        bh = _base_h_at(dormer.center_u, cand_w)
+    while True:
+        w_back += inward_step
+        bh = _base_h_at(dormer.center_u, w_back)
         if bh < 0:
-            break
-        w_back = cand_w
+            raise WorldForgeError(f"ドーマー {dormer.dormer_id!r} が母屋屋根面に接合しません")
         if roof_base_y + bh >= dormer_ridge_y:
             break
 
@@ -493,7 +498,7 @@ def _apply_dormer(
     volume: BlockVolume,
     spec: CompoundRoofSpec,
     dormer: DormerSpec,
-    wall_mask: set[tuple[int, int]],
+    geometry: tuple[int, int, int, int, int, int, int],
     base_heights: Mapping[tuple[int, int], int],
     *,
     dormer_wall_block: BlockState,
@@ -506,9 +511,7 @@ def _apply_dormer(
     ridge_cap_block: BlockState,
 ) -> tuple[list[Vec3], list[Vec3], list[ClearanceReservation]]:
     """屋根斜面へ直交突出する切妻ドーマー（屋根・谷接合・チーク壁・窓開口・内部 carve）を展開する。"""
-    u_lo, u_hi, w_front, w_back, win_y_lo, win_y_hi, dormer_ridge_y = _dormer_geometry(
-        dormer, wall_mask, base_heights, spec.base_y
-    )
+    u_lo, u_hi, w_front, w_back, win_y_lo, win_y_hi, dormer_ridge_y = geometry
     oh = dormer.overhang
     dormer_eave_y = win_y_hi + 1
     is_ns = dormer.face in ("north", "south")
@@ -763,6 +766,7 @@ def compile_compound_roof(
     else:
         raise WorldForgeError(f"未対応の roof_type です: {spec.roof_type!r}")
 
+    dormers = [(d, _dormer_geometry(d, wall_mask, heights, spec.base_y)) for d in spec.dormers]
     gable_wall_block = resolve_role_block(roles, "gable_wall", "minecraft:oak_planks")
     backing_full_block = resolve_role_block(roles, "roof_backing_full", "minecraft:spruce_planks")
     valley_backing_block = resolve_role_block(roles, "roof_valley_backing", "minecraft:spruce_planks")
@@ -995,12 +999,12 @@ def compile_compound_roof(
 
     # 3. ドーマー展開（指定時）
     clearances: list[ClearanceReservation] = []
-    for dormer in spec.dormers:
+    for dormer, geometry in dormers:
         d_ridge, d_valley, d_clr = _apply_dormer(
             volume,
             spec,
             dormer,
-            wall_mask,
+            geometry,
             heights,
             dormer_wall_block=dormer_wall_block,
             glazing_block=glazing_block,

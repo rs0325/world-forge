@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from worldforge.blockdata.physical import get_default_physical_shape_registry
+from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker, AutoStateResult
 from worldforge.ir.compiler import compile_authoring_ir
@@ -29,9 +29,11 @@ from worldforge.ir.compound_roof import (
     RoofKind,
     RoofWing,
     compile_compound_roof,
+    wing_footprint,
 )
 from worldforge.ir.parts import resolve_role_block
 from worldforge.ir.schema import ClearanceReservation
+from worldforge.ir.vertical_support import supported_climbers
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
@@ -484,16 +486,19 @@ def _apply_vertical_access(
     base_y: int,
     prefix: str,
     roles: Mapping[str, str],
+    physical_shapes: Mapping[str, BlockPhysicalShape],
 ) -> list[Vec3]:
     """棟ボリュームへはしご / 足場シャフトを配置し、上端の到達ターゲット座標を返す。"""
     wall_block = resolve_role_block(roles, "wall", "minecraft:oak_planks")
     extra_targets: list[Vec3] = []
+    shafts: set[Vec3] = set()
 
     for idx, va in enumerate(access_specs, start=1):
         ax = plot_origin[0] + va.position[0] if va.relative else va.position[0]
         az = plot_origin[1] + va.position[1] if va.relative else va.position[1]
         y0 = base_y + va.y_start if va.relative else va.y_start
         y1 = base_y + va.y_end if va.relative else va.y_end
+        shafts.update(Vec3(ax, y, az) for y in range(y0, y1 + 1))
         sid = f"{prefix}.vertical_access.{va.kind}_{idx}"
 
         if va.kind == "ladder":
@@ -542,16 +547,22 @@ def _apply_vertical_access(
         else:
             extra_targets.append(Vec3(ax, y1 + 1, az))
 
+    if shafts:
+        unsupported = shafts - supported_climbers(
+            volume, lambda state: physical_shape_for_state(state, runtime_shapes=physical_shapes)
+        )
+        if unsupported:
+            raise WorldForgeError(f"はしご・足場の支持がありません: {next(iter(unsupported))}")
     return extra_targets
 
 
 def _building_roles_from_palette(
     palette: Mapping[str, str],
     overrides: Mapping[str, str],
+    enforce_palette: bool,
 ) -> dict[str, str]:
     roles = {k: v for k, v in palette.items() if k in _BUILDING_PALETTE_KEYS}
-    roles.update(overrides)
-    return roles
+    return {**overrides, **roles} if enforce_palette else {**roles, **overrides}
 
 
 def _compile_authoring_plot(
@@ -566,7 +577,7 @@ def _compile_authoring_plot(
     spec = plot.building
     assert spec.authoring_ir is not None
     ir_copy = copy.deepcopy(dict(spec.authoring_ir))
-    palette_roles = _building_roles_from_palette(palette, spec.role_overrides)
+    palette_roles = _building_roles_from_palette(palette, spec.role_overrides, enforce_palette)
 
     # 街区共通パレットを最上位 roles へ注入し、enforce_palette=True なら棟単位にも統制適用
     existing_top_roles = dict(ir_copy.get("roles", {})) if isinstance(ir_copy.get("roles"), Mapping) else {}
@@ -589,8 +600,10 @@ def _compile_authoring_plot(
         b.setdefault("baseY", base_y)
         b.setdefault("facing", plot.facing)
         if enforce_palette:
-            b_roles = dict(b.get("roles", {})) if isinstance(b.get("roles"), Mapping) else {}
-            b["roles"] = {**b_roles, **palette_roles}
+            for scope in (b, *b.get("stories", ()), b.get("roof")):
+                if scope:
+                    for item in (scope, *scope.get("parts", ())):
+                        item["roles"] = {**(item.get("roles") or {}), **palette_roles}
 
     compiled = compile_authoring_ir(
         ir_copy,
@@ -605,6 +618,7 @@ def _compile_authoring_plot(
         base_y=base_y,
         prefix=prefix,
         roles=palette_roles,
+        physical_shapes=physical_shapes,
     )
 
     # 全セルへ階層的 sourceId プレフィックスを付与した独立ボリュームを生成
@@ -694,11 +708,13 @@ def _compile_compound_plot(
     base_y: int,
     prefix: str,
     palette: Mapping[str, str],
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    enforce_palette: bool,
 ) -> tuple[BlockVolume, CompiledDistrictBuilding]:
     spec = plot.building
     cfg = spec.compound
     assert cfg is not None
-    roles = _building_roles_from_palette(palette, spec.role_overrides)
+    roles = _building_roles_from_palette(palette, spec.role_overrides, enforce_palette)
 
     ox, oz = plot.origin
     shifted_wings = tuple(
@@ -739,11 +755,7 @@ def _compile_compound_plot(
         for d in cfg.dormers
     )
 
-    wall_mask: set[tuple[int, int]] = set()
-    for w in shifted_wings:
-        for x in range(w.x0, w.x1 + 1):
-            for z in range(w.z0, w.z1 + 1):
-                wall_mask.add((x, z))
+    wall_mask = wing_footprint(shifted_wings)
 
     foundation_block = resolve_role_block(roles, "foundation", "minecraft:stone_bricks")
     floor_block = resolve_role_block(roles, "floor", "minecraft:oak_planks")
@@ -935,6 +947,7 @@ def _compile_compound_plot(
         base_y=base_y,
         prefix=prefix,
         roles=roles,
+        physical_shapes=physical_shapes,
     )
 
     occupied = frozenset(pos for pos, st in vol if st.id != "minecraft:air")
@@ -1151,6 +1164,8 @@ def compile_district(
                 base_y=plot_base_y,
                 prefix=prefix,
                 palette=palette,
+                physical_shapes=physical_shapes,
+                enforce_palette=spec.enforce_palette,
             )
         compiled_pairs.append((plot, b_vol, meta))
         building_clearances.extend(meta.clearances)

@@ -91,12 +91,15 @@ public final class MinecraftServerBackend implements WorldBridgeBackend {
         String dimension
     ) {
         ServerLevel level = resolveLevel(dimension);
+        int endX = Math.addExact(x0, dx);
+        int endY = Math.addExact(y0, dy);
+        int endZ = Math.addExact(z0, dz);
         List<BlockEntry> entries = new ArrayList<>();
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
-        for (int y = y0; y < y0 + dy; y++) {
-            for (int z = z0; z < z0 + dz; z++) {
-                for (int x = x0; x < x0 + dx; x++) {
+        for (int y = y0; y < endY; y++) {
+            for (int z = z0; z < endZ; z++) {
+                for (int x = x0; x < endX; x++) {
                     cursor.set(x, y, z);
                     BlockState state = level.getBlockState(cursor);
                     if (state.isAir()) {
@@ -137,24 +140,53 @@ public final class MinecraftServerBackend implements WorldBridgeBackend {
         BlockPos pos = new BlockPos(op.x(), op.y(), op.z());
 
         int flags = computeSetBlockFlags(suppressUpdates, spawnDrops);
-        level.setBlock(pos, targetState, flags);
+        CompoundTag tag = op.nbt() == null || op.nbt().isJsonNull() ? null : parseNbtElement(op.nbt());
+        if (tag != null && !targetState.hasBlockEntity()) {
+            throw new IllegalArgumentException("BlockEntity を持たないブロックです: " + op.id());
+        }
+        BlockState previous = level.getBlockState(pos);
+        BlockEntity entity = level.getBlockEntity(pos);
+        CompoundTag saved = entity == null ? null : entity.saveWithFullMetadata(level.registryAccess());
+        writeWithRollback(
+            () -> writeBlock(level, pos, targetState, flags, tag),
+            () -> writeBlock(level, pos, previous, computeSetBlockFlags(true, false), saved)
+        );
+    }
 
-        if (op.nbt() != null && !op.nbt().isJsonNull() && !targetState.isAir()) {
+    static void writeWithRollback(Runnable write, Runnable restore) {
+        try {
+            write.run();
+        } catch (RuntimeException failure) {
+            try {
+                restore.run();
+            } catch (RuntimeException rollback) {
+                failure.addSuppressed(rollback);
+                throw new IllegalStateException("復元失敗: " + rollback.getMessage() + " / " + failure.getMessage(), failure);
+            }
+            throw failure;
+        }
+    }
+
+    private static void writeBlock(ServerLevel level, BlockPos pos, BlockState state, int flags, CompoundTag tag) {
+        if (!level.getBlockState(pos).equals(state)) {
+            boolean changed = level.setBlock(pos, state, flags);
+            if (!level.getBlockState(pos).equals(state) || !changed) {
+                throw new IllegalStateException("ブロック状態を設定できません: " + pos);
+            }
+        }
+        if (tag != null) {
             BlockEntity be = level.getBlockEntity(pos);
             if (be == null) {
-                throw new IllegalArgumentException(
-                    "BlockEntity が存在しないブロックへ NBT を適用できません: " + op.id()
-                );
+                throw new IllegalStateException("BlockEntity が存在しません: " + pos);
             }
-            CompoundTag compound = parseNbtElement(op.nbt());
-            ValueInput input = TagValueInput.create(
-                ProblemReporter.DISCARDING,
-                level.registryAccess(),
-                compound
-            );
+            ProblemReporter.Collector problems = new ProblemReporter.Collector();
+            ValueInput input = TagValueInput.create(problems, level.registryAccess(), tag);
             be.loadWithComponents(input);
+            if (problems.hasErrors()) {
+                throw new IllegalArgumentException(problems.getReport());
+            }
             be.setChanged();
-            level.sendBlockUpdated(pos, targetState, targetState, Block.UPDATE_CLIENTS);
+            level.sendBlockUpdated(pos, state, state, Block.UPDATE_CLIENTS);
         }
     }
 
@@ -263,13 +295,16 @@ public final class MinecraftServerBackend implements WorldBridgeBackend {
         return prop.getName(state.getValue(prop));
     }
 
-    private static CompoundTag parseNbtElement(JsonElement element) {
+    static CompoundTag parseNbtElement(JsonElement element) {
         if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
             return parseSnbt(element.getAsString());
         }
         if (element.isJsonObject()) {
             JsonObject obj = element.getAsJsonObject();
-            if (obj.size() == 1 && obj.has("snbt") && obj.get("snbt").isJsonPrimitive()) {
+            if (obj.size() == 1 && obj.has("snbt")) {
+                if (!obj.get("snbt").isJsonPrimitive() || !obj.getAsJsonPrimitive("snbt").isString()) {
+                    throw new IllegalArgumentException("SNBT は文字列で指定してください");
+                }
                 return parseSnbt(obj.get("snbt").getAsString());
             }
             Tag converted = JsonOps.INSTANCE.convertTo(NbtOps.INSTANCE, obj);

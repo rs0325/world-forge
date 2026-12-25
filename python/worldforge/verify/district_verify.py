@@ -67,13 +67,6 @@ def _aabb_intersects_3d(a: AABB, b: AABB) -> bool:
     )
 
 
-def _aabb_intersection_3d(a: AABB, b: AABB) -> AABB:
-    return AABB(
-        Vec3(max(a.min.x, b.min.x), max(a.min.y, b.min.y), max(a.min.z, b.min.z)),
-        Vec3(min(a.max.x, b.max.x), min(a.max.y, b.max.y), min(a.max.z, b.max.z)),
-    )
-
-
 def _horizontal_gap_xz(a: AABB, b: AABB) -> int:
     """2 つの 3D AABB の水平 (XZ) チェビシェフ空きセル数（0 = 隣接または重複）を返す。"""
     if a.max.x < b.min.x:
@@ -107,20 +100,16 @@ def detect_building_overlap_and_setback(
         a = buildings[i]
         for j in range(i + 1, len(buildings)):
             b = buildings[j]
-            shared_cells = a.occupied_cells & b.occupied_cells
-            env_intersects = _aabb_intersects_3d(a.envelope_bounds, b.envelope_bounds)
-
-            if shared_cells or env_intersects:
+            shared_cells = (
+                a.occupied_cells & b.occupied_cells
+                if _aabb_intersects_3d(a.envelope_bounds, b.envelope_bounds) else ()
+            )
+            if shared_cells:
                 overlap_idx += 1
-                if shared_cells:
-                    ordered_cells = tuple(sorted(shared_cells, key=lambda p: (p.y, p.z, p.x)))
-                    bounds = AABB.from_points(ordered_cells)
-                    assert bounds is not None
-                    detail = f"重複セル {len(ordered_cells)} 個"
-                else:
-                    bounds = _aabb_intersection_3d(a.envelope_bounds, b.envelope_bounds)
-                    ordered_cells = (bounds.min,)
-                    detail = "軒先・外接境界の 3D 干渉"
+                ordered_cells = tuple(sorted(shared_cells, key=lambda p: (p.y, p.z, p.x)))
+                bounds = AABB.from_points(ordered_cells)
+                assert bounds is not None
+                detail = f"重複セル {len(ordered_cells)} 個"
                 violations.append(
                     ViolationItem(
                         violation_id=f"building_overlap_{overlap_idx}",
@@ -139,6 +128,15 @@ def detect_building_overlap_and_setback(
                 continue
 
             gap_xz = _horizontal_gap_xz(a.envelope_bounds, b.envelope_bounds)
+            if gap_xz >= min_setback:
+                continue
+            columns_a = {(p.x, p.z): p for p in a.occupied_cells}
+            columns_b = {(p.x, p.z): p for p in b.occupied_cells}
+            gap_xz, first, second = min(
+                ((max(0, abs(x - u) - 1, abs(z - w) - 1), pa, pb)
+                 for (x, z), pa in columns_a.items() for (u, w), pb in columns_b.items()),
+                key=lambda pair: pair[0],
+            )
             if gap_xz < min_setback:
                 setback_idx += 1
                 union_bounds = AABB(
@@ -161,7 +159,7 @@ def detect_building_overlap_and_setback(
                         severity="error",
                         source_id=b.source_id_prefix,
                         bounds=union_bounds,
-                        cells=(a.envelope_bounds.max, b.envelope_bounds.min),
+                        cells=(first, second),
                         message=(
                             f"区画 {a.plot_id!r} ({a.building_id}) と区画 {b.plot_id!r} ({b.building_id}) の"
                             f"水平セットバックが {gap_xz} マスで最小基準 {min_setback} マス未満です。"

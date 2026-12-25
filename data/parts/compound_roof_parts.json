@@ -64,7 +64,7 @@
       "category": "opening",
       "stage": "openings_trims",
       "structural": false,
-      "allowedHosts": ["north", "south", "east", "west", "roof"],
+      "allowedHosts": ["north", "south", "east", "west"],
       "minSize": [3, 2],
       "defaultSize": [3, 3],
       "fallbackChain": ["opening.recessed_window", "opening.slit_window"],
@@ -86,7 +86,7 @@
       "category": "trim",
       "stage": "openings_trims",
       "structural": false,
-      "allowedHosts": ["roof", "ridge", "gable"],
+      "allowedHosts": ["gable"],
       "minSize": [1, 1],
       "defaultSize": [1, 2],
       "fallbackChain": [],
@@ -103,7 +103,7 @@
       "category": "eave",
       "stage": "envelope_roof",
       "structural": false,
-      "allowedHosts": ["eaves", "roof", "north", "south", "east", "west"],
+      "allowedHosts": ["eaves", "north", "south", "east", "west"],
       "minSize": [1, 1],
       "defaultSize": [1, 1],
       "fallbackChain": [],
@@ -113,23 +113,6 @@
       "defaultRoles": {
         "roof_backing": "roof_backing",
         "roof_stairs": "roof_stairs"
-      }
-    },
-    "trim.valley_flashing": {
-      "shortType": "valley_flashing",
-      "category": "trim",
-      "stage": "envelope_roof",
-      "structural": false,
-      "allowedHosts": ["roof", "valley"],
-      "minSize": [1, 1],
-      "defaultSize": [1, 1],
-      "fallbackChain": [],
-      "generator": "backed_bargeboard",
-      "compoundRoofPart": "valley_flashing",
-      "clearances": [],
-      "defaultRoles": {
-        "roof_valley_backing": "roof_valley_backing",
-        "roof_backing_full": "roof_backing_full"
       }
     }
   }

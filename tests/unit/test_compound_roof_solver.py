@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+import json
+
+import jsonschema
 import pytest
+
+from worldforge.ir.compiler import compile_authoring_ir
+from worldforge.ir.normalizer import normalize_authoring_ir
+from worldforge.model.errors import WorldForgeError
 
 from worldforge.ir.compound_roof import (
     CompoundRoofSpec,
@@ -518,7 +525,6 @@ def test_compound_roof_parts_catalog_loads_and_schema_compatible() -> None:
         "opening.dormer_window",
         "trim.ridge_finial",
         "eave.hip_corner_trim",
-        "trim.valley_flashing",
     ):
         assert part_name in parts
         spec = parts[part_name]
@@ -535,3 +541,79 @@ def test_compound_roof_parts_catalog_loads_and_schema_compatible() -> None:
             "defaultRoles",
         ):
             assert field_name in spec, f"{part_name} に必須フィールド {field_name} がありません"
+
+
+def _wing_ir():
+    return {
+        "irVersion": "worldforge.authoring.v1",
+        "style": "compound_cottage",
+        "buildings": [{
+            "id": "house",
+            "size": [11, 13],
+            "stories": [{"id": "s1", "height": 4}],
+            "roof": {"type": "gable_multi", "wings": [
+                {"origin": [0, 0], "size": [11, 7], "axis": "x"},
+                {"x0": 0, "z0": 7, "width": 6, "depth": 6, "axis": "z"},
+            ]},
+        }],
+    }
+
+
+def test_authoring_wing_shell_and_pinhole():
+    ir = _wing_ir()
+    vol = compile_authoring_ir(ir).volume
+    assert all(vol.get(Vec3(9, y, 10)) is None for y in range(5))
+    assert vol.get(Vec3(5, 2, 9)).id == "minecraft:oak_planks"
+    assert vol.get(Vec3(5, 2, 12)).id == "minecraft:oak_log"
+    _verify_clean(vol, build_id="wings")
+    valley = max((p for p, _ in vol if vol.source_id_at(p) == "house.roof.valley"), key=lambda p: p.y)
+    for dx, dz in ((0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)):
+        backing = valley + Vec3(dx, -1, dz)
+        if vol.source_id_at(backing) == "house.roof.backing":
+            vol.set(backing, _AIR)
+    report = VerificationEngine().verify(vol, build_id="hole", revision=1, ground_y=0)
+    assert any(item.code == "ENVELOPE_GAP" for item in report.violations)
+    ir["buildings"][0]["stories"][0]["parts"] = [
+        {"host": "south", "u": 8, "type": "opening.framed_door"}
+    ]
+    with pytest.raises(WorldForgeError, match="配置先"):
+        normalize_authoring_ir(ir)
+
+
+@pytest.mark.parametrize("wing", [{}, {"size": [5, 5]}, {"x0": 0, "z0": 0}, {"origin": [1], "size": [5, 5]}])
+def test_wing_requires_position_and_dimensions(wing):
+    schema = json.loads((_PARTS_JSON.parents[1] / "schemas/authoring_ir.schema.json").read_text(encoding="utf8"))
+    ir = _wing_ir()
+    jsonschema.validate(ir, schema)
+    ir["buildings"][0]["roof"]["wings"] = [wing]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(ir, schema)
+    with pytest.raises(WorldForgeError, match="wing"):
+        normalize_authoring_ir(ir)
+
+
+def test_compound_catalog_hosts_place_real_cells():
+    for name, spec in json.loads(_PARTS_JSON.read_text(encoding="utf8"))["parts"].items():
+        for host in spec["allowedHosts"]:
+            ir = _wing_ir()
+            building = ir["buildings"][0]
+            building["roof"].pop("wings")
+            scope = building["stories"][0] if spec["category"] == "opening" else building["roof"]
+            scope["parts"] = [{"sourceId": "probe", "type": name, "host": host, "u": 2}]
+            vol = compile_authoring_ir(normalize_authoring_ir(ir)).volume
+            assert any(vol.source_id_at(p) == "probe" for p, _ in vol), (name, host)
+
+
+def test_dormer_requires_intersection_and_can_reach_beyond_31():
+    from worldforge.ir.compound_roof import _dormer_geometry
+
+    heights = {(x, z): z for x in range(5) for z in range(40)}
+    dormer = DormerSpec(face="north", center_u=2, base_y=30)
+    assert _dormer_geometry(dormer, set(heights), heights, 0)[3] == 34
+    volume = BlockVolume()
+    spec = CompoundRoofSpec(
+        roof_type="gable_multi", wings=(RoofWing(0, 0, 7, 7),), base_y=5, dormers=(dormer,)
+    )
+    with pytest.raises(WorldForgeError, match="接合"):
+        compile_compound_roof(volume, spec)
+    assert volume.bounds() is None

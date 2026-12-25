@@ -6,6 +6,8 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import worldforge.fabricbridge.WorldBridgeBackend.ApplyBatchResult;
 import worldforge.fabricbridge.WorldBridgeBackend.BlockOperation;
@@ -16,6 +18,7 @@ import worldforge.fabricbridge.WorldBridgeBackend.FailedOperation;
  * 分割実行し、残余を次ティックへ持ち越すスレッドセーフな適用キュー。
  */
 public final class TickBudgetedApplyQueue {
+    static final long TIMEOUT_SECONDS = 60;
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
     private final int maxTickBudgetMs;
@@ -53,8 +56,15 @@ public final class TickBudgetedApplyQueue {
             suppressUpdates,
             spawnDrops,
             effectiveBudgetMs,
-            dimension
+            dimension,
+            nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)
         );
+        batch.future.whenComplete((result, error) -> {
+            if (batch.future.isCancelled()) {
+                batch.cancelled.set(true);
+                queue.remove(batch);
+            }
+        });
         queue.add(batch);
         return batch.future;
     }
@@ -77,7 +87,12 @@ public final class TickBudgetedApplyQueue {
         while (current != null) {
             long budgetNanos = current.tickBudgetMs * NANOS_PER_MILLI;
             while (current.nextIndex < current.operations.size()) {
-                if (processedInTick > 0 && (nanoClock.getAsLong() - tickStartNanos) >= budgetNanos) {
+                long now = nanoClock.getAsLong();
+                if (current.cancelled.get() || now - current.deadline >= 0) {
+                    current.future.cancel(false);
+                    break;
+                }
+                if (processedInTick > 0 && (now - tickStartNanos) >= budgetNanos) {
                     return processedInTick;
                 }
                 BlockOperation op = current.operations.get(current.nextIndex++);
@@ -99,7 +114,7 @@ public final class TickBudgetedApplyQueue {
                 }
             }
 
-            queue.poll();
+            queue.remove(current);
             current.future.complete(
                 new ApplyBatchResult(
                     current.appliedCount,
@@ -142,6 +157,8 @@ public final class TickBudgetedApplyQueue {
     }
 
     private static final class PendingBatch {
+        final long deadline;
+        final AtomicBoolean cancelled = new AtomicBoolean();
         final List<BlockOperation> operations;
         final boolean suppressUpdates;
         final boolean spawnDrops;
@@ -157,8 +174,10 @@ public final class TickBudgetedApplyQueue {
             boolean suppressUpdates,
             boolean spawnDrops,
             int tickBudgetMs,
-            String dimension
+            String dimension,
+            long deadline
         ) {
+            this.deadline = deadline;
             this.operations = operations;
             this.suppressUpdates = suppressUpdates;
             this.spawnDrops = spawnDrops;

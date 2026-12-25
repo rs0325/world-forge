@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -137,7 +138,7 @@ class FabricBridgeAdapter:
         *,
         auth_token: str | None = None,
         tick_budget_ms: int = DEFAULT_TICK_BUDGET_MS,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 65.0,
         max_batch_ops: int = 4096,
         max_chunks_per_batch: int = 8,
         dimension: str | None = None,
@@ -200,7 +201,7 @@ class FabricBridgeAdapter:
             raise BridgeConnectionError(
                 f"FabricBridge HTTP エラー ({method} {path}): status={exc.code} {reason}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             detail = self._redact(str(exc.reason if isinstance(exc, urllib.error.URLError) else exc))
             raise BridgeConnectionError(
                 f"FabricBridge 通信失敗 ({method} {path}): {detail}"
@@ -314,17 +315,9 @@ class FabricBridgeAdapter:
             if self.dimension:
                 payload["dimension"] = self.dimension
 
-            try:
-                resp = self._request_json("POST", "/v1/apply", payload=payload)
-            except BridgeConnectionError as exc:
-                err_msg = self._redact(str(exc))
-                for op in batch:
-                    failed_ops.append((op.pos, err_msg))
-                continue
-
-            if not isinstance(resp, Mapping):
-                applied_count += len(batch)
-                continue
+            resp = self._request_json("POST", "/v1/apply", payload=payload)
+            if not isinstance(resp, Mapping) or type(resp.get("appliedCount")) is not int:
+                raise BridgeConnectionError("FabricBridge の適用結果が不確定です")
 
             raw_failed = resp.get("failedOps", [])
             batch_failed = 0
@@ -337,11 +330,9 @@ class FabricBridgeAdapter:
                     failed_ops.append((pos, msg))
                     batch_failed += 1
 
-            raw_applied = resp.get("appliedCount")
-            if isinstance(raw_applied, int):
-                applied_count += raw_applied
-            else:
-                applied_count += max(0, len(batch) - batch_failed)
+            if resp["appliedCount"] != len(batch) - batch_failed or resp["appliedCount"] < 0:
+                raise BridgeConnectionError("FabricBridge の適用件数が一致しません")
+            applied_count += resp["appliedCount"]
 
             raw_drops = resp.get("droppedItems", [])
             if isinstance(raw_drops, list):

@@ -9,9 +9,16 @@ from typing import Any
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker
+from worldforge.ir.compound_roof import (
+    CompoundRoofSpec,
+    DormerSpec,
+    compile_compound_roof,
+    wing_footprint,
+)
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
     HORIZONTAL_HOSTS,
+    building_wings,
     horizontal_host_span,
     make_horizontal_frame,
     make_wall_frame,
@@ -50,13 +57,27 @@ def _should_stage_run(stage_name: str, target_stage: str) -> bool:
     return STAGE_INDEX[stage_name] <= STAGE_INDEX[target_stage]
 
 
-def _build_structural_frame(volume: BlockVolume, building: NormalizedBuilding) -> None:
-    """Stage 1: 基礎・各階床・四隅柱・各階桁梁を展開する。"""
-    ox, oz = building.origin
-    width, depth = building.size
-    x_min, x_max = ox, ox + width - 1
-    z_min, z_max = oz, oz + depth - 1
+def _building_outline(building: NormalizedBuilding) -> dict[tuple[int, int], tuple[str, ...]]:
+    mask = wing_footprint(building_wings(building))
+    outline = {}
+    for x, z in sorted(mask):
+        faces = tuple(face for face, dx, dz in (
+            ("north", 0, -1), ("south", 0, 1), ("west", -1, 0), ("east", 1, 0)
+        ) if (x + dx, z + dz) not in mask)
+        # 入隅では対角だけが外部になる。両側の壁を結ぶ柱で支える。
+        if not faces:
+            for dx, dz in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                if (x + dx, z + dz) not in mask:
+                    faces = ("west" if dx < 0 else "east", "north" if dz < 0 else "south")
+                    break
+        outline[x, z] = faces
+    return outline
 
+
+def _build_structural_frame(
+    volume: BlockVolume, building: NormalizedBuilding, outline: Mapping[tuple[int, int], tuple[str, ...]]
+) -> None:
+    """外周に基礎と梁、角に柱、内部に各階床を置く。"""
     foundation_block = resolve_role_block(building.roles, "foundation", "minecraft:stone_bricks")
     pillar_block = resolve_role_block(building.roles, "pillar", "minecraft:oak_log", axis="y")
     beam_x = resolve_role_block(building.roles, "beam", "minecraft:oak_log", axis="x")
@@ -64,54 +85,37 @@ def _build_structural_frame(volume: BlockVolume, building: NormalizedBuilding) -
 
     # 1. 石基礎（外周）
     sid_foundation = f"{building.source_id}.foundation"
-    for x in range(x_min, x_max + 1):
-        for z in range(z_min, z_max + 1):
-            if x in (x_min, x_max) or z in (z_min, z_max):
-                volume.set(Vec3(x, building.base_y, z), foundation_block, source_id=sid_foundation)
+    for (x, z), faces in outline.items():
+        if faces:
+            volume.set(Vec3(x, building.base_y, z), foundation_block, source_id=sid_foundation)
 
-    # 2. 各階の床・柱・梁
-    corners = ((x_min, z_min), (x_max, z_min), (x_min, z_max), (x_max, z_max))
     for story in building.stories:
         floor_block = resolve_role_block(story.roles, "floor", "minecraft:oak_planks")
         sid_floor = f"{story.source_id}.floor"
         sid_pillars = f"{story.source_id}.frame.pillars"
         sid_beams = f"{story.source_id}.frame.beams"
 
-        for x in range(x_min + 1, x_max):
-            for z in range(z_min + 1, z_max):
+        top = story.base_y + story.height
+        for (x, z), faces in outline.items():
+            if not faces:
                 volume.set(Vec3(x, story.base_y, z), floor_block, source_id=sid_floor)
-
-        top_beam_y = story.base_y + story.height
-        for cx, cz in corners:
-            for y in range(story.base_y + 1, top_beam_y + 1):
-                volume.set(Vec3(cx, y, cz), pillar_block, source_id=sid_pillars)
-
-        for x in range(x_min + 1, x_max):
-            volume.set(Vec3(x, top_beam_y, z_min), beam_x, source_id=sid_beams)
-            volume.set(Vec3(x, top_beam_y, z_max), beam_x, source_id=sid_beams)
-        for z in range(z_min + 1, z_max):
-            volume.set(Vec3(x_min, top_beam_y, z), beam_z, source_id=sid_beams)
-            volume.set(Vec3(x_max, top_beam_y, z), beam_z, source_id=sid_beams)
+            elif len(faces) > 1:
+                for y in range(story.base_y + 1, top + 1):
+                    volume.set(Vec3(x, y, z), pillar_block, source_id=sid_pillars)
+            else:
+                beam = beam_x if faces[0] in ("north", "south") else beam_z
+                volume.set(Vec3(x, top, z), beam, source_id=sid_beams)
 
 
-def _build_walls(volume: BlockVolume, building: NormalizedBuilding) -> None:
-    """Stage 2: 各階の外壁（柱・梁の内側）を展開する。"""
-    ox, oz = building.origin
-    width, depth = building.size
-    x_min, x_max = ox, ox + width - 1
-    z_min, z_max = oz, oz + depth - 1
-
+def _build_walls(
+    volume: BlockVolume, building: NormalizedBuilding, outline: Mapping[tuple[int, int], tuple[str, ...]]
+) -> None:
     for story in building.stories:
-        wall_block = resolve_role_block(story.roles, "wall", "minecraft:oak_planks")
-        y_lo = story.base_y + 1
-        y_hi = story.base_y + story.height - 1
-        for y in range(y_lo, y_hi + 1):
-            for x in range(x_min + 1, x_max):
-                volume.set(Vec3(x, y, z_max), wall_block, source_id=f"{story.source_id}.walls.south")
-                volume.set(Vec3(x, y, z_min), wall_block, source_id=f"{story.source_id}.walls.north")
-            for z in range(z_min + 1, z_max):
-                volume.set(Vec3(x_min, y, z), wall_block, source_id=f"{story.source_id}.walls.west")
-                volume.set(Vec3(x_max, y, z), wall_block, source_id=f"{story.source_id}.walls.east")
+        wall = resolve_role_block(story.roles, "wall", "minecraft:oak_planks")
+        for (x, z), faces in outline.items():
+            if len(faces) == 1:
+                for y in range(story.base_y + 1, story.base_y + story.height):
+                    volume.set(Vec3(x, y, z), wall, source_id=f"{story.source_id}.walls.{faces[0]}")
 
 
 def _compile_story_parts(
@@ -246,6 +250,64 @@ def _apply_stage4_shader_and_weather(
         )
 
 
+def _compile_building_roof(
+    volume: BlockVolume,
+    building: NormalizedBuilding,
+    catalog: Mapping[str, Any] | None = None,
+    *,
+    stage_filter: str | None = None,
+) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
+    """建物の屋根仕様に応じて通常切妻または 2D SDF 複合屋根を展開する。"""
+    roof = building.roof
+    if roof is None:
+        return [], []
+
+    if roof.roof_type == "gable" and not roof.wings and not roof.dormers:
+        return compile_gable_roof(
+            volume,
+            building,
+            catalog,
+            stage_filter=stage_filter,
+        )
+
+    wings = building_wings(building)
+    dormers = tuple(
+        DormerSpec(
+            face=d["face"],
+            center_u=int(d["centerU"]),
+            width=int(d.get("width", 3)),
+            window_height=int(d.get("windowHeight", 2)),
+            front_coord=int(d["frontCoord"]) if d.get("frontCoord") is not None else None,
+            base_y=int(d["baseY"]) if d.get("baseY") is not None else None,
+            overhang=int(d.get("overhang", 1)),
+            dormer_id=str(d.get("dormerId", f"dormer_{idx}")),
+        )
+        for idx, d in enumerate(roof.dormers, start=1)
+    )
+
+    compound_type = "gable_multi" if roof.roof_type == "gable" else roof.roof_type
+    spec = CompoundRoofSpec(
+        roof_type=compound_type,  # type: ignore[arg-type]
+        wings=wings,
+        base_y=roof.base_y,
+        overhang=roof.overhang,
+        backing=roof.backing,
+        axis=roof.axis,  # type: ignore[arg-type]
+        irimoya_hip_height=roof.irimoya_hip_height,
+        dormers=dormers,
+        roles=roof.roles,
+        source_id=roof.source_id,
+    )
+    compound_res = compile_compound_roof(volume, spec, auto_link=False)
+    part_clearances, part_notices = compile_roof_parts(
+        volume,
+        building,
+        stage_filter=stage_filter,
+        catalog=catalog,
+    )
+    return [*compound_res.clearances, *part_clearances], part_notices
+
+
 def _collect_structural_source_ids(
     normalized: NormalizedIR,
     resolved_stage: str,
@@ -295,15 +357,16 @@ def compile_authoring_ir(
     notices: list[CompileNotice] = []
 
     for building in normalized.buildings:
+        outline = _building_outline(building)
         if _should_stage_run("structural_frame", resolved_stage):
-            _build_structural_frame(volume, building)
+            _build_structural_frame(volume, building, outline)
             for idx, story in enumerate(building.stories):
                 _compile_story_parts(
                     volume, building, story, idx, stage_filter="structural_frame", catalog=resolved_catalog,
                 )
 
         if _should_stage_run("envelope_roof", resolved_stage):
-            _build_walls(volume, building)
+            _build_walls(volume, building, outline)
             for idx, story in enumerate(building.stories):
                 c, n = _compile_story_parts(
                     volume, building, story, idx,
@@ -312,7 +375,7 @@ def compile_authoring_ir(
                 )
                 clearances.extend(c)
                 notices.extend(n)
-            c, n = compile_gable_roof(
+            c, n = _compile_building_roof(
                 volume,
                 building,
                 resolved_catalog,
@@ -513,6 +576,9 @@ def patch_part(
                 base_y=building.roof.base_y,
                 roles=dict(building.roof.roles),
                 parts=tuple(new_roof_parts),
+                irimoya_hip_height=building.roof.irimoya_hip_height,
+                wings=building.roof.wings,
+                dormers=building.roof.dormers,
             )
 
         new_buildings.append(

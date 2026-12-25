@@ -213,6 +213,7 @@ class VerificationEngine:
         entry_anchor: Vec3 | None = None,
         traversal_targets: Sequence[Vec3] | None = None,
         exclude_tags: Collection[str] | None = None,
+        allow_vertical_movement: bool = False,
     ) -> ViolationReport:
         """累積 Stage 0〜4 ゲートまたは全検証を実行し、決定論的バッジ ``V1..`` 付きレポートを返す。"""
         if stage is not None and stage not in STAGE_INDEX:
@@ -338,6 +339,7 @@ class VerificationEngine:
                     planned_entry=stage == "envelope_roof",
                     physical_shapes=physical_shapes,
                     normalized_ir=normalized_ir,
+                    allow_vertical_movement=allow_vertical_movement,
                 )
             )
 

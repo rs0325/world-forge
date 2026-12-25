@@ -62,3 +62,8 @@ caps = adapter.get_capabilities()
 - `GET /v1/capabilities` — アダプタ名・MC バージョン・DataVersion・NBT 往復対応・ティック予算上限を返却
 - `GET /v1/region?x=&y=&z=&dx=&dy=&dz=&includeNbt=true(&dimension=)` — 指定矩形領域のブロック状態と BlockEntity NBT を返却
 - `POST /v1/apply` — `{ops|operations, suppressUpdates, spawnDrops, tickBudgetMs, dimension}` をメインスレッドのティック分割キューへ投入し、`{appliedCount, failedOps, droppedItems}` を返却
+
+領域の上限は各辺 512、合計 262,144 セルです。適用は本文 16 MiB、32,768 操作までです。
+待機中は切断検出のため JSON の先頭に空白を送信します。切断検出時または 60 秒経過時に未着手の操作を取り消します。
+応答開始後のエラーは HTTP 200 の本文に {"error": "..."} として返るため、適用件数も確認してください。
+Python 側の既定の通信タイムアウトは 65 秒です。結果不確定時は後続送信を中止し、再送前に実ワールドを再読取してください。

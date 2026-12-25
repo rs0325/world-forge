@@ -114,15 +114,75 @@
         }
       }
     },
+    "RoofWing": {
+      "type": "object",
+      "dependentRequired": {
+        "x0": ["z0"], "z0": ["x0"],
+        "width": ["depth"], "depth": ["width"]
+      },
+      "allOf": [
+        { "oneOf": [{ "required": ["origin"] }, { "required": ["x0", "z0"] }] },
+        { "oneOf": [{ "required": ["size"] }, { "required": ["width", "depth"] }] }
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "wingId": { "$ref": "#/$defs/Identifier" },
+        "id": { "$ref": "#/$defs/Identifier" },
+        "x0": { "type": "integer" },
+        "z0": { "type": "integer" },
+        "width": { "type": "integer", "minimum": 3 },
+        "depth": { "type": "integer", "minimum": 3 },
+        "origin": { "$ref": "#/$defs/IntVec2" },
+        "size": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 3 },
+            { "type": "integer", "minimum": 3 }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "axis": { "enum": ["x", "z"] },
+        "overhang": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Dormer": {
+      "type": "object",
+      "required": ["face"],
+      "additionalProperties": false,
+      "properties": {
+        "dormerId": { "$ref": "#/$defs/Identifier" },
+        "id": { "$ref": "#/$defs/Identifier" },
+        "face": { "$ref": "#/$defs/CardinalFacing" },
+        "centerU": { "type": "integer" },
+        "u": { "type": "integer" },
+        "width": { "type": "integer", "minimum": 3, "default": 3 },
+        "windowHeight": { "type": "integer", "minimum": 1, "default": 2 },
+        "frontCoord": { "type": "integer" },
+        "baseY": { "type": "integer" },
+        "overhang": { "type": "integer", "minimum": 0, "default": 1 }
+      }
+    },
     "Roof": {
       "type": "object",
       "required": ["type"],
       "additionalProperties": false,
       "properties": {
-        "type": { "enum": ["gable"] },
+        "type": { "enum": ["gable", "hip", "gable_multi", "irimoya"] },
         "axis": { "enum": ["x", "z"], "default": "x" },
         "overhang": { "type": "integer", "minimum": 0, "default": 1 },
         "backing": { "type": "boolean", "default": true },
+        "irimoyaHipHeight": { "type": "integer", "minimum": 1 },
+        "wings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RoofWing" },
+          "default": []
+        },
+        "dormers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Dormer" },
+          "default": []
+        },
         "roles": { "$ref": "#/$defs/RoleOverrides" },
         "parts": {
           "type": "array",

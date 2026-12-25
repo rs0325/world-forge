@@ -33,6 +33,9 @@ DEFAULT_CATALOG_PATH = (
 LARGE_BUILDING_CATALOG_PATH = (
     Path(__file__).resolve().parents[3] / "data" / "parts" / "large_building.json"
 )
+COMPOUND_ROOF_CATALOG_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "parts" / "compound_roof_parts.json"
+)
 
 
 @lru_cache(maxsize=8)
@@ -51,21 +54,22 @@ def _load_merged_default_catalog() -> dict[str, Any]:
         "styles": dict(base.get("styles", {})),
         "parts": dict(base.get("parts", {})),
     }
-    large_path = LARGE_BUILDING_CATALOG_PATH.resolve()
-    if large_path.exists():
-        extra = _load_catalog_cached(str(large_path))
-        for style_name, style_spec in extra.get("styles", {}).items():
-            merged["styles"].setdefault(style_name, style_spec)
-        for part_name, part_spec in extra.get("parts", {}).items():
-            merged["parts"].setdefault(part_name, part_spec)
+    for extra_path in (LARGE_BUILDING_CATALOG_PATH, COMPOUND_ROOF_CATALOG_PATH):
+        resolved_extra = extra_path.resolve()
+        if resolved_extra.exists():
+            extra = _load_catalog_cached(str(resolved_extra))
+            for style_name, style_spec in extra.get("styles", {}).items():
+                merged["styles"].setdefault(style_name, style_spec)
+            for part_name, part_spec in extra.get("parts", {}).items():
+                merged["parts"].setdefault(part_name, part_spec)
     return merged
 
 
 def load_parts_catalog(path: Path | str | None = None) -> dict[str, Any]:
     """実行可能パラメトリック建築部品カタログを読み込む。
 
-    ``path`` 省略時は ``cottage_core.json`` と ``large_building.json`` を
-    後方互換を保って統合ロードする。
+    ``path`` 省略時は ``cottage_core.json``・``large_building.json``・
+    ``compound_roof_parts.json`` を後方互換を保って統合ロードする。
     """
     if path is None:
         return _load_merged_default_catalog()
@@ -253,9 +257,12 @@ class NormalizedRoof:
     base_y: int
     roles: dict[str, str]
     parts: tuple[NormalizedPart, ...] = ()
+    irimoya_hip_height: int | None = None
+    wings: tuple[dict[str, Any], ...] = ()
+    dormers: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "sourceId": self.source_id,
             "type": self.roof_type,
             "axis": self.axis,
@@ -265,9 +272,17 @@ class NormalizedRoof:
             "roles": dict(self.roles),
             "parts": [p.to_dict() for p in self.parts],
         }
+        if self.irimoya_hip_height is not None:
+            result["irimoyaHipHeight"] = self.irimoya_hip_height
+        if self.wings:
+            result["wings"] = [dict(w) for w in self.wings]
+        if self.dormers:
+            result["dormers"] = [dict(d) for d in self.dormers]
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedRoof:
+        raw_hip_h = data.get("irimoyaHipHeight", data.get("irimoya_hip_height"))
         return cls(
             source_id=str(data["sourceId"]),
             roof_type=str(data["type"]),
@@ -277,6 +292,9 @@ class NormalizedRoof:
             base_y=int(data["baseY"]),
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             parts=tuple(NormalizedPart.from_dict(p) for p in data.get("parts", ())),
+            irimoya_hip_height=int(raw_hip_h) if raw_hip_h is not None else None,
+            wings=tuple(dict(w) for w in data.get("wings", ())),
+            dormers=tuple(dict(d) for d in data.get("dormers", ())),
         )
 
 

@@ -49,6 +49,7 @@ class RegionSpool:
         self.store_sources = store_sources
         self.source_path = Path(f"{self.path}.sources") if store_sources else None
         self.bounds = bounds
+        self.tile_size: tuple[int, int] | None = None
         self.palette: list[BlockState | None] = [None]
         self.index: dict[BlockState | None, int] = {None: 0}
         self.source_ids: list[str | None] = [None]

@@ -421,12 +421,24 @@ def test_fabric_adapter_partial_failure_and_disconnected_server() -> None:
         dead.read_region(AABB(Vec3(0, 0, 0), Vec3(0, 0, 0)))
     assert secret not in str(exc_info.value)
 
-    dead_apply = dead.apply_phase_ops(
-        [BlockOp(pos=Vec3(0, 1, 0), state=BlockState.of("minecraft:stone"))]
-    )
-    assert dead_apply.ok is False
-    assert len(dead_apply.failed_ops) == 1
-    assert secret not in dead_apply.failed_ops[0][1]
+    with pytest.raises(BridgeConnectionError) as error:
+        dead.apply_phase_ops([BlockOp(pos=fail_pos, state=BlockState.of("minecraft:stone"))])
+    assert secret not in str(error.value)
+
+
+def test_uncertain_apply_stops_following_batches(monkeypatch) -> None:
+    adapter = FabricBridgeAdapter(max_batch_ops=1)
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(args)
+        raise TimeoutError()
+
+    monkeypatch.setattr(adapter._opener, "open", timeout)
+    op = BlockOp(pos=Vec3(0, 1, 0), state=BlockState.of("minecraft:stone"))
+    with pytest.raises(BridgeConnectionError):
+        adapter.apply_phase_ops([op, op])
+    assert len(calls) == 1
 
 
 def test_benchmark_smoke_1k_and_10k_cells() -> None:

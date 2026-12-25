@@ -22,6 +22,7 @@ from worldforge.blockdata.physical import (
 )
 from worldforge.contracts.types import BlockPhysicalShape, ViolationItem
 from worldforge.ir.schema import NormalizedIR
+from worldforge.ir.vertical_support import supported_climbers
 from worldforge.model.block import BlockState
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import Volume
@@ -68,6 +69,7 @@ class _PhysicalShapeCache:
         openings: frozenset[Vec3] = frozenset(),
     ) -> None:
         self.openings = openings
+        self.supported: set[Vec3] = set()
         self._runtime_shapes = (
             runtime_shapes if runtime_shapes is not None else get_default_physical_shape_registry()
         )
@@ -173,7 +175,7 @@ def _walk_nodes_for_support_cell(
         return ()
     name = _block_name(state)
     if name in _M2_VERTICAL_EXCLUDED:
-        if not allow_vertical_movement:
+        if not allow_vertical_movement or pos not in cache.supported:
             return ()
         candidates: list[WalkNode] = []
         for foot_h16 in (pos.y * 16, (pos.y + 1) * 16):
@@ -351,6 +353,8 @@ def analyze_traversal(
     if planned_entry:
         openings = frozenset((resolved_anchor, resolved_anchor + Vec3(0, 1, 0)))
     cache = _PhysicalShapeCache(physical_shapes, openings)
+    if allow_vertical_movement:
+        cache.supported = supported_climbers(volume, cache.get)
     start_nodes = _resolve_anchor_nodes(
         volume,
         resolved_anchor,

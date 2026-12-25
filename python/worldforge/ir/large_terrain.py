@@ -1317,6 +1317,7 @@ def generate_large_terrain_to_spool(
             yield RegionTile(core=core, volume=rv, world_bounds=bounds)
 
     spool.write(_tile_stream())
+    spool.tile_size = (spec.tile_x, spec.tile_z)
 
     return LargeTerrainStats(
         bounds=bounds,
@@ -1364,19 +1365,21 @@ def _build_palette_luts(
             cat_lut[idx] = _CAT_TERRAIN_SOLID
 
     n_src = len(spool.source_ids)
-    trunk_src_lut = np.zeros(n_src, dtype=np.uint8)
+    tree_lut = np.zeros(n_src, dtype=np.int32)
+    trees: dict[str, int] = {}
     for idx, sid in enumerate(spool.source_ids):
-        if sid is not None and sid.startswith("vegetation.tree.") and sid.endswith(".trunk"):
-            trunk_src_lut[idx] = 1
-
-    return cat_lut, trunk_src_lut
+        if sid and sid.startswith("vegetation.tree."):
+            prefix, _, part = sid.rpartition(".")
+            tree_id = trees.setdefault(prefix, len(trees) + 1)
+            tree_lut[idx] = -tree_id if part == "trunk" else tree_id
+    return cat_lut, tree_lut
 
 
 def verify_tile_boundary_continuity(
     spool: RegionSpool,
     *,
-    tile_x: int = 64,
-    tile_z: int = 64,
+    tile_x: int | None = None,
+    tile_z: int | None = None,
     max_height_jump: int = 6,
     max_issues: int = 64,
 ) -> BoundaryContinuityReport:
@@ -1387,6 +1390,11 @@ def verify_tile_boundary_continuity(
     """
     if not spool.complete:
         raise WorldForgeError("未完了の RegionSpool は境界検証できません")
+    default_x, default_z = spool.tile_size or (64, 64)
+    tile_x = default_x if tile_x is None else tile_x
+    tile_z = default_z if tile_z is None else tile_z
+    if spool.tile_size and (tile_x, tile_z) != spool.tile_size:
+        raise WorldForgeError("生成時と異なるタイル寸法です")
     if tile_x < 1 or tile_z < 1:
         raise WorldForgeError("tile_x, tile_z は正の整数である必要があります")
 
@@ -1399,7 +1407,7 @@ def verify_tile_boundary_continuity(
     x_bounds_arr = np.asarray(x_bounds, dtype=np.int32)
     z_bounds_set = {z: i for i, z in enumerate(z_bounds)}
 
-    cat_lut, trunk_src_lut = _build_palette_luts(spool)
+    cat_lut, tree_lut = _build_palette_luts(spool)
 
     # 2D 地形最高標高（樹木・水・オーバーレイ除く）
     terrain_top_y = np.full((sz, sx), -1, dtype=np.int16)
@@ -1407,23 +1415,9 @@ def verify_tile_boundary_continuity(
     prev_y_cat = np.zeros((sz, sx), dtype=np.uint8)
     curr_y_cat = np.zeros((sz, sx), dtype=np.uint8)
 
-    # X 境界の樹木分断追跡
     n_xb = len(x_bounds)
-    xb_left_trunk = np.zeros((n_xb, sz), dtype=bool)
-    xb_right_trunk = np.zeros((n_xb, sz), dtype=bool)
-    xb_left_tree = np.zeros((n_xb, sz), dtype=bool)
-    xb_right_tree = np.zeros((n_xb, sz), dtype=bool)
-    xb_left_cut_leaves = np.zeros((n_xb, sz), dtype=np.uint16)
-    xb_right_cut_leaves = np.zeros((n_xb, sz), dtype=np.uint16)
-
-    # Z 境界の樹木分断追跡
-    n_zb = len(z_bounds)
-    zb_prev_trunk = np.zeros((n_zb, sx), dtype=bool)
-    zb_curr_trunk = np.zeros((n_zb, sx), dtype=bool)
-    zb_prev_tree = np.zeros((n_zb, sx), dtype=bool)
-    zb_curr_tree = np.zeros((n_zb, sx), dtype=bool)
-    zb_prev_cut_leaves = np.zeros((n_zb, sx), dtype=np.uint16)
-    zb_curr_cut_leaves = np.zeros((n_zb, sx), dtype=np.uint16)
+    layer_trees = np.zeros((sz, sx), dtype=np.int32)
+    cut_runs: dict[tuple[str, int, int, int, int], int] = {}
 
     issues: list[BoundaryIssue] = []
     water_discontinuities = 0
@@ -1448,23 +1442,11 @@ def verify_tile_boundary_continuity(
     row_iter = spool.rows()
     src_iter = spool.source_rows() if spool.source_path is not None else None
 
-    # Z 境界の直前 2 行保持（z-2, z-1）
-    prev2_cat = np.zeros(sx, dtype=np.uint8)
     prev1_cat = np.zeros(sx, dtype=np.uint8)
-    prev1_trunk = np.zeros(sx, dtype=np.uint8)
-    # Z 境界直後チェック用（z_b + 1 で z_b の裏打ちを確認するため）
-    pending_zb_idx: int | None = None
-    pending_zb_curr_cat = np.zeros(sx, dtype=np.uint8)
-    pending_zb_prev_cat = np.zeros(sx, dtype=np.uint8)
-
     xb_left_idx = x_bounds_arr - 1 if n_xb > 0 else np.empty(0, dtype=np.int32)
     xb_right_idx = x_bounds_arr if n_xb > 0 else np.empty(0, dtype=np.int32)
-    xb_left2_idx = np.maximum(xb_left_idx - 1, 0) if n_xb > 0 else np.empty(0, dtype=np.int32)
-    xb_right2_idx = np.minimum(xb_right_idx + 1, sx - 1) if n_xb > 0 else np.empty(0, dtype=np.int32)
-
     for ly in range(sy):
         wy = oy + ly
-        pending_zb_idx = None
 
         for lz in range(sz):
             wz = oz + lz
@@ -1472,9 +1454,9 @@ def verify_tile_boundary_continuity(
             row_cat = cat_lut[raw_row]
             if src_iter is not None:
                 raw_src = next(src_iter)
-                row_trunk = trunk_src_lut[raw_src]
+                layer_trees[lz] = tree_lut[raw_src]
             else:
-                row_trunk = (row_cat == _CAT_WOOD).astype(np.uint8)
+                layer_trees[lz] = (row_cat == _CAT_WOOD) | (row_cat == _CAT_LEAVES)
 
             curr_y_cat[lz] = row_cat
 
@@ -1483,26 +1465,10 @@ def verify_tile_boundary_continuity(
             if np.any(solid_cols):
                 terrain_top_y[lz, solid_cols] = ly
 
-            # Z 境界の +1 行での裏打ち葉チェック（z = z_b + 1 のタイミング）
-            if pending_zb_idx is not None:
-                # curr(z_b) が葉、prev(z_b - 1) が空気、裏(z_b + 1) が木部/葉
-                cut_mask = (
-                    (pending_zb_curr_cat == _CAT_LEAVES)
-                    & (pending_zb_prev_cat == _CAT_AIR)
-                    & ((row_cat == _CAT_LEAVES) | (row_cat == _CAT_WOOD))
-                )
-                zb_curr_cut_leaves[pending_zb_idx] += cut_mask.astype(np.uint16)
-                pending_zb_idx = None
-
             # --- X 境界チェック ---
             if n_xb > 0:
                 lc = row_cat[xb_left_idx]
                 rc = row_cat[xb_right_idx]
-                l2c = row_cat[xb_left2_idx]
-                r2c = row_cat[xb_right2_idx]
-                lt = row_trunk[xb_left_idx]
-                rt = row_trunk[xb_right_idx]
-
                 # 水面切断: 片側水・反対側空気
                 w_disc = ((lc == _CAT_WATER) & (rc == _CAT_AIR)) | (
                     (rc == _CAT_WATER) & (lc == _CAT_AIR)
@@ -1551,22 +1517,6 @@ def verify_tile_boundary_continuity(
                                 Vec3(bx, wy, wz),
                                 f"X境界右セル ({bx},{wy},{wz}) が直下支持なしで浮遊しています",
                             )
-
-                # 幹・枝・樹冠存在と平坦切断面カウントの累積
-                xb_left_trunk[:, lz] |= lt != 0
-                xb_right_trunk[:, lz] |= rt != 0
-                xb_left_tree[:, lz] |= (lc == _CAT_WOOD) | (lc == _CAT_LEAVES)
-                xb_right_tree[:, lz] |= (rc == _CAT_WOOD) | (rc == _CAT_LEAVES)
-                xb_left_cut_leaves[:, lz] += (
-                    (lc == _CAT_LEAVES)
-                    & (rc == _CAT_AIR)
-                    & ((l2c == _CAT_LEAVES) | (l2c == _CAT_WOOD))
-                ).astype(np.uint16)
-                xb_right_cut_leaves[:, lz] += (
-                    (rc == _CAT_LEAVES)
-                    & (lc == _CAT_AIR)
-                    & ((r2c == _CAT_LEAVES) | (r2c == _CAT_WOOD))
-                ).astype(np.uint16)
 
             # --- Z 境界チェック ---
             zbi = z_bounds_set.get(lz)
@@ -1621,27 +1571,44 @@ def verify_tile_boundary_continuity(
                                 f"Z境界後セル ({ox + int(lx)},{wy},{bz}) が直下支持なしで浮遊しています",
                             )
 
-                zb_prev_trunk[zbi] |= prev1_trunk != 0
-                zb_curr_trunk[zbi] |= row_trunk != 0
-                zb_prev_tree[zbi] |= (pc == _CAT_WOOD) | (pc == _CAT_LEAVES)
-                zb_curr_tree[zbi] |= (cc == _CAT_WOOD) | (cc == _CAT_LEAVES)
-                if lz >= 2:
-                    zb_prev_cut_leaves[zbi] += (
-                        (pc == _CAT_LEAVES)
-                        & (cc == _CAT_AIR)
-                        & ((prev2_cat == _CAT_LEAVES) | (prev2_cat == _CAT_WOOD))
-                    ).astype(np.uint16)
-                pending_zb_idx = zbi
-                pending_zb_curr_cat[:] = cc
-                pending_zb_prev_cat[:] = pc
-
-            prev2_cat[:] = prev1_cat
             prev1_cat[:] = row_cat
-            prev1_trunk[:] = row_trunk
 
+        # 同じ高さ・同じ木の裏打ちがある切断面だけを追跡する。
+        next_runs = {}
+        if np.any(layer_trees):
+            for axis, lines, borders, origin in (
+                ("x", layer_trees.T, x_bounds, ox),
+                ("z", layer_trees, z_bounds, oz),
+            ):
+                for border in borders:
+                    for side, edge in ((-1, border - 1), (1, border)):
+                        if not 0 <= edge + side < len(lines):
+                            continue
+                        ids = np.abs(lines[edge])
+                        cut = (ids != 0) & (ids == np.abs(lines[edge + side])) & (ids != np.abs(lines[edge - side]))
+                        for start in np.flatnonzero(cut & np.r_[True, (~cut[:-1]) | (ids[:-1] != ids[1:])]):
+                            end = int(start) + 1
+                            while end < len(ids) and cut[end] and ids[end] == ids[start]:
+                                end += 1
+                            if end - start < 3:
+                                continue
+                            mid = int(start + end) // 2
+                            # 自然な枝先の偏りを除くため、同じ列で上下に続く切断だけを数える。
+                            depth = 0
+                            for col in range(int(start), end):
+                                key = (axis, border, side, int(ids[start]), col)
+                                next_runs[key] = cut_runs.get(key, 0) + 1
+                                depth = max(depth, next_runs[key])
+                            trunk = np.any(lines[edge, start:end] < 0)
+                            if not ((trunk and depth == 2) or (end - start >= 4 and depth == 4)):
+                                continue
+                            pos = Vec3(ox + edge, wy, oz + mid) if axis == "x" else Vec3(ox + mid, wy, oz + edge)
+                            severed_trees += 1
+                            _record("SEVERED_TREE", axis, origin + border, pos, "同一樹木の樹冠が境界で切断されています")
+        cut_runs = next_runs
         prev_y_cat, curr_y_cat = curr_y_cat, prev_y_cat
 
-    # --- Y 走査完了後: 高さ断絶 & 樹木幹/平坦樹冠切断チェック ---
+    # --- Y 走査完了後: 高さ断絶チェック ---
     max_height_delta = 0
 
     for bi, bx_local in enumerate(x_bounds):
@@ -1665,40 +1632,6 @@ def verify_tile_boundary_continuity(
                     f"X境界 x={bx}, z={oz + int(lz)} で高さ段差 {int(deltas[int(lz)])} > {max_height_jump}",
                 )
 
-        # 幹の分断（境界セルに幹があるのに向こう側±1に木部/葉が一切無い）
-        for side_label, trunk_arr, opp_tree in (
-            ("left", xb_left_trunk[bi], xb_right_tree[bi]),
-            ("right", xb_right_trunk[bi], xb_left_tree[bi]),
-        ):
-            for lz in np.flatnonzero(trunk_arr):
-                z0 = max(0, int(lz) - 1)
-                z1 = min(sz, int(lz) + 2)
-                if not np.any(opp_tree[z0:z1]):
-                    severed_trees += 1
-                    _record(
-                        "SEVERED_TREE",
-                        "x",
-                        bx,
-                        Vec3(bx - 1 if side_label == "left" else bx, oy, oz + int(lz)),
-                        f"X境界 x={bx} ({side_label}) の樹木幹が反対側タイルへ連続していません",
-                    )
-
-        # 平坦樹冠切断面（3列以上連続して裏打ち葉が境界で切られ、その区間の反対側に葉/木部ゼロ）
-        for side_label, cut_arr, opp_tree in (
-            ("left", xb_left_cut_leaves[bi], xb_right_tree[bi]),
-            ("right", xb_right_cut_leaves[bi], xb_left_tree[bi]),
-        ):
-            severed_trees += _detect_flat_canopy_cuts(
-                cut_arr,
-                opp_tree,
-                axis="x",
-                bcoord=bx,
-                fixed_y=oy,
-                other_origin=oz,
-                side_label=side_label,
-                record_fn=_record,
-            )
-
     for zbi, bz_local in enumerate(z_bounds):
         bz = oz + bz_local
         deltas = np.abs(
@@ -1718,38 +1651,6 @@ def verify_tile_boundary_continuity(
                     Vec3(ox + int(lx), oy + int(terrain_top_y[bz_local, int(lx)]), bz),
                     f"Z境界 z={bz}, x={ox + int(lx)} で高さ段差 {int(deltas[int(lx)])} > {max_height_jump}",
                 )
-
-        for side_label, trunk_arr, opp_tree in (
-            ("prev", zb_prev_trunk[zbi], zb_curr_tree[zbi]),
-            ("curr", zb_curr_trunk[zbi], zb_prev_tree[zbi]),
-        ):
-            for lx in np.flatnonzero(trunk_arr):
-                x0 = max(0, int(lx) - 1)
-                x1 = min(sx, int(lx) + 2)
-                if not np.any(opp_tree[x0:x1]):
-                    severed_trees += 1
-                    _record(
-                        "SEVERED_TREE",
-                        "z",
-                        bz,
-                        Vec3(ox + int(lx), oy, bz - 1 if side_label == "prev" else bz),
-                        f"Z境界 z={bz} ({side_label}) の樹木幹が反対側タイルへ連続していません",
-                    )
-
-        for side_label, cut_arr, opp_tree in (
-            ("prev", zb_prev_cut_leaves[zbi], zb_curr_tree[zbi]),
-            ("curr", zb_curr_cut_leaves[zbi], zb_prev_tree[zbi]),
-        ):
-            severed_trees += _detect_flat_canopy_cuts(
-                cut_arr,
-                opp_tree,
-                axis="z",
-                bcoord=bz,
-                fixed_y=oy,
-                other_origin=ox,
-                side_label=side_label,
-                record_fn=_record,
-            )
 
     height_issues = sum(1 for i in issues if i.kind == "HEIGHT_DISCONTINUITY")
     ok = (
@@ -1771,43 +1672,3 @@ def verify_tile_boundary_continuity(
         severed_trees=severed_trees,
         issues=tuple(issues),
     )
-
-
-def _detect_flat_canopy_cuts(
-    cut_counts: np.ndarray,
-    opp_tree: np.ndarray,
-    *,
-    axis: Literal["x", "z"],
-    bcoord: int,
-    fixed_y: int,
-    other_origin: int,
-    side_label: str,
-    record_fn: object,
-) -> int:
-    """境界線上で連続した平坦樹冠切断面（向こう側に葉/木部が一切無い断絶）を検出する。"""
-    n = len(cut_counts)
-    found = 0
-    i = 0
-    while i < n:
-        if cut_counts[i] >= 3 and not opp_tree[i]:
-            start = i
-            total = 0
-            while i < n and cut_counts[i] >= 3 and not opp_tree[i]:
-                total += int(cut_counts[i])
-                i += 1
-            run_len = i - start
-            # 自然な楕円体接面を避け、4 列以上・各列3段以上・計 22 セル以上の平坦切断面を検出
-            if run_len >= 4 and total >= 22:
-                found += 1
-                mid = other_origin + (start + i) // 2
-                pos = Vec3(bcoord, fixed_y, mid) if axis == "x" else Vec3(mid, fixed_y, bcoord)
-                record_fn(  # type: ignore[operator]
-                    "SEVERED_TREE",
-                    axis,
-                    bcoord,
-                    pos,
-                    f"{axis.upper()}境界 {axis}={bcoord} ({side_label}) で樹冠が平坦切断されています (幅={run_len}, セル={total})",
-                )
-        else:
-            i += 1
-    return found

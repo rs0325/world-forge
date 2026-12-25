@@ -507,3 +507,52 @@ def test_scaffolding_vertical_traversal_pass_blocked_and_m1_compat() -> None:
     viols_blocked = verify_traversal(vol, entry_anchor=entry, targets=targets, allow_vertical_movement=True)
     assert len(viols_blocked) == 1
     assert viols_blocked[0].cells == (Vec3(3, 7, 0),)
+
+
+@pytest.mark.parametrize("back", ["air", "glass", "oak_slab[type=bottom]"])
+def test_invalid_ladder_support(back):
+    vol = _build_ladder_tower_volume()
+    for y in range(1, 4):
+        vol.set(Vec3(2, y, 0), BlockState.parse("minecraft:" + back))
+    analysis = analyze_traversal(vol, entry_anchor=Vec3(0, 1, 0), allow_vertical_movement=True)
+    assert Vec3(1, 2, 0) not in analysis.reachable_support_cells
+
+
+def test_scaffolding_needs_grounded_column_within_six():
+    vol = BlockVolume()
+    for x in range(8):
+        vol.set(Vec3(x, 1, 0), BlockState.of("minecraft:scaffolding"))
+    for supported, x in ((False, 6), (True, 6), (False, 7)):
+        if supported:
+            vol.set(Vec3(0, 0, 0), BlockState.of("minecraft:stone"))
+        result = analyze_traversal(vol, entry_anchor=Vec3(x, 2, 0), allow_vertical_movement=True)
+        assert bool(result.start_nodes) == supported
+
+
+def test_district_uses_occupied_cells_inside_concavity():
+    from dataclasses import replace
+    from worldforge.model.vec import AABB
+    from worldforge.verify.district_verify import detect_building_overlap_and_setback
+
+    a, b = compile_district(_build_full_district_spec()).buildings[:2]
+    cells = frozenset(Vec3(x, 0, z) for x in range(12) for z in range(12) if x < 3 or z < 3)
+    a = replace(a, occupied_cells=cells, envelope_bounds=AABB.from_points(cells))
+    for start, expected in ((5, []), (4, ["SETBACK_VIOLATION"]), (2, ["BUILDING_OVERLAP"])):
+        cells = frozenset(Vec3(x, 0, z) for x in range(start, 10) for z in range(6, 10))
+        b = replace(b, occupied_cells=cells, envelope_bounds=AABB.from_points(cells))
+        assert [item.code for item in detect_building_overlap_and_setback((a, b))] == expected
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_palette_enforcement_includes_story_and_roof(enforce):
+    from dataclasses import replace
+
+    spec = _build_full_district_spec()
+    building = spec.plots[0].building.authoring_ir["buildings"][0]
+    building["roles"] = {"foundation": "minecraft:gold_block"}
+    building["stories"][0]["roles"] = {"wall": "minecraft:diamond_block"}
+    building["roof"]["roles"] = {"roof_stairs": "minecraft:birch_stairs"}
+    result = compile_district(replace(spec, enforce_palette=enforce))
+    ids = {result.volume.get(pos).id for pos in result.buildings[0].occupied_cells}
+    for block in ("gold_block", "diamond_block", "birch_stairs"):
+        assert ("minecraft:" + block in ids) == (not enforce)
