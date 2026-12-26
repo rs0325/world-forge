@@ -582,7 +582,7 @@ def test_facade_evaluation_negative_excessive_opening_ratio() -> None:
     assert south_ev.opening_ratio > 0.45
 
 
-def test_facade_evaluation_negative_mixed_processing_level_in_same_wall_layer() -> None:
+def test_facade_evaluation_negative_incompatible_layer_mix_in_same_wall_layer() -> None:
     ir = _base_cottage_ir(
         roles={
             "wall": "minecraft:stone_bricks",
@@ -593,7 +593,7 @@ def test_facade_evaluation_negative_mixed_processing_level_in_same_wall_layer() 
             "roof_stairs": "minecraft:dark_oak_stairs",
         },
         material_shader={
-            "name": "bad_mixed_processing",
+            "name": "bad_mixed_lightness",
             "seed": 3,
             "noise": {"wavelength": 6.0, "octaves": 2},
             "rules": [
@@ -602,9 +602,8 @@ def test_facade_evaluation_negative_mixed_processing_level_in_same_wall_layer() 
                     "target_roles": ["wall"],
                     "target_blocks": ["minecraft:stone_bricks"],
                     "base_layers": [
-                        ["minecraft:stone_bricks", 0.34],
-                        ["minecraft:cobblestone", 0.33],
-                        ["minecraft:andesite", 0.33],
+                        ["minecraft:stone_bricks", 0.50],
+                        ["minecraft:deepslate_bricks", 0.50],
                     ],
                 }
             ],
@@ -617,7 +616,7 @@ def test_facade_evaluation_negative_mixed_processing_level_in_same_wall_layer() 
     assert "FACADE_LAYER_MIXING_INCOMPATIBLE" in codes
     wall_mix = next(m for m in ev.role_mixing_reports if m.role == "s1.wall")
     assert wall_mix.compatible is False
-    assert any("processing_level_mismatch" in reasons for _, _, reasons in wall_mix.incompatible_pairs)
+    assert any("lightness_mismatch" in reasons for _, _, reasons in wall_mix.incompatible_pairs)
 
 
 def test_facade_evaluation_negative_oversized_dormer() -> None:
@@ -781,7 +780,7 @@ def test_dotted_building_id_shader_ownership_isolation() -> None:
 
 
 def test_per_story_wall_materials_not_false_rejected_and_compound_roof_layer_checked() -> None:
-    """指摘2: 階別異素材（1階石レンガ×2階オーク板材）は誤拒否せず、複合屋根ロール内異加工度混在は検出。"""
+    """指摘2: 階別異素材（1階石レンガ×2階オーク板材）は誤拒否せず、複合屋根ロール内の混合不適合は検出。"""
     ir: dict[str, Any] = {
         "irVersion": AUTHORING_IR_VERSION,
         "style": "medieval_cottage",
@@ -829,7 +828,7 @@ def test_per_story_wall_materials_not_false_rejected_and_compound_roof_layer_che
     assert "roof" in layers and layers["roof"].compatible is True
     assert ev.passed is True
 
-    # 複合屋根の roof_stairs セルへ異加工度ブロックを強制混在させると確実に検出されること
+    # 複合屋根の roof_stairs セルへ混合不適合ブロックを強制混在させると確実に検出されること
     roof_pos = next(
         pos
         for pos, _ in res.volume

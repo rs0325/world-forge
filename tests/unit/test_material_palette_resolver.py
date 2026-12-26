@@ -12,7 +12,6 @@ from worldforge.blockdata.index import BlockIndex, representative_block_index
 from worldforge.ir.palette_resolver import (
     DEFAULT_MIN_MIXING_SCORE,
     MAX_LIGHTNESS_DIFF,
-    MAX_PROCESSING_LEVEL_DIFF,
     MaterialPaletteResolver,
     PaletteIntent,
     PaletteResolutionError,
@@ -64,6 +63,13 @@ from worldforge.storage.volume import CellAttributes, RegionVolume
         ("minecraft:waxed_exposed_copper", "minecraft:waxed_weathered_copper", 0.80),
         ("minecraft:waxed_weathered_copper", "minecraft:waxed_oxidized_copper", 0.85),
         ("minecraft:waxed_copper_block", "minecraft:waxed_oxidized_copper", 0.75),
+        # 加工度横断の同系統石材・木材（加工度ハードゲート廃止＋相関補正で適合）
+        ("minecraft:stone_bricks", "minecraft:cobblestone", 0.55),
+        ("minecraft:stone_bricks", "minecraft:andesite", 0.65),
+        ("minecraft:stone_bricks", "minecraft:stone", 0.70),
+        ("minecraft:mossy_stone_bricks", "minecraft:mossy_cobblestone", 0.60),
+        ("minecraft:deepslate_bricks", "minecraft:cobbled_deepslate", 0.65),
+        ("minecraft:oak_planks", "minecraft:oak_log", 0.55),
         # 木材板材
         ("minecraft:oak_planks", "minecraft:spruce_planks", 0.65),
     ],
@@ -87,15 +93,9 @@ def test_mixing_compatibility_positive_pairs_pass_with_calibrated_scores(
 @pytest.mark.parametrize(
     ("block_a", "block_b", "expected_reason"),
     [
-        ("minecraft:stone_bricks", "minecraft:cobblestone", "processing_level_mismatch"),
-        ("minecraft:stone_bricks", "minecraft:andesite", "processing_level_mismatch"),
-        ("minecraft:stone_bricks", "minecraft:stone", "processing_level_mismatch"),
-        ("minecraft:mossy_stone_bricks", "minecraft:mossy_cobblestone", "processing_level_mismatch"),
-        ("minecraft:deepslate_bricks", "minecraft:cobbled_deepslate", "processing_level_mismatch"),
-        ("minecraft:oak_planks", "minecraft:oak_log", "processing_level_mismatch"),
         ("minecraft:stone_bricks", "minecraft:deepslate_bricks", "lightness_mismatch"),
         ("minecraft:stone_bricks", "minecraft:oak_planks", "material_mismatch"),
-        ("minecraft:white_concrete", "minecraft:cobblestone", "processing_level_mismatch"),
+        ("minecraft:white_concrete", "minecraft:cobblestone", "lightness_mismatch"),
         ("minecraft:white_concrete", "minecraft:white_terracotta", "chroma_mismatch"),
         ("minecraft:stone_bricks", "minecraft:infested_stone_bricks", "excluded_block"),
     ],
@@ -142,14 +142,14 @@ def test_validate_layer_group_mixing_checks_all_pairs_not_only_primary() -> None
             entry["faces"][f]["median"] = [lightness, 0.0, 0.0]
         return entry
 
-    # A(proc=0.50, L=0.55) は B(proc=0.30, L=0.55) とも C(proc=0.70, L=0.55) とも |Δproc|=0.20 <= 0.28 で適合
-    # しかし B x C は |Δproc|=0.40 > 0.28 で不適合 -> 全ペア検査で確実に検出されること
+    # A(L=0.55) は B(L=0.42) とも C(L=0.68) とも |ΔL|=0.13 <= 0.18 で適合
+    # しかし B x C は |ΔL|=0.26 > 0.18 で不適合 -> 全ペア検査で確実に検出されること
     test_data = {
         **base_data,
         "blocks": {
             "minecraft:test_mid": _make_block(0.50, 0.55),
-            "minecraft:test_low": _make_block(0.30, 0.55),
-            "minecraft:test_high": _make_block(0.70, 0.55),
+            "minecraft:test_low": _make_block(0.50, 0.42),
+            "minecraft:test_high": _make_block(0.50, 0.68),
         },
         "families": {},
     }
@@ -168,10 +168,9 @@ def test_validate_layer_group_mixing_checks_all_pairs_not_only_primary() -> None
     assert len(report.incompatible_pairs) == 1
     bad = report.incompatible_pairs[0]
     assert {bad.block_a, bad.block_b} == {"minecraft:test_low", "minecraft:test_high"}
-    assert "processing_level_mismatch" in bad.reasons
-    assert bad.processing_diff == pytest.approx(0.40, abs=1e-4)
-    assert MAX_PROCESSING_LEVEL_DIFF < 0.40
-    assert MAX_LIGHTNESS_DIFF > 0.0
+    assert "lightness_mismatch" in bad.reasons
+    assert bad.lightness_diff == pytest.approx(0.26, abs=1e-4)
+    assert MAX_LIGHTNESS_DIFF < 0.26
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +298,7 @@ def test_dynamic_shader_works_for_arbitrary_custom_wall_materials() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_explicit_custom_shader_with_mixed_processing_is_allowed_with_structured_warnings() -> None:
+def test_explicit_custom_shader_with_incompatible_layers_is_allowed_with_structured_warnings() -> None:
     custom_shader = MaterialShader(
         name="user_explicit_mix",
         wavelength=9.0,
@@ -309,7 +308,7 @@ def test_explicit_custom_shader_with_mixed_processing_is_allowed_with_structured
                 target_blocks=("minecraft:stone_bricks",),
                 base_layers=(
                     ("minecraft:stone_bricks", 0.55),
-                    ("minecraft:cobblestone", 0.45),
+                    ("minecraft:deepslate_bricks", 0.45),
                 ),
             ),
         ),
@@ -319,7 +318,7 @@ def test_explicit_custom_shader_with_mixed_processing_is_allowed_with_structured
     assert len(notices) == 1
     assert isinstance(notices[0], MixingNotice)
     assert notices[0].rule_name == "mixed_stone"
-    assert "processing_level_mismatch" in notices[0].reasons
+    assert "lightness_mismatch" in notices[0].reasons
     assert notices[0].to_dict()["severity"] == "warning"
 
     bounds = AABB(Vec3(0, 0, 0), Vec3(19, 7, 2))
@@ -335,7 +334,7 @@ def test_explicit_custom_shader_with_mixed_processing_is_allowed_with_structured
     assert report.evaluated_cells == 160
     assert report.replaced_cells > 0
     emitted = {vol.get(Vec3(x, y, 1)).id for y in range(8) for x in range(20)}  # type: ignore[union-attr]
-    assert "minecraft:cobblestone" in emitted
+    assert "minecraft:deepslate_bricks" in emitted
     # 構造化警告が report.warnings と warnings_out の双方へ返される
     assert len(report.warnings) == 1
     assert warnings_out == list(report.warnings)
@@ -348,7 +347,7 @@ def test_all_builtin_building_presets_have_zero_mixing_warnings_and_reject_broke
         shader, _ = load_building_shader_preset(preset_name, validate_mixing=True)
         assert inspect_shader_mixing(shader) == (), f"プリセット {preset_name!r} に混合警告があります"
 
-    # 異加工度混在を含む不正プリセット JSON は validate_mixing=True で厳格拒否される
+    # 明度差不適合を含む不正プリセット JSON は validate_mixing=True で厳格拒否される
     broken_path = tmp_path / "broken_presets.json"
     broken_path.write_text(
         json.dumps(
@@ -365,7 +364,7 @@ def test_all_builtin_building_presets_have_zero_mixing_warnings_and_reject_broke
                                     "target_blocks": ["minecraft:stone_bricks"],
                                     "base_layers": [
                                         ["minecraft:stone_bricks", 0.5],
-                                        ["minecraft:cobblestone", 0.5],
+                                        ["minecraft:deepslate_bricks", 0.5],
                                     ],
                                 }
                             ],

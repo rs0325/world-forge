@@ -147,7 +147,7 @@ def test_major_vanilla_building_blocks_selectable_and_mixable_in_default_index()
     }
     assert "minecraft:sandstone" in sandstone_hits or "minecraft:smooth_sandstone" in sandstone_hits
 
-    # S_mix 評価（同加工度の砂岩・凝灰岩レンガ・安山岩系は互換、異加工度や異材質は非互換）
+    # S_mix 評価（同系統の砂岩・凝灰岩レンガ・安山岩系は互換、明度差大や異材質は非互換）
     mix_sand = compute_mixing_compatibility("minecraft:smooth_sandstone", "minecraft:chiseled_sandstone")
     assert mix_sand.compatible is True
     assert mix_sand.score >= 0.70
@@ -160,9 +160,14 @@ def test_major_vanilla_building_blocks_selectable_and_mixable_in_default_index()
     assert mix_andesite.compatible is True
     assert mix_andesite.score >= 0.70
 
+    # 加工度ハードゲート廃止により sandstone x smooth_sandstone は相関補正連続減点で適合する
     mix_sand_proc = compute_mixing_compatibility("minecraft:sandstone", "minecraft:smooth_sandstone")
-    assert mix_sand_proc.compatible is False
-    assert "processing_level_mismatch" in mix_sand_proc.reasons
+    assert mix_sand_proc.compatible is True
+    assert mix_sand_proc.score >= 0.70
+
+    mix_light_diff = compute_mixing_compatibility("minecraft:stone_bricks", "minecraft:deepslate_bricks")
+    assert mix_light_diff.compatible is False
+    assert "lightness_mismatch" in mix_light_diff.reasons
 
     mix_mud_wood = compute_mixing_compatibility("minecraft:mud_bricks", "minecraft:spruce_planks")
     assert mix_mud_wood.compatible is False

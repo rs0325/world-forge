@@ -25,6 +25,7 @@ from worldforge.blockdata.classification import (
 )
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags
+from worldforge.contracts.types import FACE_ORDER
 from worldforge.ir.terrain import fbm_3d
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -39,6 +40,10 @@ _DEFAULT_BUILDING_PRESETS_PATH = (
 _AIR_IDS: frozenset[str] = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 _WATER_IDS: frozenset[str] = frozenset({"minecraft:water", "minecraft:flowing_water"})
 _FANTASY_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
+_END_GRAIN_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_stem")
+_SIX_SIDED_WOOD_SUFFIXES: tuple[str, ...] = ("_wood", "_hyphae")
+_AXIS_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
+_STRUCTURAL_AXIS_ROLES: frozenset[str] = frozenset({"pillar", "beam", "trim"})
 
 # 6 近傍（bit 番号順）
 _NEIGHBORS: tuple[tuple[Vec3, str], ...] = (
@@ -565,13 +570,300 @@ def inspect_shader_mixing(
     return tuple(notices)
 
 
+def _has_end_grain_wood(block_id: str) -> bool:
+    """木口（年輪断面）を持つ軸付き木材（*_log / *_stem）かを判定する。"""
+    path = normalize_block_id(block_id).partition(":")[2]
+    return path.endswith(_END_GRAIN_WOOD_SUFFIXES)
+
+
+def _is_six_sided_axis_wood(block_id: str) -> bool:
+    """6 面同質の軸付き木材（*_wood / *_hyphae）かを判定する。"""
+    path = normalize_block_id(block_id).partition(":")[2]
+    return path.endswith(_SIX_SIDED_WOOD_SUFFIXES)
+
+
+def _rule_uses_axis_wood(rule: MaterialLayerRule) -> bool:
+    """ルールの層定義に軸付き木材（木口材含む）が含まれるか判定する。"""
+    for group in (rule.base_layers, rule.damp_layers, rule.top_layers):
+        for bid, _ in group:
+            path = normalize_block_id(bid).partition(":")[2]
+            if path.endswith(_AXIS_WOOD_SUFFIXES):
+                return True
+    return False
+
+
+def _block_has_axis_property(
+    block_id: str,
+    *,
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> bool:
+    cand_id = normalize_block_id(block_id)
+    if block_data is not None:
+        raw = block_data.get("blocks", {}).get(cand_id)
+        if isinstance(raw, Mapping):
+            props = raw.get("properties", {})
+            return isinstance(props, Mapping) and "axis" in props
+        return False
+    idx = default_block_index() if block_index is None else block_index
+    rec = idx.get(cand_id)
+    if rec is None:
+        return False
+    return "axis" in rec.properties or "axis" in rec.default_properties
+
+
+def _is_axis_wood_block(
+    block_id: str,
+    *,
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """水平接線軸の自動付与対象となる軸付き木材かを判定する（石柱・deepslate 等を除外）。"""
+    cand_id = normalize_block_id(block_id)
+    path = cand_id.partition(":")[2]
+    if not path.endswith(_AXIS_WOOD_SUFFIXES):
+        return False
+    if block_data is not None:
+        raw = block_data.get("blocks", {}).get(cand_id)
+        if isinstance(raw, Mapping):
+            props = raw.get("properties", {})
+            return (
+                str(raw.get("material", "")) == "wood"
+                and isinstance(props, Mapping)
+                and "axis" in props
+            )
+        return False
+    idx = default_block_index() if block_index is None else block_index
+    rec = idx.get(cand_id)
+    if rec is None:
+        return False
+    return rec.material == "wood" and ("axis" in rec.properties or "axis" in rec.default_properties)
+
+
+def _is_structural_axis_cell(attr: Any) -> bool:
+    """pillar / beam / trim 等の構造軸ロール・要素かを判定する。"""
+    for field_name in ("role", "element"):
+        raw = str(getattr(attr, field_name, None) or "").strip().lower()
+        if not raw:
+            continue
+        if raw in _STRUCTURAL_AXIS_ROLES:
+            return True
+        if any(tok in _STRUCTURAL_AXIS_ROLES for tok in raw.replace("-", "_").split("_")):
+            return True
+    return False
+
+
+def _has_all_six_full_support(
+    state: BlockState,
+    support_profiles: Sequence[Mapping[str, Any]],
+) -> bool:
+    """BlockState のプロパティに一致する support_profile で全 6 面 full 支持を満たすか判定する。"""
+    if not support_profiles:
+        return True
+    props = dict(state.properties)
+    matched_faces: Mapping[str, Any] | None = None
+    fallback_faces: Mapping[str, Any] | None = None
+    for prof in support_profiles:
+        if not isinstance(prof, Mapping):
+            continue
+        when = prof.get("when")
+        faces = prof.get("faces")
+        if not isinstance(faces, Mapping):
+            continue
+        if not when:
+            if fallback_faces is None:
+                fallback_faces = faces
+            continue
+        if isinstance(when, Mapping) and all(props.get(str(k)) == str(v) for k, v in when.items()):
+            matched_faces = faces
+            break
+    target_faces = matched_faces if matched_faces is not None else fallback_faces
+    if target_faces is None:
+        return False
+    for face in FACE_ORDER:
+        f_info = target_faces.get(face)
+        if not isinstance(f_info, Mapping) or not bool(f_info.get("full", False)):
+            return False
+    return True
+
+
+def is_opaque_full_cube(
+    state: BlockState | None,
+    *,
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """隣接セルが木口（年輪断面）を完全に遮蔽する不透過フルキューブかを判定する。
+
+    ``shape == "full"`` だけでなく ``modelFlags.fullCube`` および全 6 面の ``full`` 支持・
+    不透明性を確認し、``candle``・``oak_shelf``・``anvil`` 等の非フルキューブを除外する。
+    """
+    if state is None or state.id in _AIR_IDS or state.id in _WATER_IDS:
+        return False
+    norm_id = normalize_block_id(state.id)
+    path = norm_id.partition(":")[2]
+    if (
+        path == "glass"
+        or path == "ice"
+        or path.endswith(("_glass", "_grate", "_leaves", "_spawner"))
+    ):
+        return False
+    if block_data is not None:
+        raw = block_data.get("blocks", {}).get(norm_id)
+        if not isinstance(raw, Mapping):
+            return False
+        if (
+            str(raw.get("shape", "")) != "full"
+            or bool(raw.get("translucent", False))
+            or str(raw.get("material", "")) == "glass"
+        ):
+            return False
+        model_flags = raw.get("modelFlags")
+        if isinstance(model_flags, Mapping) and "fullCube" in model_flags:
+            if not bool(model_flags["fullCube"]):
+                return False
+        faces = raw.get("faces")
+        if isinstance(faces, Mapping):
+            for f_data in faces.values():
+                if isinstance(f_data, Mapping) and float(f_data.get("alpha", 1.0)) < 0.99:
+                    return False
+        support_profiles = raw.get("supportProfiles")
+        if isinstance(support_profiles, Sequence) and support_profiles:
+            if not _has_all_six_full_support(state, support_profiles):
+                return False
+        return True
+    idx = default_block_index() if block_index is None else block_index
+    rec = idx.get(norm_id)
+    if rec is None:
+        return False
+    if rec.shape != "full" or rec.translucent or rec.material == "glass":
+        return False
+    if rec.face_alpha and any(alpha < 0.99 for alpha in rec.face_alpha.values()):
+        return False
+    if rec.support_profiles and not _has_all_six_full_support(state, rec.support_profiles):
+        return False
+    return True
+
+
+def resolve_oriented_replacement_state(
+    original: BlockState,
+    chosen_id: str,
+    *,
+    pos: Vec3,
+    volume: RegionVolume,
+    world_bounds: AABB,
+    attr: Any,
+    exposure_bits: int = 0,
+    candidate_layers: Sequence[tuple[str, float]] = (),
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> BlockState:
+    """無軸面材から軸付き木材への置換時に水平接線軸を付与し、木口露出を防止する。
+
+    - 既に ``axis`` を持つ構造軸材、および ``pillar`` / ``beam`` / ``trim`` 構造ロールセルは
+      壁面水平化の対象外とし、軸付き構造材が無軸ブロックへ誤置換されることも防止する。
+    - 水平接線軸の自動付与対象は軸付き木材（``_AXIS_WOOD_SUFFIXES`` かつ ``material == "wood"``）に
+      限定し、``deepslate`` や ``quartz_pillar`` 等の非木材軸付きブロックを水平化しない。
+    - 無軸面材 → 軸付き木材への置換時は、壁面 ``face``（未設定時は水平露出）から
+      ``north/south -> axis="x"``, ``east/west -> axis="z"`` を割り当て、床・屋根は
+      水平長辺軸（``axis="x"`` または ``"z"``、``axis="y"`` 禁止）を割り当てる。
+    - 木口材（``*_log`` / ``stripped_*_log`` / ``*_stem`` / ``stripped_*_stem``）の端面隣接セルが
+      空気または非完全不透過フルキューブ（ガラス・階段・ハーフ・柵・蝋燭・棚・金床等）であれば、
+      同一ルール内の 6 面同質材（``stripped_*_wood`` / ``*_wood`` 等）へ自動切替し、
+      該当がなければ元ブロックを維持する。
+    """
+    norm_chosen = normalize_block_id(chosen_id)
+    orig_props = dict(original.properties)
+    if "axis" in orig_props:
+        return BlockState(norm_chosen, original.properties)
+
+    # pillar / beam / trim 構造ロールは axis 省略時でも構造軸を保護する
+    if _is_structural_axis_cell(attr):
+        if _block_has_axis_property(
+            original.id, block_index=block_index, block_data=block_data
+        ) and not _block_has_axis_property(
+            norm_chosen, block_index=block_index, block_data=block_data
+        ):
+            return original
+        return BlockState(norm_chosen, original.properties)
+
+    # 水平接線軸の自動付与は軸付き木材のみに限定する（deepslate / quartz_pillar 等は対象外）
+    if not _is_axis_wood_block(norm_chosen, block_index=block_index, block_data=block_data):
+        return BlockState(norm_chosen, original.properties)
+
+    face = getattr(attr, "face", None)
+    role = str(getattr(attr, "role", None) or "")
+    long_horiz_axis = "x" if world_bounds.size.x >= world_bounds.size.z else "z"
+
+    if face in ("north", "south"):
+        axis = "x"
+    elif face in ("east", "west"):
+        axis = "z"
+    elif face in ("up", "down") or "floor" in role or "roof" in role:
+        axis = long_horiz_axis
+    else:
+        # _NEIGHBORS: 0=east, 1=west, 2=up, 3=down, 4=south, 5=north
+        ns_exposed = bool(exposure_bits & ((1 << 4) | (1 << 5)))
+        ew_exposed = bool(exposure_bits & ((1 << 0) | (1 << 1)))
+        if ns_exposed and not ew_exposed:
+            axis = "x"
+        elif ew_exposed and not ns_exposed:
+            axis = "z"
+        else:
+            axis = long_horiz_axis
+
+    target_id = norm_chosen
+    if _has_end_grain_wood(target_id):
+        axis_offsets = (
+            (Vec3(1, 0, 0), Vec3(-1, 0, 0))
+            if axis == "x"
+            else (
+                (Vec3(0, 0, 1), Vec3(0, 0, -1))
+                if axis == "z"
+                else (Vec3(0, 1, 0), Vec3(0, -1, 0))
+            )
+        )
+        end_grain_exposed = False
+        for offset in axis_offsets:
+            nbr_pos = pos + offset
+            if not world_bounds.contains(nbr_pos):
+                end_grain_exposed = True
+                break
+            nbr_state = volume.get(nbr_pos)
+            if not is_opaque_full_cube(nbr_state, block_index=block_index, block_data=block_data):
+                end_grain_exposed = True
+                break
+
+        if end_grain_exposed:
+            chosen_stripped = target_id.partition(":")[2].startswith("stripped_")
+            same_strip_fallback: str | None = None
+            any_six_sided_fallback: str | None = None
+            for cand_bid, _ in candidate_layers:
+                norm_cand = normalize_block_id(cand_bid)
+                if not _is_six_sided_axis_wood(norm_cand):
+                    continue
+                if any_six_sided_fallback is None:
+                    any_six_sided_fallback = norm_cand
+                cand_stripped = norm_cand.partition(":")[2].startswith("stripped_")
+                if cand_stripped == chosen_stripped:
+                    same_strip_fallback = norm_cand
+                    break
+            fallback_id = same_strip_fallback or any_six_sided_fallback
+            if fallback_id is None:
+                return original
+            target_id = fallback_id
+
+    merged_props = tuple(sorted({**orig_props, "axis": axis}.items()))
+    return BlockState(target_id, merged_props)
+
+
 def shader_required_halo(shader: MaterialShader) -> int:
     """MaterialShader がタイル分割適用時に参照する最小 halo 半径を返す。"""
     radius = 0
     needs_exposure = False
     for rule in shader.rules:
         radius = max(radius, rule.water_radius)
-        if rule.top_exposure_weight > 0.0 or rule.top_layers:
+        if rule.top_exposure_weight > 0.0 or rule.top_layers or _rule_uses_axis_wood(rule):
             needs_exposure = True
         if rule.copper_oxidation is not None:
             radius = max(radius, rule.copper_oxidation.water_radius)
@@ -735,6 +1027,7 @@ def apply_material_shader(
     needs_exposure = any(
         r.top_exposure_weight > 0.0
         or bool(r.top_layers)
+        or _rule_uses_axis_wood(r)
         or (r.copper_oxidation is not None and r.copper_oxidation.top_exposure_boost > 0.0)
         for r in shader.rules
     )
@@ -908,7 +1201,19 @@ def apply_material_shader(
         )
         u_clamped = max(0.0, min(0.999999, u_shifted))
         chosen_id = _select_weighted_layer(valid_layers, u_clamped)
-        new_state = BlockState(chosen_id, original.properties)
+        exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
+        new_state = resolve_oriented_replacement_state(
+            original,
+            chosen_id,
+            pos=pos,
+            volume=volume,
+            world_bounds=world_bounds,
+            attr=attr,
+            exposure_bits=exposure_bits,
+            candidate_layers=valid_layers,
+            block_index=index,
+            block_data=block_data,
+        )
         if new_state != original:
             updates.append((pos, new_state, attr, volume.source_id_at(pos)))
 

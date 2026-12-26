@@ -88,12 +88,12 @@ def test_light_walls_have_moderate_trim_contrast(wall: str) -> None:
         ("quartz_block", "smooth_quartz", True),
         ("deepslate_bricks", "cracked_deepslate_bricks", True),
         ("smooth_sandstone", "chiseled_sandstone", True),
-        ("smooth_sandstone", "sandstone", False),
+        ("smooth_sandstone", "sandstone", True),
         ("bricks", "mud_bricks", False),
         ("white_concrete", "white_terracotta", False),
         ("jungle_planks", "acacia_planks", False),
-        ("stone_bricks", "cobblestone", False),
-        ("stone_bricks", "andesite", False),
+        ("stone_bricks", "cobblestone", True),
+        ("stone_bricks", "andesite", True),
         ("stone_bricks", "quartz_block", False),
         ("stone_bricks", "polished_blackstone_bricks", False),
     ),
@@ -109,14 +109,18 @@ def test_unrelated_mossy_material_is_rejected_by_chroma() -> None:
     assert "chroma_mismatch" in result.reasons
 
 
-def test_log_wall_variations_exclude_axis_and_functional_blocks() -> None:
+def test_log_wall_variations_exclude_foreign_axis_and_functional_blocks() -> None:
     index = default_block_index("26.4.1")
     palette = resolve_material_palette(
         PaletteIntent(theme="medieval", weathering=0.8, wall=SlotIntent(fixed_block="minecraft:oak_log")),
         index=index,
     )
-    assert not {"minecraft:oak_wood", "minecraft:jukebox"} & set(palette.wall.variations)
-    assert all("axis" not in index.get(block).default_properties for block in palette.wall.variations)
+    assert "minecraft:jukebox" not in set(palette.wall.variations)
+    for block in palette.wall.variations:
+        rec = index.get(block)
+        assert rec is not None
+        if "axis" in rec.default_properties:
+            assert rec.material == "wood" and rec.sub_material == "oak"
 
 
 def test_structural_queries_exclude_functional_blocks() -> None:
