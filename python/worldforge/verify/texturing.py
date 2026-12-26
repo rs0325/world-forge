@@ -198,26 +198,34 @@ def _extract_surface_planes(
     pos_to_idx: Mapping[Vec3, int],
     volume: RegionVolume,
     exposure: np.ndarray,
-) -> list[tuple[int, int, list[tuple[int, int, int]]]]:
+) -> tuple[list[tuple[int, int, list[tuple[int, int, int]]]], list[str]]:
     """各セルの露出面方向（``CellAttributes.face`` または露出法線）と固定軸座標ごとに平面分解する。
 
     L 字コーナー壁や 3D 立体壁でも各面が細切れにならず、独立した 2D 面グリッドとして評価できる。
+    同時に、各セルの評価対象面（水平面なら ``up`` / ``down``、垂直面なら ``side``）を返す。
     """
     raw_groups: dict[tuple[str, int], list[tuple[int, int, int]]] = {}
+    cell_eval_faces: list[str] = ["side"] * len(cell_coords)
 
     for idx, pos in enumerate(cell_coords):
-        face = volume.attributes(pos).face
+        attrs = volume.attributes(pos)
+        face = attrs.face
+        flags = int(exposure[volume._offset(pos)])
         plane_kind: str
         if face in ("north", "south"):
             plane_kind = "xy"
+            cell_eval_faces[idx] = "side"
         elif face in ("east", "west"):
             plane_kind = "yz"
+            cell_eval_faces[idx] = "side"
         elif face in ("up", "down"):
             plane_kind = "xz"
+            cell_eval_faces[idx] = face
         else:
-            flags = int(exposure[volume._offset(pos)])
             exp_x = bool(flags & ((1 << 0) | (1 << 1)))
-            exp_y = bool(flags & ((1 << 2) | (1 << 3)))
+            exp_up = bool(flags & (1 << 2))
+            exp_down = bool(flags & (1 << 3))
+            exp_y = exp_up or exp_down
             exp_z = bool(flags & ((1 << 4) | (1 << 5)))
 
             nbr_x = int((pos + Vec3(1, 0, 0)) in pos_to_idx) + int((pos + Vec3(-1, 0, 0)) in pos_to_idx)
@@ -232,6 +240,13 @@ def _extract_surface_planes(
             ]
             candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
             plane_kind = candidates[0][2]
+            if plane_kind == "xz":
+                if exp_down and (not exp_up or attrs.role == "ceiling"):
+                    cell_eval_faces[idx] = "down"
+                else:
+                    cell_eval_faces[idx] = "up"
+            else:
+                cell_eval_faces[idx] = "side"
 
         if plane_kind == "xy":
             raw_groups.setdefault(("xy", pos.z), []).append((pos.y, pos.x, idx))
@@ -248,7 +263,7 @@ def _extract_surface_planes(
         max_c = max(c for _, c, _ in entries)
         norm_entries = [(r - min_r, c - min_c, idx) for r, c, idx in entries]
         planes.append((max_r - min_r + 1, max_c - min_c + 1, norm_entries))
-    return planes
+    return planes, cell_eval_faces
 
 
 def _select_downsample_scales(h: int, w: int) -> list[tuple[int, int]]:
@@ -414,30 +429,58 @@ def evaluate_texturing_quality(
         else id_counts.most_common(1)[0][0]
     )
 
-    profile_cache: dict[str, VisualProfile | None] = {}
-    oklab_cache: dict[str, tuple[float, float, float]] = {}
-    info_cache: dict[str, float | None] = {}
+    # 露出マスクおよび面方向別 2D 平面分解（L 字・3D 立体壁・水平面 up/down 露出面を保持）
+    exposure = compute_exposure_mask(volume, world_bounds)
+    planes, cell_eval_faces = _extract_surface_planes(coords, pos_to_idx, volume, exposure)
+    dominant_face = Counter(cell_eval_faces).most_common(1)[0][0]
 
-    def _get_profile(bid: str) -> VisualProfile | None:
-        if bid not in profile_cache:
-            profile_cache[bid] = resolve_visual_profile(bid, index)
-        return profile_cache[bid]
+    profile_cache: dict[tuple[str, str], VisualProfile | None] = {}
+    oklab_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
+    info_cache: dict[tuple[str, str], float | None] = {}
 
-    def _get_info(bid: str) -> float | None:
-        if bid not in info_cache:
-            prof = _get_profile(bid)
-            info_cache[bid] = compute_information_scalar(prof) if prof is not None else None
-        return info_cache[bid]
+    def _get_profile(block_or_state: str | BlockState, eval_face: str = "side") -> VisualProfile | None:
+        key_id = (
+            block_or_state.to_string()
+            if isinstance(block_or_state, BlockState) and eval_face in ("up", "down")
+            else (block_or_state.id if isinstance(block_or_state, BlockState) else block_or_state)
+        )
+        key = (key_id, eval_face)
+        if key not in profile_cache:
+            if eval_face in ("up", "down"):
+                profile_cache[key] = resolve_visual_profile(block_or_state, index, face=eval_face)
+            else:
+                profile_cache[key] = resolve_visual_profile(key_id, index)
+        return profile_cache[key]
 
-    def _get_oklab(bid: str) -> tuple[float, float, float]:
-        if bid not in oklab_cache:
-            prof = _get_profile(bid)
-            oklab_cache[bid] = (
-                prof.side_oklab
-                if prof is not None and prof.side_oklab is not None
-                else _DEFAULT_OKLAB
-            )
-        return oklab_cache[bid]
+    def _get_info(block_or_state: str | BlockState, eval_face: str = "side") -> float | None:
+        key_id = (
+            block_or_state.to_string()
+            if isinstance(block_or_state, BlockState) and eval_face in ("up", "down")
+            else (block_or_state.id if isinstance(block_or_state, BlockState) else block_or_state)
+        )
+        key = (key_id, eval_face)
+        if key not in info_cache:
+            prof = _get_profile(block_or_state, eval_face)
+            info_cache[key] = compute_information_scalar(prof) if prof is not None else None
+        return info_cache[key]
+
+    def _get_oklab(
+        block_or_state: str | BlockState, eval_face: str = "side"
+    ) -> tuple[float, float, float]:
+        key_id = (
+            block_or_state.to_string()
+            if isinstance(block_or_state, BlockState) and eval_face in ("up", "down")
+            else (block_or_state.id if isinstance(block_or_state, BlockState) else block_or_state)
+        )
+        key = (key_id, eval_face)
+        if key not in oklab_cache:
+            prof = _get_profile(block_or_state, eval_face)
+            if prof is not None:
+                lab = prof.target_oklab if prof.target_oklab is not None else prof.side_oklab
+                oklab_cache[key] = lab if lab is not None else _DEFAULT_OKLAB
+            else:
+                oklab_cache[key] = _DEFAULT_OKLAB
+        return oklab_cache[key]
 
     norm_target_weights: dict[str, float] | None = None
     if target_weights is not None:
@@ -464,10 +507,7 @@ def evaluate_texturing_quality(
         cid = canonical_side_appearance_id(bid)
         return bid if cid in explicit_split_canons else cid
 
-    primary_prof = _get_profile(resolved_primary)
-    primary_info = _get_info(resolved_primary)
     primary_logical_id = _logical_id(resolved_primary)
-    primary_lab = _get_oklab(resolved_primary)
     logical_counts = Counter(_logical_id(st.id) for st in states)
     primary_count = logical_counts.get(primary_logical_id, 0)
     non_primary_count = n - primary_count
@@ -479,10 +519,6 @@ def evaluate_texturing_quality(
         for bid, w in norm_target_weights.items():
             lid = _logical_id(bid)
             logical_target_weights[lid] = logical_target_weights.get(lid, 0.0) + w
-
-    # 露出マスクおよび面方向別 2D 平面分解（L 字・3D 立体壁でも各面を保持）
-    exposure = compute_exposure_mask(volume, world_bounds)
-    planes = _extract_surface_planes(coords, pos_to_idx, volume, exposure)
 
     # 勾配ポテンシャル G(x)（wave 位相・水距離場を shaders.py と一致させる）
     g_vals: np.ndarray | None = None
@@ -662,7 +698,7 @@ def evaluate_texturing_quality(
             bid = st_cur.id
             if _logical_id(bid) == primary_logical_id:
                 continue
-            prof_cur = _get_profile(bid)
+            prof_cur = _get_profile(st_cur, cell_eval_faces[cell_idx])
             has_same_nbr = False
             for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nr, nc = r + dr, c_col + dc
@@ -672,7 +708,7 @@ def evaluate_texturing_quality(
                         st_cur,
                         prof_cur,
                         states[n_idx],
-                        _get_profile(states[n_idx].id),
+                        _get_profile(states[n_idx], cell_eval_faces[n_idx]),
                         explicit_split_canons=explicit_split_canons,
                     ):
                         has_same_nbr = True
@@ -693,7 +729,7 @@ def evaluate_texturing_quality(
                         st_cur,
                         prof_cur,
                         states[n_idx],
-                        _get_profile(states[n_idx].id),
+                        _get_profile(states[n_idx], cell_eval_faces[n_idx]),
                         explicit_split_canons=explicit_split_canons,
                     ):
                         has_same_nbr = True
@@ -701,16 +737,20 @@ def evaluate_texturing_quality(
             if not has_same_nbr:
                 p = coords[cell_idx]
                 isolated_coords.append((p.x, p.y, p.z))
-                v_contrast = _oklab_dist(_get_oklab(bid), primary_lab)
-                info_cur = _get_info(bid)
+                eval_f = cell_eval_faces[cell_idx]
+                prim_lab_f = _get_oklab(resolved_primary, eval_f)
+                prim_prof_f = _get_profile(resolved_primary, eval_f)
+                prim_info_f = _get_info(resolved_primary, eval_f)
+                v_contrast = _oklab_dist(_get_oklab(st_cur, eval_f), prim_lab_f)
+                info_cur = _get_info(st_cur, eval_f)
                 di_pos = (
-                    max(0.0, info_cur - primary_info)
-                    if (info_cur is not None and primary_info is not None)
+                    max(0.0, info_cur - prim_info_f)
+                    if (info_cur is not None and prim_info_f is not None)
                     else 0.0
                 )
                 drough_pos = (
-                    max(0.0, prof_cur.surface_roughness - primary_prof.surface_roughness)
-                    if (prof_cur is not None and primary_prof is not None)
+                    max(0.0, prof_cur.surface_roughness - prim_prof_f.surface_roughness)
+                    if (prof_cur is not None and prim_prof_f is not None)
                     else 0.0
                 )
                 weight = (
@@ -740,16 +780,18 @@ def evaluate_texturing_quality(
 
     for idx_a, pos_a in enumerate(coords):
         st_a = states[idx_a]
-        lab_a = _get_oklab(st_a.id)
-        prof_a = _get_profile(st_a.id)
+        face_a = cell_eval_faces[idx_a]
+        lab_a = _get_oklab(st_a, face_a)
+        prof_a = _get_profile(st_a, face_a)
         for delta in (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1)):
             idx_b = pos_to_idx.get(pos_a + delta)
             if idx_b is None:
                 continue
             total_edges += 1
             st_b = states[idx_b]
-            lab_b = _get_oklab(st_b.id)
-            prof_b = _get_profile(st_b.id)
+            face_b = cell_eval_faces[idx_b]
+            lab_b = _get_oklab(st_b, face_b)
+            prof_b = _get_profile(st_b, face_b)
 
             adj_de_sum += _oklab_dist(lab_a, lab_b)
 
@@ -786,17 +828,30 @@ def evaluate_texturing_quality(
     mean_adj_de = adj_de_sum / float(total_edges) if total_edges > 0 else 0.0
     near_score = max(0.0, min(1.0, 1.0 - max(0.0, mean_adj_de - 0.04) / 0.22))
 
-    all_labs = np.array([_get_oklab(st.id) for st in states], dtype=np.float64)
-    mean_surface_lab = all_labs.mean(axis=0)
-    non_prim_labs = [
-        _get_oklab(st.id) for st in states if _logical_id(st.id) != primary_logical_id
-    ]
-    mean_var_lab = (
-        np.array(non_prim_labs, dtype=np.float64).mean(axis=0)
-        if non_prim_labs
-        else np.array(primary_lab, dtype=np.float64)
+    all_labs = np.array(
+        [_get_oklab(st, eval_f) for st, eval_f in zip(states, cell_eval_faces, strict=True)],
+        dtype=np.float64,
     )
-    prim_lab_arr = np.array(primary_lab, dtype=np.float64)
+    prim_labs = np.array(
+        [_get_oklab(resolved_primary, eval_f) for eval_f in cell_eval_faces],
+        dtype=np.float64,
+    )
+    mean_surface_lab = all_labs.mean(axis=0)
+    mean_prim_lab = prim_labs.mean(axis=0)
+
+    # 面ごとの非主材平均色（床 up と天井 down 混在時も同一面同士でトレンド色を算出）
+    non_prim_labs_by_face: dict[str, list[tuple[float, float, float]]] = {}
+    for st, eval_f in zip(states, cell_eval_faces, strict=True):
+        if _logical_id(st.id) != primary_logical_id:
+            non_prim_labs_by_face.setdefault(eval_f, []).append(_get_oklab(st, eval_f))
+    mean_var_lab_by_face: dict[str, np.ndarray] = {
+        eval_f: np.array(labs, dtype=np.float64).mean(axis=0)
+        for eval_f, labs in non_prim_labs_by_face.items()
+    }
+    mean_surface_lab_by_face: dict[str, np.ndarray] = {}
+    for eval_f in set(cell_eval_faces):
+        f_mask = [f == eval_f for f in cell_eval_faces]
+        mean_surface_lab_by_face[eval_f] = all_labs[f_mask].mean(axis=0)
 
     far_weighted_sum = 0.0
     far_total_weight = 0.0
@@ -810,11 +865,14 @@ def evaluate_texturing_quality(
         for r, c_col, cell_idx in entries:
             valid_g[r, c_col] = 1.0
             actual_lab_g[r, c_col] = all_labs[cell_idx]
+            eval_f = cell_eval_faces[cell_idx]
             if has_local_exp_prob:
                 p_np = exp_prob_per_cell[cell_idx]
-                trend_lab_g[r, c_col] = (1.0 - p_np) * prim_lab_arr + p_np * mean_var_lab
+                p_lab_arr = prim_labs[cell_idx]
+                v_lab_arr = mean_var_lab_by_face.get(eval_f, p_lab_arr)
+                trend_lab_g[r, c_col] = (1.0 - p_np) * p_lab_arr + p_np * v_lab_arr
             else:
-                trend_lab_g[r, c_col] = mean_surface_lab
+                trend_lab_g[r, c_col] = mean_surface_lab_by_face.get(eval_f, mean_surface_lab)
 
         plane_scale_scores: list[float] = []
         for sh, sw in scales:
@@ -901,28 +959,34 @@ def evaluate_texturing_quality(
     p_0 = primary_count / float(n)
     non_prim_counts = [cnt for lid, cnt in logical_counts.items() if lid != primary_logical_id]
     p_2 = (max(non_prim_counts) / float(n)) if non_prim_counts else 0.0
-    centroid_delta_e = float(np.linalg.norm(mean_surface_lab - prim_lab_arr))
+    centroid_delta_e = float(np.linalg.norm(mean_surface_lab - mean_prim_lab))
 
-    def _is_core_dominant_block(bid: str) -> bool:
-        if _logical_id(bid) == primary_logical_id:
+    def _is_core_dominant_block(st_item: BlockState, eval_f: str) -> bool:
+        if _logical_id(st_item.id) == primary_logical_id:
             return True
-        if _oklab_dist(_get_oklab(bid), primary_lab) > 0.08:
+        prim_lab_f = _get_oklab(resolved_primary, eval_f)
+        if _oklab_dist(_get_oklab(st_item, eval_f), prim_lab_f) > 0.08:
             return False
-        if primary_prof is None or primary_info is None:
+        prim_prof_f = _get_profile(resolved_primary, eval_f)
+        prim_info_f = _get_info(resolved_primary, eval_f)
+        if prim_prof_f is None or prim_info_f is None:
             return True
-        prof_b = _get_profile(bid)
-        info_b = _get_info(bid)
+        prof_b = _get_profile(st_item, eval_f)
+        info_b = _get_info(st_item, eval_f)
         if prof_b is None or info_b is None:
             return False
         return (
-            prof_b.material == primary_prof.material
-            and abs(info_b - primary_info) <= 0.12
-            and abs(prof_b.surface_roughness - primary_prof.surface_roughness) <= 0.20
-            and abs(prof_b.processing_level - primary_prof.processing_level) <= 0.25
-            and abs(prof_b.border_prominence - primary_prof.border_prominence) <= 0.18
+            prof_b.material == prim_prof_f.material
+            and abs(info_b - prim_info_f) <= 0.12
+            and abs(prof_b.surface_roughness - prim_prof_f.surface_roughness) <= 0.20
+            and abs(prof_b.processing_level - prim_prof_f.processing_level) <= 0.25
+            and abs(prof_b.border_prominence - prim_prof_f.border_prominence) <= 0.18
         )
 
-    core_dom_mask = [_is_core_dominant_block(st.id) for st in states]
+    core_dom_mask = [
+        _is_core_dominant_block(st, eval_f)
+        for st, eval_f in zip(states, cell_eval_faces, strict=True)
+    ]
     visited = [False] * n
     max_comp = 0
     for start_idx in range(n):
@@ -954,15 +1018,17 @@ def evaluate_texturing_quality(
     # セル単位サリエンシー重みによるサリエンシー非主材占有率 m_sal
     total_sal_weight = 0.0
     non_prim_sal_weight = 0.0
-    for st in states:
+    for st, eval_f in zip(states, cell_eval_faces, strict=True):
         if _logical_id(st.id) == primary_logical_id:
             total_sal_weight += 1.0
             continue
-        prof_b = _get_profile(st.id)
-        info_b = _get_info(st.id)
-        if prof_b is not None and primary_prof is not None and info_b is not None and primary_info is not None:
-            di_pos = max(0.0, info_b - primary_info)
-            db_pos = max(0.0, prof_b.border_prominence - primary_prof.border_prominence)
+        prof_b = _get_profile(st, eval_f)
+        info_b = _get_info(st, eval_f)
+        prim_prof_f = _get_profile(resolved_primary, eval_f)
+        prim_info_f = _get_info(resolved_primary, eval_f)
+        if prof_b is not None and prim_prof_f is not None and info_b is not None and prim_info_f is not None:
+            di_pos = max(0.0, info_b - prim_info_f)
+            db_pos = max(0.0, prof_b.border_prominence - prim_prof_f.border_prominence)
             w_sal = 1.0 + 1.4 * di_pos + 0.9 * db_pos
         else:
             w_sal = 1.0
@@ -1090,5 +1156,6 @@ def evaluate_texturing_quality(
             "visualSalienceShare": round(m_sal, 6),
             "ratioTolerance": round(ratio_tol, 6),
             "planeCount": len(planes),
+            "dominantEvalFace": dominant_face,
         },
     )

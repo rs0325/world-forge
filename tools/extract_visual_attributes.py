@@ -30,6 +30,7 @@ from worldforge.blockdata.reports import convert_blocks  # noqa: E402
 from worldforge.blockdata.texture_metrics import (  # noqa: E402
     VISUAL_ATTRIBUTES_SCHEMA_VERSION,
     attach_visual_attributes_to_blocks,
+    encode_visual_attributes_table_compact,
 )
 
 _VISUAL_EXPORT_KEYS: tuple[str, ...] = (
@@ -43,6 +44,7 @@ _VISUAL_EXPORT_KEYS: tuple[str, ...] = (
     "borderProminence",
     "themeAffinity",
     "visualAttributeSource",
+    "faceAttributes",
 )
 
 
@@ -96,7 +98,7 @@ def generate_visual_attributes_table(
         attrs = blocks[block_id].get("attributes", {})
         out_blocks[block_id] = {k: attrs[k] for k in _VISUAL_EXPORT_KEYS if k in attrs}
 
-    return {
+    raw_table = {
         "schemaVersion": VISUAL_ATTRIBUTES_SCHEMA_VERSION,
         "minecraftVersion": version,
         "blockCount": len(out_blocks),
@@ -104,6 +106,7 @@ def generate_visual_attributes_table(
         "estimatedCount": estimated_count,
         "blocks": out_blocks,
     }
+    return encode_visual_attributes_table_compact(raw_table)
 
 
 def main(argv: list[str] | None = None) -> int:

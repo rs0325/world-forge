@@ -16,6 +16,7 @@ from typing import Any
 from worldforge.blockdata.jars import read_server_entries
 from worldforge.blockdata.texture_metrics import (
     estimate_visual_attributes,
+    load_bundled_face_visual_attributes,
     load_bundled_visual_attributes,
 )
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
@@ -360,6 +361,13 @@ def extract_semantic_attributes(
                 "visualAttributeSource": str(bundled_entry["visualAttributeSource"]),
                 "minecraftVersion": bundled_ver,
             }
+            _, bundled_faces = load_bundled_face_visual_attributes(minecraft_version)
+            face_entry = bundled_faces.get(block_id)
+            if face_entry:
+                visual["faceAttributes"] = {
+                    str(fk): list(fv) if isinstance(fv, tuple) else dict(fv)
+                    for fk, fv in face_entry.items()
+                }
         else:
             visual = estimate_visual_attributes(
                 material=material,

@@ -19,10 +19,23 @@ from typing import Any
 import numpy as np
 
 from worldforge.blockdata.colors import srgb_to_oklab
+from worldforge.contracts.types import FACE_ORDER
 from worldforge.model.errors import WorldForgeError
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 
 VISUAL_ATTRIBUTES_SCHEMA_VERSION = "worldforge.visual_attributes.v1"
+VISUAL_ATTRIBUTES_COMPACT_ENCODING = "compact_v1"
+
+FACE_ATTRIBUTE_KEYS: tuple[str, ...] = (
+    "side",
+    "end",
+    "down",
+    "up",
+    "north",
+    "south",
+    "west",
+    "east",
+)
 
 DIRECTIONALITY_KINDS: tuple[str, ...] = (
     "isotropic",
@@ -303,17 +316,42 @@ def _compute_directionality(
     if var_L < 1e-7:
         return {"kind": "isotropic", "strength": 0.0}
 
-    # 中心差分（左右・上下すべて可視な内部画素）で 2x2 構造テンソルを構成
-    valid = mask[1:-1, 1:-1] & mask[1:-1, :-2] & mask[1:-1, 2:] & mask[:-2, 1:-1] & mask[2:, 1:-1]
-    if int(np.count_nonzero(valid)) < 4:
+    # 中心差分構造テンソル J^(c) と 2x2 可視クワッド双線形セル勾配 J^(2) を合成し、
+    # 1px 交互縞（周期 2px）でのナイキスト零点による方向性欠落を解消する。
+    vc = mask[1:-1, 1:-1] & mask[1:-1, :-2] & mask[1:-1, 2:] & mask[:-2, 1:-1] & mask[2:, 1:-1]
+    v2 = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1] & mask[1:, 1:]
+    n_vc = int(np.count_nonzero(vc))
+    n_v2 = int(np.count_nonzero(v2))
+
+    if n_vc < 4 and n_v2 < 4:
         return {"kind": "isotropic", "strength": 0.0}
 
-    gx = 0.5 * (L[1:-1, 2:] - L[1:-1, :-2])[valid]
-    gy = 0.5 * (L[2:, 1:-1] - L[:-2, 1:-1])[valid]
+    if n_v2 >= 4:
+        gx2 = (0.5 * ((L[:-1, 1:] - L[:-1, :-1]) + (L[1:, 1:] - L[1:, :-1])))[v2]
+        gy2 = (0.5 * ((L[1:, :-1] - L[:-1, :-1]) + (L[1:, 1:] - L[:-1, 1:])))[v2]
+        jxx2 = float(np.mean(gx2 * gx2))
+        jyy2 = float(np.mean(gy2 * gy2))
+        jxy2 = float(np.mean(gx2 * gy2))
+    else:
+        jxx2 = jyy2 = jxy2 = 0.0
 
-    jxx = float(np.mean(gx * gx))
-    jyy = float(np.mean(gy * gy))
-    jxy = float(np.mean(gx * gy))
+    if n_vc >= 4:
+        gxc = 0.5 * (L[1:-1, 2:] - L[1:-1, :-2])[vc]
+        gyc = 0.5 * (L[2:, 1:-1] - L[:-2, 1:-1])[vc]
+        jxxc = float(np.mean(gxc * gxc))
+        jyyc = float(np.mean(gyc * gyc))
+        jxyc = float(np.mean(gxc * gyc))
+        if n_v2 >= 4:
+            jxx = 0.75 * jxxc + (0.25 / 4.0) * jxx2
+            jyy = 0.75 * jyyc + (0.25 / 4.0) * jyy2
+            jxy = 0.75 * jxyc + (0.25 / 4.0) * jxy2
+        else:
+            jxx, jyy, jxy = jxxc, jyyc, jxyc
+    else:
+        jxx = 0.25 * jxx2
+        jyy = 0.25 * jyy2
+        jxy = 0.25 * jxy2
+
     trace = jxx + jyy
     if trace <= 1e-10:
         return {"kind": "isotropic", "strength": 0.0}
@@ -746,7 +784,7 @@ def compose_measured_visual_attributes(
         median_oklab=median_oklab,
     )
 
-    return {
+    result: dict[str, Any] = {
         "processingLevel": round(processing_level, 4),
         "patternRegularity": round(pattern_regularity, 4),
         "surfaceRoughness": round(surface_roughness, 4),
@@ -759,6 +797,185 @@ def compose_measured_visual_attributes(
         "visualAttributeSource": "measured",
         "minecraftVersion": minecraft_version,
     }
+    face_diff = compose_face_visual_attributes_diff(
+        face_features,
+        aggregate_attrs=result,
+        material=material,
+        sub_material=sub_material,
+        texture=texture,
+        degradation_kind=degradation_kind,
+        degradation_stage=degradation_stage,
+    )
+    if face_diff:
+        result["faceAttributes"] = face_diff
+    return result
+
+
+def _compose_single_face_compact(
+    feat: Mapping[str, Any],
+    *,
+    base_proc: float,
+    gloss_prior: float,
+) -> list[Any]:
+    seam_energy = _clamp01(float(feat["seamEnergy"]))
+    proc = round(_clamp01(base_proc + (seam_energy - 0.25) * 0.14), 4)
+    reg = round(_clamp01(float(feat["patternRegularity"])), 4)
+    rough = round(_clamp01(float(feat["surfaceRoughness"])), 4)
+    scale = round(_clamp01(float(feat["patternScale"])), 4)
+    d = feat["directionality"]
+    dir_kind = str(d["kind"])
+    dir_strength = round(_clamp01(float(d["strength"])), 4)
+    comp = round(_clamp01(float(feat["visualComplexity"])), 4)
+    raw_gloss = _clamp01(float(feat["rawGloss"]))
+    gloss = round(_clamp01(gloss_prior * (0.45 + 0.55 * raw_gloss)), 4)
+    border = round(_clamp01(float(feat["borderProminence"])), 4)
+    return [proc, reg, rough, scale, dir_kind, dir_strength, comp, gloss, border]
+
+
+def _aggregate_compact_array(attrs: Mapping[str, Any]) -> list[Any]:
+    d = attrs["directionality"]
+    return [
+        round(float(attrs["processingLevel"]), 4),
+        round(float(attrs["patternRegularity"]), 4),
+        round(float(attrs["surfaceRoughness"]), 4),
+        round(float(attrs["patternScale"]), 4),
+        str(d["kind"]),
+        round(float(d["strength"]), 4),
+        round(float(attrs["visualComplexity"]), 4),
+        round(float(attrs["metallicGloss"]), 4),
+        round(float(attrs["borderProminence"]), 4),
+    ]
+
+
+def compose_face_visual_attributes_diff(
+    face_features: Mapping[str, Mapping[str, Any]],
+    *,
+    aggregate_attrs: Mapping[str, Any],
+    material: str,
+    sub_material: str | None,
+    texture: str,
+    degradation_kind: str,
+    degradation_stage: str,
+) -> dict[str, list[Any]] | None:
+    """実測面間で 8 視覚属性が異なる多面ブロックのみ、コンパクト差分辞書を返す。
+
+    戻り値のキーは ``side / end / down / up / north / south / west / east`` のうち差分のみ、
+    値は 9 要素配列 ``[proc, reg, rough, scale, dirKind, dirStrength, comp, gloss, border]``。
+    全実測面が同一（単一テクスチャ等）または実測面 1 面以下の場合は ``None`` を返す。
+    """
+    if len(face_features) < 2:
+        return None
+
+    base_proc = _base_processing_level(material, texture, degradation_kind)
+    gloss_prior = _material_gloss_prior(material, sub_material, texture, degradation_stage)
+
+    per_face: dict[str, list[Any]] = {}
+    for face_name in FACE_ORDER:
+        feat = face_features.get(face_name)
+        if feat is not None:
+            per_face[face_name] = _compose_single_face_compact(
+                feat,
+                base_proc=base_proc,
+                gloss_prior=gloss_prior,
+            )
+
+    if len(per_face) < 2:
+        return None
+
+    unique_vecs = {tuple(v) for v in per_face.values()}
+    if len(unique_vecs) <= 1:
+        return None
+
+    agg_vec = tuple(_aggregate_compact_array(aggregate_attrs))
+    out: dict[str, list[Any]] = {}
+
+    side_names = ("north", "south", "west", "east")
+    if all(f in per_face for f in side_names) and len({tuple(per_face[f]) for f in side_names}) == 1:
+        if tuple(per_face["north"]) != agg_vec:
+            out["side"] = list(per_face["north"])
+    else:
+        for f in side_names:
+            if f in per_face and tuple(per_face[f]) != agg_vec:
+                out[f] = list(per_face[f])
+
+    if "up" in per_face and "down" in per_face and per_face["up"] == per_face["down"]:
+        if tuple(per_face["up"]) != agg_vec:
+            out["end"] = list(per_face["up"])
+    else:
+        for f in ("down", "up"):
+            if f in per_face and tuple(per_face[f]) != agg_vec:
+                out[f] = list(per_face[f])
+
+    if not out:
+        return None
+    return {k: out[k] for k in FACE_ATTRIBUTE_KEYS if k in out}
+
+
+def decode_face_visual_entry(
+    raw: Sequence[Any] | Mapping[str, Any],
+    base: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """面単位視覚属性（9 要素コンパクト配列または互換部分辞書）を 8 属性辞書へ展開する。"""
+    if isinstance(raw, Mapping):
+        merged: dict[str, Any] = {}
+        if base is not None:
+            for k in (
+                "processingLevel",
+                "patternRegularity",
+                "surfaceRoughness",
+                "patternScale",
+                "visualComplexity",
+                "metallicGloss",
+                "borderProminence",
+            ):
+                if k in base:
+                    merged[k] = float(base[k])
+            base_dir = base.get("directionality")
+            if isinstance(base_dir, Mapping):
+                merged["directionality"] = {
+                    "kind": str(base_dir.get("kind", "isotropic")),
+                    "strength": float(base_dir.get("strength", 0.0)),
+                }
+        for k in (
+            "processingLevel",
+            "patternRegularity",
+            "surfaceRoughness",
+            "patternScale",
+            "visualComplexity",
+            "metallicGloss",
+            "borderProminence",
+        ):
+            if k in raw:
+                merged[k] = float(raw[k])
+        if isinstance(raw.get("directionality"), Mapping):
+            cur_dir = dict(merged.get("directionality", {}))
+            cur_dir.update(
+                {
+                    "kind": str(raw["directionality"].get("kind", cur_dir.get("kind", "isotropic"))),
+                    "strength": float(
+                        raw["directionality"].get("strength", cur_dir.get("strength", 0.0))
+                    ),
+                }
+            )
+            merged["directionality"] = cur_dir
+        return merged
+
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) == 9:
+        return {
+            "processingLevel": float(raw[0]),
+            "patternRegularity": float(raw[1]),
+            "surfaceRoughness": float(raw[2]),
+            "patternScale": float(raw[3]),
+            "directionality": {
+                "kind": str(raw[4]),
+                "strength": float(raw[5]),
+            },
+            "visualComplexity": float(raw[6]),
+            "metallicGloss": float(raw[7]),
+            "borderProminence": float(raw[8]),
+        }
+
+    raise WorldForgeError(f"不正な faceAttributes エントリ形式です: {raw!r}")
 
 
 def estimate_visual_attributes(
@@ -1040,27 +1257,166 @@ def bundled_visual_attributes_path(version: str = DEFAULT_MINECRAFT_VERSION) -> 
     return _PACKAGE_DATA_DIR / f"visual_attributes_{normalized}.json"
 
 
+def encode_visual_attributes_table_compact(table: Mapping[str, Any]) -> dict[str, Any]:
+    """視覚属性数値統計テーブルを ``compact_v1`` 配列エンコーディングへ変換する。
+
+    トップレベルメタ（``schemaVersion`` / ``minecraftVersion`` / ``blockCount`` /
+    ``measuredCount`` / ``estimatedCount``）を維持しつつ、各ブロックの 10 属性を固定長配列へ、
+    面差分を持つ多面ブロックのみ ``faceAttributes`` マップへ圧縮格納する。
+    """
+    themes = list(THEME_NAMES)
+    dir_kinds = list(DIRECTIONALITY_KINDS)
+    sources = list(VISUAL_ATTRIBUTE_SOURCES)
+    dir_idx = {k: i for i, k in enumerate(dir_kinds)}
+    src_idx = {k: i for i, k in enumerate(sources)}
+
+    compact_blocks: dict[str, list[Any]] = {}
+    face_attrs_map: dict[str, dict[str, Any]] = {}
+    blocks_raw = table.get("blocks", {})
+    for bid in sorted(blocks_raw.keys()):
+        attrs = blocks_raw[bid]
+        d = attrs["directionality"]
+        t_map = attrs["themeAffinity"]
+        compact_blocks[str(bid)] = [
+            round(float(attrs["processingLevel"]), 4),
+            round(float(attrs["patternRegularity"]), 4),
+            round(float(attrs["surfaceRoughness"]), 4),
+            round(float(attrs["patternScale"]), 4),
+            dir_idx[str(d["kind"])],
+            round(float(d["strength"]), 4),
+            round(float(attrs["visualComplexity"]), 4),
+            round(float(attrs["metallicGloss"]), 4),
+            round(float(attrs["borderProminence"]), 4),
+            src_idx[str(attrs["visualAttributeSource"])],
+            [round(float(t_map.get(t, 0.0)), 4) for t in themes],
+        ]
+        fa = attrs.get("faceAttributes")
+        if isinstance(fa, Mapping) and fa:
+            face_attrs_map[str(bid)] = {str(fk): list(fv) if isinstance(fv, Sequence) and not isinstance(fv, (str, bytes)) else dict(fv) for fk, fv in fa.items()}
+
+    out: dict[str, Any] = {
+        "schemaVersion": str(table.get("schemaVersion", VISUAL_ATTRIBUTES_SCHEMA_VERSION)),
+        "minecraftVersion": str(table.get("minecraftVersion", DEFAULT_MINECRAFT_VERSION)),
+        "encoding": VISUAL_ATTRIBUTES_COMPACT_ENCODING,
+        "blockCount": int(table.get("blockCount", len(compact_blocks))),
+        "measuredCount": int(table.get("measuredCount", 0)),
+        "estimatedCount": int(table.get("estimatedCount", 0)),
+        "themes": themes,
+        "directionalityKinds": dir_kinds,
+        "sources": sources,
+        "blocks": compact_blocks,
+    }
+    if face_attrs_map:
+        out["faceAttributes"] = face_attrs_map
+    return out
+
+
+def _freeze_mapping_deep(value: Any) -> Any:
+    """共有キャッシュ格納用にネストした Mapping/Sequence を再帰的に不変化する。"""
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(k): _freeze_mapping_deep(v) for k, v in value.items()})
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return tuple(_freeze_mapping_deep(v) for v in value)
+    return value
+
+
+def _freeze_face_attr_map(f_map: Mapping[str, Any]) -> Mapping[str, Any]:
+    return MappingProxyType(
+        {str(fk): _freeze_mapping_deep(fv) for fk, fv in f_map.items()}
+    )
+
+
+def _decode_visual_attributes_payload(
+    raw: Mapping[str, Any],
+    fallback_version: str,
+) -> tuple[str, dict[str, Mapping[str, Any]], dict[str, Mapping[str, Any]]]:
+    """旧辞書形式および ``compact_v1`` 形式の双方を透過デコードする。"""
+    mc_ver = str(raw.get("minecraftVersion", fallback_version))
+    blocks_raw = raw.get("blocks", {})
+    if not isinstance(blocks_raw, Mapping):
+        return mc_ver, {}, {}
+
+    encoding = raw.get("encoding")
+    frozen_blocks: dict[str, Mapping[str, Any]] = {}
+    frozen_faces: dict[str, Mapping[str, Any]] = {}
+
+    if encoding == VISUAL_ATTRIBUTES_COMPACT_ENCODING:
+        themes = tuple(str(t) for t in raw.get("themes", THEME_NAMES))
+        dir_kinds = tuple(str(k) for k in raw.get("directionalityKinds", DIRECTIONALITY_KINDS))
+        sources = tuple(str(s) for s in raw.get("sources", VISUAL_ATTRIBUTE_SOURCES))
+        for bid, row in blocks_raw.items():
+            if not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) < 11:
+                continue
+            dir_k = dir_kinds[int(row[4])] if isinstance(row[4], int) else str(row[4])
+            src = sources[int(row[9])] if isinstance(row[9], int) else str(row[9])
+            t_vals = row[10]
+            theme_dict = {
+                t: float(t_vals[i]) if i < len(t_vals) else 0.0
+                for i, t in enumerate(themes)
+            }
+            frozen_blocks[str(bid)] = MappingProxyType(
+                {
+                    "processingLevel": float(row[0]),
+                    "patternRegularity": float(row[1]),
+                    "surfaceRoughness": float(row[2]),
+                    "patternScale": float(row[3]),
+                    "directionality": MappingProxyType({"kind": dir_k, "strength": float(row[5])}),
+                    "visualComplexity": float(row[6]),
+                    "metallicGloss": float(row[7]),
+                    "borderProminence": float(row[8]),
+                    "themeAffinity": MappingProxyType(theme_dict),
+                    "visualAttributeSource": src,
+                }
+            )
+        raw_fa = raw.get("faceAttributes", {})
+        if isinstance(raw_fa, Mapping):
+            for bid, f_map in raw_fa.items():
+                if isinstance(f_map, Mapping) and f_map:
+                    frozen_faces[str(bid)] = _freeze_face_attr_map(f_map)
+        return mc_ver, frozen_blocks, frozen_faces
+
+    # 旧形式（ブロックごとに属性辞書を保持）
+    for bid, attrs in blocks_raw.items():
+        if not isinstance(attrs, Mapping):
+            continue
+        clean = {str(k): _freeze_mapping_deep(v) for k, v in attrs.items() if k != "faceAttributes"}
+        frozen_blocks[str(bid)] = MappingProxyType(clean)
+        fa = attrs.get("faceAttributes")
+        if isinstance(fa, Mapping) and fa:
+            frozen_faces[str(bid)] = _freeze_face_attr_map(fa)
+    return mc_ver, frozen_blocks, frozen_faces
+
+
 @cache
+def _load_bundled_visual_attributes_bundle(
+    version: str = DEFAULT_MINECRAFT_VERSION,
+) -> tuple[str, Mapping[str, Mapping[str, Any]], Mapping[str, Mapping[str, Any]]]:
+    normalized = version.replace(".", "_")
+    filename = f"visual_attributes_{normalized}.json"
+    resource = importlib.resources.files("worldforge.blockdata").joinpath("data", filename)
+    if not resource.is_file():
+        return version, MappingProxyType({}), MappingProxyType({})
+    raw = json.loads(resource.read_text(encoding="utf-8"))
+    mc_ver, frozen_blocks, frozen_faces = _decode_visual_attributes_payload(raw, version)
+    return mc_ver, MappingProxyType(frozen_blocks), MappingProxyType(frozen_faces)
+
+
 def load_bundled_visual_attributes(
     version: str = DEFAULT_MINECRAFT_VERSION,
 ) -> tuple[str, Mapping[str, Mapping[str, Any]]]:
     """パッケージ同梱の視覚属性数値統計 JSON を ``importlib.resources`` 経由で読み込む。
 
-    指定バージョンに一致する数値統計 JSON が存在しない場合は別バージョンを流用せず、
-    空のマップを返す（呼び出し元で ``source="estimated"`` の規則推定へフォールバックする）。
+    旧辞書形式・``compact_v1`` 配列エンコーディングの双方を透過デコードし、
+    従来と同一キー辞書を返す。指定バージョンに一致する JSON が存在しない場合は
+    別バージョンを流用せず空のマップを返す。
     """
-    normalized = version.replace(".", "_")
-    filename = f"visual_attributes_{normalized}.json"
-    resource = importlib.resources.files("worldforge.blockdata").joinpath("data", filename)
-    if not resource.is_file():
-        return version, MappingProxyType({})
-    raw = json.loads(resource.read_text(encoding="utf-8"))
-    mc_ver = str(raw.get("minecraftVersion", version))
-    blocks_raw = raw.get("blocks", {})
-    if not isinstance(blocks_raw, Mapping):
-        return mc_ver, MappingProxyType({})
-    frozen: dict[str, Mapping[str, Any]] = {}
-    for bid, attrs in blocks_raw.items():
-        if isinstance(attrs, Mapping):
-            frozen[str(bid)] = MappingProxyType(dict(attrs))
-    return mc_ver, MappingProxyType(frozen)
+    mc_ver, frozen_blocks, _ = _load_bundled_visual_attributes_bundle(version)
+    return mc_ver, frozen_blocks
+
+
+def load_bundled_face_visual_attributes(
+    version: str = DEFAULT_MINECRAFT_VERSION,
+) -> tuple[str, Mapping[str, Mapping[str, Any]]]:
+    """パッケージ同梱の面単位視覚属性差分マップ（多面ブロックのみ）を読み込む。"""
+    mc_ver, _, frozen_faces = _load_bundled_visual_attributes_bundle(version)
+    return mc_ver, frozen_faces

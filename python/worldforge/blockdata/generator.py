@@ -29,6 +29,7 @@ from worldforge.blockdata.colors import (
 )
 from worldforge.blockdata.texture_metrics import (
     DIRECTIONALITY_KINDS,
+    FACE_ATTRIBUTE_KEYS,
     VISUAL_ATTRIBUTE_SOURCES,
     attach_visual_attributes_to_blocks,
 )
@@ -476,4 +477,73 @@ def _validate_semantic_attributes(block_id: str, attrs: Any) -> None:
         if not isinstance(ver, str) or not ver:
             raise WorldForgeError(
                 f"{block_id}: attributes.minecraftVersion は空でない文字列である必要があります"
+            )
+
+    if "faceAttributes" in attrs:
+        _validate_face_attributes(block_id, attrs["faceAttributes"])
+
+
+_FACE_ATTR_SCALAR_KEYS: tuple[str, ...] = (
+    "processingLevel",
+    "patternRegularity",
+    "surfaceRoughness",
+    "patternScale",
+    "visualComplexity",
+    "metallicGloss",
+    "borderProminence",
+)
+_FACE_ATTR_ALLOWED_OBJECT_KEYS: frozenset[str] = frozenset(
+    (*_FACE_ATTR_SCALAR_KEYS, "directionality")
+)
+
+
+def _validate_face_attributes(block_id: str, face_attrs: Any) -> None:
+    if not isinstance(face_attrs, Mapping):
+        raise WorldForgeError(f"{block_id}: attributes.faceAttributes はオブジェクトである必要があります")
+    valid_face_keys = set(FACE_ATTRIBUTE_KEYS)
+    for fk, entry in face_attrs.items():
+        if fk not in valid_face_keys:
+            raise WorldForgeError(f"{block_id}: 不正な faceAttributes キーです: {fk!r}")
+        if isinstance(entry, Mapping):
+            unknown = set(entry.keys()) - _FACE_ATTR_ALLOWED_OBJECT_KEYS
+            if unknown:
+                raise WorldForgeError(
+                    f"{block_id}: faceAttributes.{fk} に未知のキーがあります: {sorted(unknown)}"
+                )
+            for num_key in _FACE_ATTR_SCALAR_KEYS:
+                if num_key in entry:
+                    val = entry[num_key]
+                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+                        raise WorldForgeError(
+                            f"{block_id}: faceAttributes.{fk}.{num_key} は 0..1 の数値が必要です"
+                        )
+            if "directionality" in entry:
+                d = entry["directionality"]
+                if not isinstance(d, Mapping):
+                    raise WorldForgeError(
+                        f"{block_id}: faceAttributes.{fk}.directionality はオブジェクトである必要があります"
+                    )
+                if d.get("kind") not in DIRECTIONALITY_KINDS:
+                    raise WorldForgeError(
+                        f"{block_id}: 不正な faceAttributes.{fk}.directionality.kind です: {d.get('kind')!r}"
+                    )
+                strength = d.get("strength")
+                if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not (0.0 <= float(strength) <= 1.0):
+                    raise WorldForgeError(
+                        f"{block_id}: faceAttributes.{fk}.directionality.strength は 0..1 の数値が必要です"
+                    )
+        elif isinstance(entry, (list, tuple)) and len(entry) == 9:
+            for idx in (0, 1, 2, 3, 5, 6, 7, 8):
+                val = entry[idx]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+                    raise WorldForgeError(
+                        f"{block_id}: faceAttributes.{fk}[{idx}] は 0..1 の数値が必要です"
+                    )
+            if entry[4] not in DIRECTIONALITY_KINDS:
+                raise WorldForgeError(
+                    f"{block_id}: 不正な faceAttributes.{fk}[4] (directionality kind) です: {entry[4]!r}"
+                )
+        else:
+            raise WorldForgeError(
+                f"{block_id}: faceAttributes.{fk} は 9 要素配列または部分辞書である必要があります"
             )
