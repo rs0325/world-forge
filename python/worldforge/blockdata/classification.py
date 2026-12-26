@@ -737,11 +737,18 @@ def _extract_semantic_degradation(
 def _shape_and_base(path: str) -> tuple[str, str]:
     if path in {"water", "lava"}:
         return "fluid", path
-    if path.endswith(
+    if path in {
+        "attached_melon_stem",
+        "attached_pumpkin_stem",
+        "melon_stem",
+        "pumpkin_stem",
+        "big_dripleaf_stem",
+        "bamboo",
+    } or path.endswith(
         ("_leaves", "_sapling", "_flower", "_tulip", "_orchid", "_mushroom", "_shrub")
     ):
         return "plant", path
-    if path == "iron_bars":
+    if path == "iron_bars" or path == "copper_bars" or path.endswith("_copper_bars"):
         return "pane", path
     for suffix, shape in VARIANTS:
         if path.endswith(suffix):
@@ -979,7 +986,18 @@ def _material(path: str, tags: set[str]) -> str:
         return "stone"
     if any(word in path for word in ("bricks", "brick", "tiles")):
         return "brick"
-    if any(word in path for word in ("log", "wood", "planks", "stem", "hyphae", "bamboo")):
+    if path in {
+        "attached_melon_stem",
+        "attached_pumpkin_stem",
+        "melon_stem",
+        "pumpkin_stem",
+        "big_dripleaf_stem",
+        "bamboo",
+    }:
+        return "plant"
+    if any(word in path for word in ("log", "wood", "planks", "hyphae")) or path.endswith(
+        ("crimson_stem", "warped_stem")
+    ) or path.startswith("bamboo_"):
         return "wood"
     if (
         any(word in path for word in ("dirt", "grass_block", "mud", "podzol", "mycelium", "farmland"))

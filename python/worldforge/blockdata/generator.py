@@ -251,7 +251,11 @@ def build_representative_blockdata_v3(
     version: str = DEFAULT_MINECRAFT_VERSION,
     data_version: int = DEFAULT_DATA_VERSION,
 ) -> dict[str, Any]:
-    """Mojang JAR 不要で CI 高速実行可能な代表 BlockData v3 ドキュメントを生成する。"""
+    """CI・ユニットテスト専用の代表 BlockData v3 ドキュメントを生成する。
+
+    Mojang JAR 不要の軽量テストフィクスチャ専用であり、通常の生成・検証の既定には
+    パッケージ同梱・キャッシュ済みの完全版バンドル（``default_block_index()``）を使用すること。
+    """
     blocks: dict[str, dict[str, Any]] = {}
     for block_id, props, default, rgb, opts in _REPRESENTATIVE_BLOCKS_SPEC:
         entry: dict[str, Any] = {

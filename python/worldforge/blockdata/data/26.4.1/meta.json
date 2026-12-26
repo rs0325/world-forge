@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "worldforge.blockdata_bundle.v1",
+  "minecraftVersion": "26.4.1",
+  "dataVersion": 5141,
+  "blockCount": 1311,
+  "visualStateCount": 37840,
+  "visualUniqueShapeCount": 998,
+  "physicalStateCount": 37840,
+  "physicalUniqueShapeCount": 1363,
+  "files": {
+    "blockdataV3": "blockdata_v3.json.gz",
+    "visualShapes": "visual_shapes.json.gz",
+    "physicalShapes": "physical_shapes.json.gz"
+  },
+  "fileSizes": {
+    "blockdata_v3.json.gz": 295918,
+    "visual_shapes.json.gz": 48908,
+    "physical_shapes.json.gz": 55856
+  }
+}

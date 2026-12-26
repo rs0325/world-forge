@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from worldforge.blockdata.index import BlockIndex, representative_block_index
+from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.contracts.types import BlockPhysicalShape
 from worldforge.ir.micro_ops import (
     ProfileElement,
@@ -633,7 +633,7 @@ def _resolve_building_palette(
     if palette_cache is not None and cache_key in palette_cache:
         return palette_cache[cache_key]
 
-    index = representative_block_index()
+    index = default_block_index()
     resolver = MaterialPaletteResolver(index)
     wall_intent = _make_fixed_slot_intent(wall_raw, index)
     foundation_intent = _make_fixed_slot_intent(foundation_raw, index)
@@ -807,7 +807,7 @@ def _select_safe_surface_pattern_blocks(
     ``validate_layer_group_mixing`` を通過する候補が無い場合は ``None`` を返して省略する。
     """
     wall_id = normalize_block_id(wall_block_id)
-    index = representative_block_index()
+    index = default_block_index()
     if index.get(wall_id) is None:
         return None
 

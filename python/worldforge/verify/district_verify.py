@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from worldforge.blockdata.index import representative_block_index
+from worldforge.blockdata.index import default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import (
     BlockPhysicalShape,
@@ -98,7 +98,7 @@ def detect_environment_disharmony(result: SiteFusionResult) -> list[ViolationIte
     if env is None or harmony is None:
         return []
     errors = []
-    index = representative_block_index()
+    index = default_block_index()
     first = result.buildings[0].building
     masonry = env.local_masonry
     if result.road_palette["road_curb"] != masonry or any(

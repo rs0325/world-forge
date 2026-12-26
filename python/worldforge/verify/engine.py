@@ -165,13 +165,16 @@ def suggest_camera_for_violation(
 
 
 def _default_visual_shape_resolver(
-    state: BlockState, physical_shapes: Mapping[str, BlockPhysicalShape],
+    state: BlockState,
+    physical_shapes: Mapping[str, BlockPhysicalShape],
+    *,
+    version: str = DEFAULT_MINECRAFT_VERSION,
 ) -> BlockVisualShape:
     """代表 VisualShape 未登録ブロック（禁止ブロック等）を PhysicalShape 由来でフォールバック解決する。"""
     try:
-        return visual_shape_for_state(state)
+        return visual_shape_for_state(state, version=version)
     except WorldForgeError:
-        phys = physical_shape_for_state(state, runtime_shapes=physical_shapes)
+        phys = physical_shape_for_state(state, runtime_shapes=physical_shapes, version=version)
         boxes = [
             (
                 float(min(16, x0)),
@@ -239,7 +242,7 @@ class VerificationEngine:
             raise WorldForgeError(f"未対応の stage です: {stage!r}")
 
         if physical_shapes is None:
-            physical_shapes = get_default_physical_shape_registry()
+            physical_shapes = get_default_physical_shape_registry(version=self._minecraft_version)
         stage_idx: int | None = STAGE_INDEX[stage] if stage is not None else None
         run_stage0 = stage_idx is None or stage_idx >= 0
         run_stage1 = stage_idx is None or stage_idx >= 1
@@ -248,7 +251,12 @@ class VerificationEngine:
         run_stage4 = stage_idx is None or stage_idx >= 4
 
         shape_cache = VisualShapeCache(
-            self._shape_resolver or (lambda state: _default_visual_shape_resolver(state, physical_shapes))
+            self._shape_resolver
+            or (
+                lambda state: _default_visual_shape_resolver(
+                    state, physical_shapes, version=self._minecraft_version
+                )
+            )
         )
         occupied_positions: set[Vec3]
         cells: tuple[dict[Vec3, BlockState], dict[Vec3, BlockVisualShape]] | None = None

@@ -67,8 +67,10 @@ class _PhysicalShapeCache:
         self,
         runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None,
         openings: frozenset[Vec3] = frozenset(),
+        allow_vertical_movement: bool = False,
     ) -> None:
         self.openings = openings
+        self.allow_vertical_movement = allow_vertical_movement
         self.supported: set[Vec3] = set()
         self._runtime_shapes = (
             runtime_shapes if runtime_shapes is not None else get_default_physical_shape_registry()
@@ -140,6 +142,13 @@ def _sweep_collides(
                     continue
                 state = volume.get(pos)
                 if state is None or is_air_state(state):
+                    continue
+                # M2 垂直移動許可時は支持済み足場の内部を昇降通過可能として扱う
+                if (
+                    cache.allow_vertical_movement
+                    and _block_name(state) == "scaffolding"
+                    and pos in cache.supported
+                ):
                     continue
                 shape = cache.get(state)
                 boxes = _open_boxes24(shape)
@@ -352,7 +361,9 @@ def analyze_traversal(
     openings = frozenset()
     if planned_entry:
         openings = frozenset((resolved_anchor, resolved_anchor + Vec3(0, 1, 0)))
-    cache = _PhysicalShapeCache(physical_shapes, openings)
+    cache = _PhysicalShapeCache(
+        physical_shapes, openings, allow_vertical_movement=allow_vertical_movement
+    )
     if allow_vertical_movement:
         cache.supported = supported_climbers(volume, cache.get)
     start_nodes = _resolve_anchor_nodes(

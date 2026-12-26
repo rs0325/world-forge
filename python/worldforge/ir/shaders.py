@@ -23,7 +23,7 @@ from worldforge.blockdata.classification import (
     copper_oxidation_chain,
     copper_oxidation_stage,
 )
-from worldforge.blockdata.index import BlockIndex, representative_block_index
+from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags
 from worldforge.ir.terrain import fbm_3d
 from worldforge.model.block import BlockState
@@ -138,7 +138,7 @@ def is_shape_and_property_compatible(
         props_spec = raw.get("properties", {})
     else:
         if block_index is None:
-            block_index = representative_block_index()
+            block_index = default_block_index()
         rec = block_index.get(cand_id)
         if rec is None:
             return False
@@ -172,7 +172,7 @@ def derive_shape_variant_id(
     """フルブロック ID から同一ファミリーの指定形状バリアント ID を導出する。"""
     cand_id = normalize_block_id(full_block_id)
     if block_index is None and block_data is None:
-        block_index = representative_block_index()
+        block_index = default_block_index()
     if target_shape == "full":
         if block_data is not None:
             return cand_id if cand_id in block_data.get("blocks", {}) else None
@@ -506,7 +506,7 @@ def inspect_shader_mixing(
     """MaterialShader 全ルールの層グループ・銅酸化連鎖を全ペア検査し、混合不適合の警告一覧を返す。"""
     from worldforge.ir.palette_resolver import validate_layer_group_mixing
 
-    index = representative_block_index() if block_index is None else block_index
+    index = default_block_index() if block_index is None else block_index
     notices: list[MixingNotice] = []
     for rule in shader.rules:
         layer_ids: list[str] = []
@@ -707,7 +707,7 @@ def apply_material_shader(
     明示カスタムシェーダに異加工度混合が含まれる場合も適用は遮断せず、
     構造化警告（``MixingNotice``）を ``report.warnings`` および ``warnings_out`` へ返す。
     """
-    index = representative_block_index() if block_index is None else block_index
+    index = default_block_index() if block_index is None else block_index
     mixing_warnings = inspect_shader_mixing(shader, block_index=index)
     if warnings_out is not None and mixing_warnings:
         warnings_out.extend(mixing_warnings)

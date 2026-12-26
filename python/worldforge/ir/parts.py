@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from worldforge.blockdata.index import representative_block_index
+from worldforge.blockdata.index import default_block_index
 from worldforge.ir.schema import (
     ClearanceReservation,
     CompileNotice,
@@ -203,7 +203,7 @@ def _block_supports_property(block_id: str, prop_name: str) -> bool:
     """対象ブロック ID が指定プロパティをバニラ MC 26.4.1 でサポートするか判定する。"""
     if block_id in _AIR_BLOCK_IDS:
         return False
-    rec = representative_block_index().get(block_id)
+    rec = default_block_index().get(block_id)
     if rec is not None:
         return prop_name in rec.properties
     rule = _VANILLA_PROPERTY_RULES.get(prop_name)

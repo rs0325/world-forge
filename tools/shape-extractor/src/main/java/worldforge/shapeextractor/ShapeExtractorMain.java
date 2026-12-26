@@ -167,6 +167,7 @@ public final class ShapeExtractorMain {
 
         List<int[]> collisionBoxes = quantizeBoxes24(safeCollisionShape(state, getter));
         List<int[]> supportBoxes = quantizeBoxes24(safeSupportShape(state, getter));
+        List<int[]> outlineBoxes = quantizeBoxes24(safeOutlineShape(state, getter));
 
         boolean openable = state.hasProperty(BlockStateProperties.OPEN);
         List<int[]> openCollisionBoxes = null;
@@ -214,6 +215,8 @@ public final class ShapeExtractorMain {
         }
         sb.append(",\"supportBoxes24\":");
         appendBoxes(sb, supportBoxes);
+        sb.append(",\"outlineBoxes24\":");
+        appendBoxes(sb, outlineBoxes);
         sb.append(",\"supportTags\":");
         appendStringArray(sb, supportTags);
         sb.append('}');
@@ -233,6 +236,14 @@ public final class ShapeExtractorMain {
             return state.getBlockSupportShape(getter, BlockPos.ZERO);
         } catch (RuntimeException ex) {
             return state.getBlockSupportShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        }
+    }
+
+    private static VoxelShape safeOutlineShape(BlockState state, BlockGetter getter) {
+        try {
+            return state.getShape(getter, BlockPos.ZERO);
+        } catch (RuntimeException ex) {
+            return state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         }
     }
 

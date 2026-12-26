@@ -12,6 +12,14 @@ class WorldForgeError(Exception):
     """I/O・構文・内部整合性エラーの基底例外。"""
 
 
+class FullBlockDataMissingError(WorldForgeError):
+    """指定バージョンの事前抽出済み完全版 BlockData バンドルが存在しない場合の例外。"""
+
+
+class FullBlockDataMissingWarning(UserWarning):
+    """完全版 BlockData バンドル不在のため代表データへフォールバックする際の警告。"""
+
+
 @dataclass(frozen=True)
 class ValidationError:
     """構造・入力の検証で検出された1件の問題。"""

@@ -388,7 +388,11 @@ def test_all_builtin_building_presets_have_zero_mixing_warnings_and_reject_broke
 
 def test_unknown_color_is_hard_blocked_in_mixing_compatibility() -> None:
     # 代表 BlockIndex 未登録（同梱 26.4.1 にのみ存在し side_oklab=None）のブロックは明度不明で遮断
-    res = compute_mixing_compatibility("minecraft:stone_bricks", "minecraft:chiseled_stone_bricks")
+    res = compute_mixing_compatibility(
+        "minecraft:stone_bricks",
+        "minecraft:chiseled_stone_bricks",
+        representative_block_index(),
+    )
     assert res.compatible is False
     assert res.score == 0.0
     assert res.reasons == ("unknown_color",)
@@ -431,21 +435,21 @@ def test_all_building_presets_blocks_registered_with_side_oklab_in_representativ
 
 
 def test_required_family_shapes_strictly_enforced_for_pinned_and_auto_slots() -> None:
-    # 1) 固定指定: 屋根は既定で stairs/slab 必須。派生形状を持たない stone は明示エラー
+    # 1) 固定指定: 屋根は既定で stairs/slab 必須。派生形状を持たない terracotta は明示エラー
     with pytest.raises((PaletteResolutionError, ValueError), match="必須派生形状"):
         resolve_material_palette(
             PaletteIntent(
                 theme="medieval",
-                roof=SlotIntent(fixed_block="minecraft:stone"),
+                roof=SlotIntent(fixed_block="minecraft:terracotta"),
             )
         )
 
-    # 2) 固定指定: 装飾トリムも既定で stairs/slab 必須。wall のみの cobblestone は明示エラー
+    # 2) 固定指定: 装飾トリムも既定で stairs/slab 必須。door/trapdoor のみの iron_block は明示エラー
     with pytest.raises((PaletteResolutionError, ValueError), match="必須派生形状"):
         resolve_material_palette(
             PaletteIntent(
                 theme="medieval",
-                decor=SlotIntent(fixed_block="minecraft:cobblestone"),
+                decor=SlotIntent(fixed_block="minecraft:iron_block"),
             )
         )
 
@@ -453,10 +457,10 @@ def test_required_family_shapes_strictly_enforced_for_pinned_and_auto_slots() ->
     flat_roof = resolve_material_palette(
         PaletteIntent(
             theme="medieval",
-            roof=SlotIntent(fixed_block="minecraft:stone", required_family_shapes=()),
+            roof=SlotIntent(fixed_block="minecraft:terracotta", required_family_shapes=()),
         )
     )
-    assert flat_roof.roof.primary == "minecraft:stone"
+    assert flat_roof.roof.primary == "minecraft:terracotta"
 
     # 4) 自動選択: 必須派生形状（stairs/slab）を満たすブロックが存在しない Index では妥協せずエラー
     base_data = build_representative_blockdata_v3()

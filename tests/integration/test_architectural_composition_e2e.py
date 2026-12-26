@@ -335,10 +335,10 @@ def test_material_contrast_notice_low_vs_high_palette() -> None:
                 "size": [9, 7],
                 "composition": "standard",
                 "roles": {
-                    "wall": "minecraft:oak_planks",
-                    "door": "minecraft:oak_door",
-                    "trim_stairs": "minecraft:oak_stairs",
-                    "pillar": "minecraft:oak_log",
+                    "wall": "minecraft:spruce_planks",
+                    "door": "minecraft:spruce_door",
+                    "trim_stairs": "minecraft:spruce_stairs",
+                    "pillar": "minecraft:spruce_log",
                 },
                 "stories": [
                     {

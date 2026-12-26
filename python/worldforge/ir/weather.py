@@ -23,7 +23,7 @@ from worldforge.blockdata.classification import (
     copper_oxidation_chain,
     copper_oxidation_stage,
 )
-from worldforge.blockdata.index import BlockIndex, representative_block_index
+from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.shaders import (
@@ -316,7 +316,7 @@ def apply_weather(
     ):
         return ()
 
-    index = representative_block_index() if block_index is None else block_index
+    index = default_block_index() if block_index is None else block_index
     bounds = volume.region
     core = tile.core
     world_bounds = tile.world_bounds or bounds

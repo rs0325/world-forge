@@ -16,7 +16,7 @@ from typing import Any
 
 from worldforge.blockdata.classification import _material, _shape_and_base
 from worldforge.blockdata.colors import oklab_distance
-from worldforge.blockdata.index import BlockIndex, SearchQuery, representative_block_index
+from worldforge.blockdata.index import BlockIndex, SearchQuery, default_block_index
 from worldforge.ir.normalizer import (
     CARDINAL_HOSTS,
     building_wings,
@@ -572,7 +572,7 @@ def check_material_contrast(
     if not spec.enabled:
         return []
 
-    index = block_index if block_index is not None else representative_block_index()
+    index = block_index if block_index is not None else default_block_index()
 
     wall_roles: dict[str, str] = dict(building.roles)
     if building.stories:
@@ -1456,7 +1456,7 @@ def evaluate_building_facades(
     - (c) 同一ロール・同一混色層（階別・部位別）内の ``validate_layer_group_mixing`` 検査
     - (d) 非対称ワンポイント装飾のクリアランス・支持整合、破風実配置、および過大ドーマー検出
     """
-    index = block_index if block_index is not None else representative_block_index()
+    index = block_index if block_index is not None else default_block_index()
     spec = (
         building.composition
         if (building.composition is not None and building.composition.enabled)
@@ -2667,7 +2667,7 @@ def evaluate_whole_building(
     block_index: BlockIndex | None = None,
 ) -> WholeBuildingEvaluation:
     """段階6 建築全体のプロポーション・統一感・シルエット・ファサードを統合診断する。"""
-    index = block_index if block_index is not None else representative_block_index()
+    index = block_index if block_index is not None else default_block_index()
     facade = evaluate_building_facades(volume, building, block_index=index)
     cells = _collect_building_cells(volume, building)
 
