@@ -17,6 +17,7 @@ from typing import Any, Literal
 import numpy as np
 
 from worldforge.blockdata.classification import (
+    _extract_semantic_sub_material,
     copper_oxidation_chain,
     extract_semantic_attributes,
 )
@@ -24,7 +25,7 @@ from worldforge.blockdata.colors import hex_to_oklab
 from worldforge.blockdata.generator import build_representative_blockdata_v3
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.physical import can_connect, physical_shape_for_state
-from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, extract_block_sidecar
+from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _is_nether, extract_block_sidecar
 from worldforge.blockdata.store import load_full_blockdata_v3
 from worldforge.blockdata.texture_metrics import (
     DIRECTIONALITY_KINDS,
@@ -709,6 +710,7 @@ class BlockIndex:
             pf = raw.get("physicsFlags", {})
             sr = raw.get("survivalRule", {})
             tags = tuple(str(t) for t in raw.get("contextTags", ()))
+            block_path = block_id.partition(":")[2] if ":" in block_id else block_id
             attrs = raw.get("attributes")
             if not isinstance(attrs, Mapping):
                 attrs = extract_semantic_attributes(block_id, raw, families)
@@ -718,6 +720,8 @@ class BlockIndex:
                     )
                     if refreshed_tags and "NETHER" not in refreshed_tags:
                         tags = refreshed_tags
+            if "NETHER" not in tags and _is_nether(block_path):
+                tags = (*tags, "NETHER")
             is_self_supporting = (
                 sr.get("kind") == "none"
                 and not bool(pf.get("gravity", False))
@@ -734,6 +738,10 @@ class BlockIndex:
             variants = families.get(family, {}) if family else {}
             deg_raw = attrs.get("degradation", {})
             usages_raw = attrs.get("usages", {})
+            raw_material = str(raw["material"])
+            sub_material = attrs.get("subMaterial")
+            if sub_material is None and raw_material == "wood":
+                sub_material = _extract_semantic_sub_material(block_path, "wood")
             _VISUAL_SCALAR_KEYS = (
                 "processingLevel",
                 "patternRegularity",
@@ -764,8 +772,8 @@ class BlockIndex:
                     }
                 else:
                     base_visual = estimate_visual_attributes(
-                        material=str(raw["material"]),
-                        sub_material=attrs.get("subMaterial"),
+                        material=raw_material,
+                        sub_material=sub_material,
                         texture=str(attrs.get("texture", "other")),
                         degradation_kind=str(deg_raw.get("kind", "none")),
                         degradation_stage=str(deg_raw.get("stage", "clean")),
@@ -822,7 +830,7 @@ class BlockIndex:
                     support_profiles=frozen_profiles,
                     survival_rule=MappingProxyType(dict(sr)),
                     physics_flags=MappingProxyType(dict(pf)),
-                    sub_material=attrs.get("subMaterial"),
+                    sub_material=sub_material,
                     texture=str(attrs.get("texture", "other")),
                     usages=MappingProxyType({str(k): float(v) for k, v in usages_raw.items()}),
                     degradation_kind=str(deg_raw.get("kind", "none")),

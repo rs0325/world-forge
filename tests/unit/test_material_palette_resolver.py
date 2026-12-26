@@ -69,7 +69,6 @@ from worldforge.storage.volume import CellAttributes, RegionVolume
         ("minecraft:stone_bricks", "minecraft:stone", 0.70),
         ("minecraft:mossy_stone_bricks", "minecraft:mossy_cobblestone", 0.60),
         ("minecraft:deepslate_bricks", "minecraft:cobbled_deepslate", 0.65),
-        ("minecraft:oak_planks", "minecraft:oak_log", 0.55),
         # 木材板材
         ("minecraft:oak_planks", "minecraft:spruce_planks", 0.65),
     ],
@@ -97,6 +96,7 @@ def test_mixing_compatibility_positive_pairs_pass_with_calibrated_scores(
         ("minecraft:stone_bricks", "minecraft:oak_planks", "material_mismatch"),
         ("minecraft:white_concrete", "minecraft:cobblestone", "lightness_mismatch"),
         ("minecraft:white_concrete", "minecraft:white_terracotta", "chroma_mismatch"),
+        ("minecraft:oak_planks", "minecraft:oak_log", "wood_bark_mismatch"),
         ("minecraft:stone_bricks", "minecraft:infested_stone_bricks", "excluded_block"),
     ],
 )

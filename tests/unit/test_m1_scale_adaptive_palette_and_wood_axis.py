@@ -12,7 +12,6 @@ from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.ir.palette_resolver import (
     MATERIAL_FREEDOM_PROFILES,
     MAX_LIGHTNESS_DIFF,
-    WOOD_BARK_LIGHTNESS_ALLOWANCE,
     MaterialPaletteResolver,
     PaletteIntent,
     SlotIntent,
@@ -85,17 +84,20 @@ def test_light_stone_5_dark_stone_3_oak_4_all_pairs_compatible_with_correlation_
         "minecraft:cobbled_deepslate",
         "minecraft:deepslate_tiles",
     )
-    oak_4 = (
+    oak_milled = (
         "minecraft:oak_planks",
         "minecraft:stripped_oak_wood",
         "minecraft:stripped_oak_log",
+    )
+    oak_bark = (
+        "minecraft:oak_log",
         "minecraft:oak_wood",
     )
 
     for group_name, group in (
         ("light_stone_5", light_stone_5),
         ("dark_stone_3", dark_stone_3),
-        ("oak_4", oak_4),
+        ("oak_milled", oak_milled),
     ):
         report = validate_layer_group_mixing(group, idx)
         assert report.compatible is True, f"{group_name} に不適合ペアがあります: {report.incompatible_pairs}"
@@ -104,6 +106,8 @@ def test_light_stone_5_dark_stone_3_oak_4_all_pairs_compatible_with_correlation_
         assert any(p.correlation_discount > 0.0 for p in report.pair_results), (
             f"{group_name} で correlation_discount が機能していません"
         )
+    bark_report = validate_layer_group_mixing(oak_bark, idx)
+    assert bark_report.compatible is True, f"oak_bark が不適合: {bark_report.incompatible_pairs}"
 
     # 劣化省略時 (weathering=0.0) のパレット解決では劣化材 (mossy / cracked) を除外すること
     palette = resolve_material_palette(
@@ -132,39 +136,63 @@ def test_axis_wood_directionality_uses_rotated_horizontal_grain() -> None:
     assert res.compatible is True
     assert res.penalties["directionality"] == 0.0
 
-    # oak_planks (horizontal) x oak_log (実測 vertical -> 回転後 horizontal)
-    res_log = compute_mixing_compatibility("minecraft:oak_planks", "minecraft:oak_log", idx)
+    # oak_planks (horizontal) x stripped_oak_log (実測 vertical -> 回転後 horizontal)
+    res_log = compute_mixing_compatibility("minecraft:oak_planks", "minecraft:stripped_oak_log", idx)
     assert res_log.compatible is True
     assert res_log.penalties["directionality"] == 0.0
 
+    # 外樹皮同士 (oak_log x oak_wood) は許可
+    res_bark = compute_mixing_compatibility("minecraft:oak_log", "minecraft:oak_wood", idx)
+    assert res_bark.compatible is True
+    assert res_bark.penalties["directionality"] == 0.0
+
 
 # ---------------------------------------------------------------------------
-# (b) 全樹種の樹皮適否・poplar 等欠損 sub_material 安全処理・非木材軸材除外
+# (b) 全13樹種の剥皮適合・外樹皮遮断・poplar補完・非木材軸材除外
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("species", ("oak", "spruce", "dark_oak"))
-def test_bark_wood_allowance_passes_compatible_species(species: str) -> None:
-    idx = default_block_index("26.4.1")
-    res = compute_mixing_compatibility(f"minecraft:{species}_planks", f"minecraft:{species}_log", idx)
-    assert res.compatible is True, f"{species} が通過しませんでした: {res}"
 
 
 @pytest.mark.parametrize(
-    ("species", "expected_reason"),
+    ("planks", "stripped", "bark", "allow_fantasy"),
     (
-        ("birch", "chroma_mismatch"),
-        ("cherry", "lightness_mismatch"),
-        ("pale_oak", "lightness_mismatch"),
-        ("acacia", "chroma_mismatch"),
-        ("mangrove", "chroma_mismatch"),
+        ("oak_planks", "stripped_oak_log", "oak_log", False),
+        ("spruce_planks", "stripped_spruce_log", "spruce_log", False),
+        ("birch_planks", "stripped_birch_log", "birch_log", False),
+        ("jungle_planks", "stripped_jungle_log", "jungle_log", False),
+        ("acacia_planks", "stripped_acacia_log", "acacia_log", False),
+        ("dark_oak_planks", "stripped_dark_oak_log", "dark_oak_log", False),
+        ("mangrove_planks", "stripped_mangrove_log", "mangrove_log", False),
+        ("cherry_planks", "stripped_cherry_log", "cherry_log", False),
+        ("pale_oak_planks", "stripped_pale_oak_log", "pale_oak_log", False),
+        ("crimson_planks", "stripped_crimson_stem", "crimson_stem", True),
+        ("warped_planks", "stripped_warped_stem", "warped_stem", True),
+        ("bamboo_planks", "stripped_bamboo_block", "bamboo_block", False),
+        ("poplar_planks", "stripped_poplar_log", "poplar_log", False),
     ),
 )
-def test_bark_wood_high_contrast_species_are_blocked(species: str, expected_reason: str) -> None:
+def test_all_13_wood_species_planks_stripped_pass_and_bark_blocked(
+    planks: str,
+    stripped: str,
+    bark: str,
+    allow_fantasy: bool,
+) -> None:
     idx = default_block_index("26.4.1")
-    res = compute_mixing_compatibility(f"minecraft:{species}_planks", f"minecraft:{species}_log", idx)
-    assert res.compatible is False
-    assert expected_reason in res.reasons
+    res_stripped = compute_mixing_compatibility(
+        f"minecraft:{planks}",
+        f"minecraft:{stripped}",
+        idx,
+        allow_fantasy=allow_fantasy,
+    )
+    assert res_stripped.compatible is True, f"{planks} x {stripped} が通過しませんでした: {res_stripped}"
+
+    res_bark = compute_mixing_compatibility(
+        f"minecraft:{planks}",
+        f"minecraft:{bark}",
+        idx,
+        allow_fantasy=allow_fantasy,
+    )
+    assert res_bark.compatible is False
+    assert "wood_bark_mismatch" in res_bark.reasons
 
 
 def test_wood_species_none_sub_material_poplar_fallback_and_unknown_rejection() -> None:
@@ -179,34 +207,44 @@ def test_wood_species_none_sub_material_poplar_fallback_and_unknown_rejection() 
             entry["faces"][f]["median"] = [lightness, 0.015, 0.060]
         return entry
 
-    # ΔL = 0.195 (> 0.18 だが <= 0.18 + 0.025 = 0.205):
-    # - poplar_planks x poplar_log (subMaterial=None だが標準 ID 接頭辞から poplar 同樹種補完 -> 通過)
-    # - mystery_alpha x mystery_beta_log (subMaterial=None かつ非標準 ID -> 欠損同士を同樹種扱いせず遮断)
     test_data = {
         **base_data,
         "blocks": {
             "minecraft:poplar_planks": _clone_wood(planks_tpl, sub_mat=None, lightness=0.65),
-            "minecraft:poplar_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.455),
+            "minecraft:poplar_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.60),
+            "minecraft:stripped_poplar_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.60),
+            "minecraft:stripped_poplar_dark_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.455),
             "minecraft:mystery_alpha": _clone_wood(planks_tpl, sub_mat=None, lightness=0.65),
             "minecraft:mystery_beta_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.455),
-            "minecraft:stripped_poplar_log": _clone_wood(log_tpl, sub_mat=None, lightness=0.455),
         },
         "families": {},
     }
     idx = BlockIndex.from_blockdata_v3(test_data)
 
-    poplar_res = compute_mixing_compatibility("minecraft:poplar_planks", "minecraft:poplar_log", idx)
-    assert poplar_res.compatible is True, f"poplar 補完ペアが遮断されました: {poplar_res}"
+    # BlockIndex.from_blockdata_v3 が subMaterial=None の poplar 木材を補完すること
+    assert idx.get("minecraft:poplar_planks").sub_material == "poplar"  # type: ignore[union-attr]
+    assert idx.get("minecraft:stripped_poplar_log").sub_material == "poplar"  # type: ignore[union-attr]
+    assert idx.get("minecraft:mystery_alpha").sub_material is None  # type: ignore[union-attr]
+
+    # poplar_planks x stripped_poplar_log (ΔL=0.05 <= 0.18) -> 通過
+    poplar_stripped = compute_mixing_compatibility("minecraft:poplar_planks", "minecraft:stripped_poplar_log", idx)
+    assert poplar_stripped.compatible is True, f"poplar 剥皮ペアが遮断されました: {poplar_stripped}"
+
+    # poplar_planks x poplar_log (外樹皮異ドメイン) -> wood_bark_mismatch でハード遮断
+    poplar_bark = compute_mixing_compatibility("minecraft:poplar_planks", "minecraft:poplar_log", idx)
+    assert poplar_bark.compatible is False
+    assert "wood_bark_mismatch" in poplar_bark.reasons
+
+    # WOOD_BARK_LIGHTNESS_ALLOWANCE 廃止: ΔL=0.195 > MAX_LIGHTNESS_DIFF は遮断
+    dark_res = compute_mixing_compatibility("minecraft:poplar_planks", "minecraft:stripped_poplar_dark_log", idx)
+    assert dark_res.compatible is False
+    assert "lightness_mismatch" in dark_res.reasons
+    assert 0.195 > MAX_LIGHTNESS_DIFF
 
     mystery_res = compute_mixing_compatibility("minecraft:mystery_alpha", "minecraft:mystery_beta_log", idx)
     assert mystery_res.compatible is False
+    assert "wood_bark_mismatch" in mystery_res.reasons
     assert "lightness_mismatch" in mystery_res.reasons
-
-    # stripped_* は樹皮付き材ではないため δ_wood_bark を適用せず ΔL=0.195 > 0.18 で遮断されること
-    stripped_res = compute_mixing_compatibility("minecraft:poplar_planks", "minecraft:stripped_poplar_log", idx)
-    assert stripped_res.compatible is False
-    assert "lightness_mismatch" in stripped_res.reasons
-    assert MAX_LIGHTNESS_DIFF < 0.195 < MAX_LIGHTNESS_DIFF + WOOD_BARK_LIGHTNESS_ALLOWANCE
 
 
 def test_candidate_filter_blocks_non_wood_axis_pillars_chiseled_and_functional() -> None:
@@ -507,7 +545,7 @@ def test_wood_axis_orientation_and_end_grain_guard_at_corners_openings_and_glass
             assert st.get("axis") == "x"
 
 
-def test_end_grain_guard_falls_back_to_original_when_no_six_sided_wood_in_rule() -> None:
+def test_end_grain_guard_direct_derivation_and_fallback_when_six_sided_absent() -> None:
     idx = default_block_index("26.4.1")
     bounds = AABB(Vec3(0, 0, 0), Vec3(5, 3, 3))
     vol = RegionVolume(bounds)
@@ -518,7 +556,7 @@ def test_end_grain_guard_falls_back_to_original_when_no_six_sided_wood_in_rule()
             BlockState.of("minecraft:oak_planks"),
             CellAttributes(role="wall", face="south"),
         )
-    # 6 面同質材を含まないルール (stripped_oak_log のみ)
+    # 1. 完全版 BlockIndex ではルールに 6 面同質材が無くても直接導出で stripped_oak_wood[axis=x] へ昇格
     shader = MaterialShader(
         name="log_only_rule",
         wavelength=8.0,
@@ -532,12 +570,67 @@ def test_end_grain_guard_falls_back_to_original_when_no_six_sided_wood_in_rule()
     )
     apply_material_shader(vol, shader, seed=7, ground_height=0, block_index=idx)
 
-    # 端セル (x=1, x=4) は元ブロック oak_planks を維持（木口を露出させない）
-    assert vol.get(Vec3(1, 1, 1)) == BlockState.of("minecraft:oak_planks")
-    assert vol.get(Vec3(4, 1, 1)) == BlockState.of("minecraft:oak_planks")
-    # 内側セル (x=2, x=3) は両端が不透過フルブロックのため stripped_oak_log[axis=x] へ置換可能
+    assert vol.get(Vec3(1, 1, 1)) == BlockState.parse("minecraft:stripped_oak_wood[axis=x]")
+    assert vol.get(Vec3(4, 1, 1)) == BlockState.parse("minecraft:stripped_oak_wood[axis=x]")
     assert vol.get(Vec3(2, 1, 1)) == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
     assert vol.get(Vec3(3, 1, 1)) == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
+
+    # 2. 6 面同質材不在の竹ブロック (stripped_bamboo_block) では端セルが元ブロックを維持すること
+    vol_bamboo = RegionVolume(bounds)
+    for x in range(1, 5):
+        vol_bamboo.set(
+            Vec3(x, 1, 1),
+            BlockState.of("minecraft:bamboo_planks"),
+            CellAttributes(role="wall", face="south"),
+        )
+    shader_bamboo = MaterialShader(
+        name="bamboo_only_rule",
+        wavelength=8.0,
+        rules=(
+            MaterialLayerRule(
+                name="bamboo_only",
+                target_blocks=("minecraft:bamboo_planks",),
+                base_layers=(("minecraft:stripped_bamboo_block", 1.0),),
+            ),
+        ),
+    )
+    apply_material_shader(vol_bamboo, shader_bamboo, seed=7, ground_height=0, block_index=idx)
+    assert vol_bamboo.get(Vec3(1, 1, 1)) == BlockState.of("minecraft:bamboo_planks")
+    assert vol_bamboo.get(Vec3(4, 1, 1)) == BlockState.of("minecraft:bamboo_planks")
+    assert vol_bamboo.get(Vec3(2, 1, 1)) == BlockState.parse("minecraft:stripped_bamboo_block[axis=x]")
+    assert vol_bamboo.get(Vec3(3, 1, 1)) == BlockState.parse("minecraft:stripped_bamboo_block[axis=x]")
+
+    # 3. 制限 BlockIndex（stripped_oak_wood 不在・異剥皮 oak_wood のみ存在）では異剥皮フォールバックせず元維持
+    restricted_recs = tuple(
+        r
+        for r in (idx.get("minecraft:oak_planks"), idx.get("minecraft:stripped_oak_log"), idx.get("minecraft:oak_wood"))
+        if r is not None
+    )
+    restricted_idx = BlockIndex(idx.version, restricted_recs)
+    vol_res = RegionVolume(bounds)
+    for x in range(1, 5):
+        vol_res.set(
+            Vec3(x, 1, 1),
+            BlockState.of("minecraft:oak_planks"),
+            CellAttributes(role="wall", face="south"),
+        )
+    shader_cross = MaterialShader(
+        name="cross_strip_guard",
+        wavelength=8.0,
+        rules=(
+            MaterialLayerRule(
+                name="cross_strip",
+                target_blocks=("minecraft:oak_planks",),
+                base_layers=(
+                    ("minecraft:stripped_oak_log", 0.99),
+                    ("minecraft:oak_wood", 0.01),
+                ),
+            ),
+        ),
+    )
+    apply_material_shader(vol_res, shader_cross, seed=7, ground_height=0, block_index=restricted_idx)
+    assert vol_res.get(Vec3(1, 1, 1)) == BlockState.of("minecraft:oak_planks")
+    assert vol_res.get(Vec3(4, 1, 1)) == BlockState.of("minecraft:oak_planks")
 
 
 def test_wood_axis_shader_tiled_matches_monolithic_bit_exact() -> None:
@@ -633,7 +726,7 @@ def test_end_grain_guard_treats_non_full_cube_blocks_as_exposed() -> None:
             f"{neighbor_id} 隣接で木口露出ガードが発動しませんでした: {vol.get(Vec3(2, 1, 1))}"
         )
 
-        # 6 面同質材がないルールでは元ブロック oak_planks を維持すること
+        # 完全版 Index ではルールに 6 面同質材が無くても直接導出で stripped_oak_wood[axis=x] へ昇格すること
         vol2 = RegionVolume(bounds)
         vol2.set(Vec3(1, 1, 1), BlockState.of("minecraft:oak_planks"), CellAttributes(role="wall", face="south"))
         vol2.set(Vec3(2, 1, 1), BlockState.of("minecraft:oak_planks"), CellAttributes(role="wall", face="south"))
@@ -650,7 +743,7 @@ def test_end_grain_guard_treats_non_full_cube_blocks_as_exposed() -> None:
             ),
         )
         apply_material_shader(vol2, shader_log_only, seed=5, ground_height=0, block_index=idx)
-        assert vol2.get(Vec3(2, 1, 1)) == BlockState.of("minecraft:oak_planks")
+        assert vol2.get(Vec3(2, 1, 1)) == BlockState.parse("minecraft:stripped_oak_wood[axis=x]")
 
 
 def test_non_wood_axis_blocks_are_not_auto_oriented_horizontally() -> None:

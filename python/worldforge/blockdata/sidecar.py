@@ -183,6 +183,7 @@ _OVERWORLD_WOOD_SPECIES = (
     "cherry",
     "pale_oak",
     "bamboo",
+    "poplar",
 )
 
 _NON_FULL_DECOR_PATHS = frozenset(
@@ -355,8 +356,9 @@ def _is_end_fantasy(path: str) -> bool:
 def _is_nether(path: str) -> bool:
     if path in _NETHER_EXACT:
         return True
+    base = path.removeprefix("stripped_")
     return (
-        path.startswith(("crimson_", "warped_", "soul_"))
+        base.startswith(("crimson_", "warped_", "soul_"))
         or "nether_brick" in path
         or "netherrack" in path
     )
