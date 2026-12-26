@@ -193,7 +193,7 @@ def test_compound_roof_mixing():
         sid = fusion.volume.source_id_at(pos)
         state = fusion.volume.get(pos)
         attrs = fusion.volume.attributes(pos)
-        fusion.volume.set(pos, BlockState.parse("minecraft:blackstone"), attrs, source_id=sid)
+        fusion.volume.set(pos, BlockState.parse("minecraft:white_concrete"), attrs, source_id=sid)
         assert any(v.code == "DISTRICT_LAYER_MIXING" for v in detect_environment_disharmony(fusion)), role
         fusion.volume.set(pos, state, attrs, source_id=sid)
     assert not detect_environment_disharmony(fusion)
@@ -239,7 +239,7 @@ def test_fusion_negative():
     bad = replace(fusion, buildings=(replace(rec, building=off_site), *fusion.buildings[1:]))
     assert any(v.code == "TERRAIN_PALETTE_MISMATCH" for v in detect_environment_disharmony(bad))
     pos = next(p for p in rec.building.occupied_cells if rec.building_volume.attributes(p).role == "foundation")
-    fusion.volume.set(pos, BlockState.parse("minecraft:cobbled_deepslate"), source_id=fusion.volume.source_id_at(pos))
+    fusion.volume.set(pos, BlockState.parse("minecraft:white_concrete"), source_id=fusion.volume.source_id_at(pos))
     assert any(v.code == "DISTRICT_LAYER_MIXING" for v in verify_terrain_district_fusion(fusion).violations)
 
 
