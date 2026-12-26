@@ -159,11 +159,13 @@ _KNOWN_XYZ_AXIS_BLOCKS: frozenset[str] = frozenset(
 
 __all__ = [
     "DEFAULT_MIN_MIXING_SCORE",
+    "MASONRY_JOINT_TEXTURES",
     "MATERIAL_FREEDOM_PROFILES",
     "MAX_CHROMA_DIFF",
     "MAX_LIGHTNESS_DIFF",
     "MIN_MATERIAL_PROXIMITY",
     "MIXING_MATERIAL_SIMILARITY",
+    "PROCESSED_PATTERN_TEXTURES",
     "USAGE_LOCATIONS",
     "CorrelatedFinishPenalty",
     "DirectionalAccentAdjustment",
@@ -183,6 +185,9 @@ __all__ = [
     "compute_effective_scale",
     "compute_information_scalar",
     "compute_mixing_compatibility",
+    "compute_pattern_conflict_penalty",
+    "compute_stochastic_information",
+    "compute_structural_information",
     "oriented_directionality_diff",
     "oriented_directionality_kind",
     "resolve_material_palette",
@@ -249,6 +254,8 @@ _BARK_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
 _BARK_WOOD_EXACT: frozenset[str] = frozenset({"bamboo_block"})
 _NON_ARCHITECTURAL_EXACT: frozenset[str] = frozenset({"reinforced_deepslate"})
 _STONE_MINERAL_MATS: frozenset[str] = frozenset({"stone", "mineral"})
+PROCESSED_PATTERN_TEXTURES: frozenset[str] = frozenset({"brick", "tile", "cut", "polished"})
+MASONRY_JOINT_TEXTURES: frozenset[str] = frozenset({"brick", "tile"})
 _FINISH_DECAY_WEIGHTS: tuple[float, ...] = (1.0, 0.35, 0.20, 0.10, 0.05)
 
 # 建築フルブロック選定時に全 6 面フル支持を要求し、小物・植物・棚等の非フルキューブ混入を防ぐ
@@ -751,6 +758,10 @@ def _sub_material_penalty(pa: VisualProfile, pb: VisualProfile) -> float:
     sub_b = _effective_sub_material(pb)
     if pa.material in _STONE_MINERAL_MATS and pb.material in _STONE_MINERAL_MATS:
         if sub_a is not None and sub_b is not None and sub_a != sub_b:
+            if pa.texture in PROCESSED_PATTERN_TEXTURES and pb.texture in PROCESSED_PATTERN_TEXTURES:
+                if pa.texture in MASONRY_JOINT_TEXTURES or pb.texture in MASONRY_JOINT_TEXTURES:
+                    return 0.185
+                return 0.095
             return 0.035
         return 0.0
     if pa.material == "wood" and pb.material == "wood":
@@ -758,6 +769,28 @@ def _sub_material_penalty(pa: VisualProfile, pb: VisualProfile) -> float:
             return 0.040
         return 0.0
     return 0.0
+
+
+def compute_pattern_conflict_penalty(pa: VisualProfile, pb: VisualProfile) -> float:
+    """加工模様同士の異模様競合ペナルティ（texture × pattern_scale × border_prominence）を算出する。"""
+    if (
+        pa.texture not in PROCESSED_PATTERN_TEXTURES
+        or pb.texture not in PROCESSED_PATTERN_TEXTURES
+        or pa.texture == pb.texture
+    ):
+        return 0.0
+
+    d_s = abs(pa.pattern_scale - pb.pattern_scale)
+    d_b = abs(pa.border_prominence - pb.border_prominence)
+    b_geom = math.sqrt(max(0.0, pa.border_prominence) * max(0.0, pb.border_prominence))
+
+    in_masonry_a = pa.texture in MASONRY_JOINT_TEXTURES
+    in_masonry_b = pb.texture in MASONRY_JOINT_TEXTURES
+    if in_masonry_a and in_masonry_b:
+        return round(0.045 + 0.18 * d_s + 0.12 * d_b, 6)
+    if in_masonry_a != in_masonry_b:
+        return round(0.040 + 0.14 * b_geom + 0.10 * d_s, 6)
+    return round(0.020 + 0.08 * d_s + 0.06 * d_b, 6)
 
 
 def _is_same_wood_species(pa: VisualProfile, pb: VisualProfile) -> bool:
@@ -826,14 +859,27 @@ def oriented_directionality_diff(pa: VisualProfile, pb: VisualProfile) -> float:
     return max(sa, sb)
 
 
-def compute_information_scalar(profile: VisualProfile) -> float:
-    """視覚プロファイルから単一情報量スカラー I(b) を算出する。"""
+def compute_structural_information(profile: VisualProfile) -> float:
+    """視覚プロファイルから構造情報量スカラー I_struct(b) を算出する。"""
     return round(
         0.40 * profile.visual_complexity
         + 0.35 * profile.pattern_regularity
         + 0.25 * profile.border_prominence,
         6,
     )
+
+
+def compute_stochastic_information(profile: VisualProfile) -> float:
+    """視覚プロファイルから確率的粗さ情報量スカラー I_stoch(b) を算出する。"""
+    return round(
+        profile.surface_roughness * (1.0 - 0.55 * profile.pattern_regularity),
+        6,
+    )
+
+
+def compute_information_scalar(profile: VisualProfile) -> float:
+    """視覚プロファイルから単一情報量スカラー I(b) を算出する（I_struct の後方互換エイリアス）。"""
+    return compute_structural_information(profile)
 
 
 @dataclass(frozen=True, slots=True)
@@ -883,17 +929,27 @@ def compute_directional_accent_adjustment(
             weight_multiplier=1.0,
         )
 
-    i_base = compute_information_scalar(p_base)
-    i_acc = compute_information_scalar(p_acc)
+    i_base = compute_structural_information(p_base)
+    i_acc = compute_structural_information(p_acc)
+    i_stoch_base = compute_stochastic_information(p_base)
+    i_stoch_acc = compute_stochastic_information(p_acc)
     di_neg = max(0.0, i_base - i_acc)
     di_pos = max(0.0, i_acc - i_base)
     db_pos = max(0.0, p_acc.border_prominence - p_base.border_prominence)
+    di_stoch_excess = max(0.0, i_stoch_acc - i_stoch_base - 0.35)
 
     rest_bonus = 0.05 * min(di_neg, 0.30)
     salience_penalty = 0.14 * di_pos + 0.20 * (0.45 + 0.55 * p_acc.processing_level) * db_pos
     weight_multiplier = max(
         0.40,
-        min(1.15, 1.0 + 0.25 * min(di_neg, 0.30) - 0.85 * di_pos - 0.55 * db_pos),
+        min(
+            1.15,
+            1.0
+            + 0.25 * min(di_neg, 0.30)
+            - 0.85 * di_pos
+            - 0.55 * db_pos
+            - 0.15 * di_stoch_excess,
+        ),
     )
 
     same_sub_bonus = 0.0
@@ -1256,6 +1312,8 @@ def compute_mixing_compatibility(
         0.0, comp_diff - 0.05
     )
 
+    p_pattern_conflict = compute_pattern_conflict_penalty(pa, pb)
+
     d_dir = oriented_directionality_diff(pa, pb)
     finish = compute_correlated_finish_penalty(
         processing_diff=proc_diff,
@@ -1271,6 +1329,7 @@ def compute_mixing_compatibility(
         "material": round(p_material, 6),
         "sub_material": round(p_sub_material, 6),
         "pattern_scale": round(p_scale, 6),
+        "pattern_conflict": round(p_pattern_conflict, 6),
         "complexity": round(p_complexity, 6),
         "finish_correlated": finish.total,
         "correlation_discount": finish.correlation_discount,
@@ -1281,7 +1340,10 @@ def compute_mixing_compatibility(
         "directionality": finish.components["directionality"],
     }
 
-    score = round(max(0.0, min(1.0, 1.0 - (p_color + p_macro + p_complexity + finish.total))), 6)
+    score = round(
+        max(0.0, min(1.0, 1.0 - (p_color + p_macro + p_complexity + p_pattern_conflict + finish.total))),
+        6,
+    )
     compatible = score >= eff_min_score
     reasons = () if compatible else ("low_mixing_score",)
 
