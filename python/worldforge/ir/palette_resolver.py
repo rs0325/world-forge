@@ -1,8 +1,11 @@
 """マテリアルパレット自動解決（代替適性・混合適性の分離と動的 MaterialShader 合成）。
 
 - 代替適性（S_sub）: 既存 ``BlockIndex.select()``（9 属性＋動的重み付け）を直接利用し再実装しない。
-- 混合適性（S_mix）: 異加工度・極端明度差・異材質をハード遮断し、粗さ・模様サイズ・
-  境界目立ち差・方向性差・規則性差を連続減点で評価する（MC 26.4.1 実測数値テーブルで校正）。
+- 混合適性（S_mix）: 異材質・極端明度差・極端色度差・除外対象をハード遮断し、
+  加工度・粗さ・境界目立ち差・規則性差・回転後方向性差の相関 5 属性を代表主軸＋減衰残差で
+  連続減点評価する（MC 26.4.1 実測数値テーブルで校正）。
+- スケール適応: ``SurfaceScaleContext`` と 7 材質系統自由度から実効スケール ``S_eff``・
+  推奨素材数 ``K_auto``・許容差 ``τ_auto`` を自動算出する。
 - 全ペア検査: 主材質との 1 対多だけでなく、通常層・変化層・湿潤層・上面層の全ペアを検査する。
 - MaterialPaletteResolver: 主材質・変化材質・装飾材質を一括最適化し、
   解決済みパレットから動的 ``MaterialShader`` を自動合成する。
@@ -11,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -43,13 +47,22 @@ from worldforge.ir.shaders import (
     is_block_excluded,
     normalize_block_id,
 )
+from worldforge.ir.texturing_types import (
+    AttributeTolerance,
+    MaterialFreedomProfile,
+    SurfaceScaleContext,
+    TexturingParams,
+)
 from worldforge.model.errors import WorldForgeError
 
 __all__ = [
     "DEFAULT_MIN_MIXING_SCORE",
+    "MATERIAL_FREEDOM_PROFILES",
+    "MAX_CHROMA_DIFF",
     "MAX_LIGHTNESS_DIFF",
-    "MAX_PROCESSING_LEVEL_DIFF",
     "MIN_MATERIAL_PROXIMITY",
+    "WOOD_BARK_LIGHTNESS_ALLOWANCE",
+    "CorrelatedFinishPenalty",
     "LayerGroupMixingReport",
     "MaterialPaletteResolver",
     "MixingCompatibilityResult",
@@ -59,8 +72,12 @@ __all__ = [
     "ResolvedPalette",
     "ResolvedSlot",
     "SlotIntent",
+    "classify_material_freedom_family",
+    "compute_correlated_finish_penalty",
+    "compute_effective_scale",
     "compute_mixing_compatibility",
     "resolve_material_palette",
+    "resolve_scale_adaptive_budget",
     "validate_layer_group_mixing",
 ]
 
@@ -68,12 +85,30 @@ __all__ = [
 class PaletteResolutionError(WorldForgeError, ValueError):
     """マテリアルパレット解決時に必須条件（派生形状等）を満たせない場合のエラー。"""
 
-# MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート閾値
-MAX_PROCESSING_LEVEL_DIFF: float = 0.28
+
+# MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート基準閾値（加工度ハード上限は廃止）
 MAX_LIGHTNESS_DIFF: float = 0.18
+WOOD_BARK_LIGHTNESS_ALLOWANCE: float = 0.025
 MAX_CHROMA_DIFF: float = 0.035
 MIN_MATERIAL_PROXIMITY: float = 0.45
 DEFAULT_MIN_MIXING_SCORE: float = 0.45
+
+# 7 材質系統の混色自由度・最大多様性プロファイル
+MATERIAL_FREEDOM_PROFILES: Mapping[str, MaterialFreedomProfile] = MappingProxyType(
+    {
+        "light_stone": MaterialFreedomProfile("light_stone", 1.00, 5),
+        "dark_stone": MaterialFreedomProfile("dark_stone", 0.82, 4),
+        "wood": MaterialFreedomProfile("wood", 0.75, 4),
+        "sandstone": MaterialFreedomProfile("sandstone", 0.68, 3),
+        "brick": MaterialFreedomProfile("brick", 0.62, 3),
+        "plaster_concrete": MaterialFreedomProfile("plaster_concrete", 0.35, 2),
+        "metal_glass": MaterialFreedomProfile("metal_glass", 0.15, 1),
+    }
+)
+
+_WOOD_SPECIES_RE = re.compile(r"^(?:stripped_)?([a-z_]+)_(?:planks|log|wood|stem|hyphae)$")
+_BARK_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
+_FINISH_DECAY_WEIGHTS: tuple[float, ...] = (1.0, 0.35, 0.20, 0.10, 0.05)
 
 # 建築フルブロック選定時に全 6 面フル支持を要求し、小物・植物・棚等の非フルキューブ混入を防ぐ
 _FULL_CUBE_SUPPORT: Mapping[str, str] = MappingProxyType({face: "full" for face in FACE_ORDER})
@@ -126,6 +161,7 @@ class _VisualProfile:
     side_oklab: tuple[float, float, float] | None
     oxidation_waxed_chain: tuple[str, str, str, str] | None
     theme_affinity: Mapping[str, float]
+    has_axis: bool = False
 
 
 def _profile_from_record(rec: BlockRecordV3) -> _VisualProfile:
@@ -148,6 +184,7 @@ def _profile_from_record(rec: BlockRecordV3) -> _VisualProfile:
         side_oklab=rec.face_oklab.get("side"),
         oxidation_waxed_chain=rec.oxidation_waxed_chain,
         theme_affinity=rec.theme_affinity,
+        has_axis=("axis" in rec.default_properties or "axis" in rec.properties),
     )
 
 
@@ -192,6 +229,7 @@ def _resolve_visual_profile(block_id: str, index: BlockIndex) -> _VisualProfile 
         side_oklab=None,
         oxidation_waxed_chain=copper_oxidation_chain(norm_id, waxed=True),
         theme_affinity=MappingProxyType(dict(entry["themeAffinity"])),
+        has_axis=path.endswith(_BARK_WOOD_SUFFIXES),
     )
 
 
@@ -201,18 +239,159 @@ def _material_prox(mat_a: str, mat_b: str) -> float:
     return float(MATERIAL_SIMILARITY.get((mat_a, mat_b), 0.10))
 
 
-def _directionality_penalty(pa: _VisualProfile, pb: _VisualProfile) -> float:
-    ka, kb = pa.directionality_kind, pb.directionality_kind
+def _resolve_wood_species(profile: _VisualProfile) -> str | None:
+    """木材ブロックの樹種を解決する（sub_material 欠損時は標準 ID 接頭辞から補完し、未解決は None）。"""
+    if profile.material != "wood":
+        return None
+    if profile.sub_material is not None:
+        return profile.sub_material
+    path = profile.block_id.partition(":")[2]
+    match = _WOOD_SPECIES_RE.match(path)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def _is_same_wood_species(pa: _VisualProfile, pb: _VisualProfile) -> bool:
+    sa = _resolve_wood_species(pa)
+    sb = _resolve_wood_species(pb)
+    return sa is not None and sb is not None and sa == sb
+
+
+def _is_bark_wood(block_id: str) -> bool:
+    """樹皮付き木材（非 stripped_ の *_log/*_wood/*_stem/*_hyphae）かを判定する。"""
+    path = block_id.partition(":")[2]
+    return not path.startswith("stripped_") and path.endswith(_BARK_WOOD_SUFFIXES)
+
+
+def _oriented_directionality_kind(profile: _VisualProfile) -> str:
+    """軸付き木材は水平接線軸へ 90 度回転後の実測方向性（vertical <-> horizontal）へ変換する。"""
+    kind = profile.directionality_kind
+    if profile.material == "wood" and profile.has_axis:
+        if kind == "vertical":
+            return "horizontal"
+        if kind == "horizontal":
+            return "vertical"
+    return kind
+
+
+def _oriented_directionality_diff(pa: _VisualProfile, pb: _VisualProfile) -> float:
+    """回転後方向性に基づく方向性非類似度 d_dir_oriented ∈ [0, 1] を返す。"""
+    ka = _oriented_directionality_kind(pa)
+    kb = _oriented_directionality_kind(pb)
     sa, sb = pa.directionality_strength, pb.directionality_strength
     if ka == kb:
         return 0.0
     if ka == "isotropic":
-        return 0.08 * sb
+        return 0.5 * sb
     if kb == "isotropic":
-        return 0.08 * sa
+        return 0.5 * sa
     if "grid" in (ka, kb):
-        return 0.06 * min(sa, sb)
-    return 0.16 * max(sa, sb)
+        return 0.375 * min(sa, sb)
+    return max(sa, sb)
+
+
+@dataclass(frozen=True, slots=True)
+class CorrelatedFinishPenalty:
+    """相関 5 属性（加工度・粗さ・境界・規則性・方向性）の代表主軸＋減衰残差集約結果。"""
+
+    total: float
+    correlation_discount: float
+    raw_sum: float
+    components: Mapping[str, float]
+
+
+def compute_correlated_finish_penalty(
+    *,
+    processing_diff: float,
+    roughness_diff: float,
+    border_diff: float,
+    regularity_diff: float,
+    directionality_diff: float,
+) -> CorrelatedFinishPenalty:
+    """相関 5 属性の個別減点を降順ソートし、代表主軸＋減衰残差で集約する純関数。
+
+    ``palette_resolver`` の ``S_mix`` および ``verify/texturing.py`` の評価 ⑦ で共用する。
+    """
+    c_proc = 0.09 * abs(float(processing_diff))
+    c_rough = 0.14 * abs(float(roughness_diff))
+    c_border = 0.13 * abs(float(border_diff))
+    c_reg = 0.10 * abs(float(regularity_diff))
+    c_dir = 0.13 * abs(float(directionality_diff))
+
+    ordered = sorted((c_proc, c_rough, c_border, c_reg, c_dir), reverse=True)
+    total = sum(w * c for w, c in zip(_FINISH_DECAY_WEIGHTS, ordered, strict=True))
+    raw_sum = sum(ordered)
+    discount = max(0.0, raw_sum - total)
+    return CorrelatedFinishPenalty(
+        total=round(total, 6),
+        correlation_discount=round(discount, 6),
+        raw_sum=round(raw_sum, 6),
+        components=MappingProxyType(
+            {
+                "processing_level": round(c_proc, 6),
+                "roughness": round(c_rough, 6),
+                "border_prominence": round(c_border, 6),
+                "pattern_regularity": round(c_reg, 6),
+                "directionality": round(c_dir, 6),
+            }
+        ),
+    )
+
+
+def classify_material_freedom_family(
+    block_id: str,
+    index: BlockIndex | None = None,
+) -> MaterialFreedomProfile:
+    """ブロックを 7 材質系統自由度テーブルのいずれかへ分類する。"""
+    idx = default_block_index() if index is None else index
+    norm_id = normalize_block_id(block_id)
+    prof = _resolve_visual_profile(norm_id, idx)
+    if prof is None:
+        return MATERIAL_FREEDOM_PROFILES["plaster_concrete"]
+
+    path = norm_id.partition(":")[2]
+    mat = prof.material
+    sub = prof.sub_material
+    if mat in ("metal", "glass"):
+        return MATERIAL_FREEDOM_PROFILES["metal_glass"]
+    if mat in ("concrete", "plaster", "terracotta"):
+        return MATERIAL_FREEDOM_PROFILES["plaster_concrete"]
+    if mat == "brick":
+        return MATERIAL_FREEDOM_PROFILES["brick"]
+    if mat == "wood":
+        return MATERIAL_FREEDOM_PROFILES["wood"]
+    if sub == "sandstone" or "sandstone" in path:
+        return MATERIAL_FREEDOM_PROFILES["sandstone"]
+    if mat in ("stone", "mineral"):
+        if sub in ("deepslate", "blackstone", "basalt") or (
+            prof.side_oklab is not None and prof.side_oklab[0] < 0.45
+        ):
+            return MATERIAL_FREEDOM_PROFILES["dark_stone"]
+        return MATERIAL_FREEDOM_PROFILES["light_stone"]
+    return MATERIAL_FREEDOM_PROFILES["plaster_concrete"]
+
+
+def compute_effective_scale(scale: SurfaceScaleContext) -> float:
+    """対象面の物理寸法と視認距離から実効スケール S_eff ∈ [0, 1] を算出する。"""
+    l_min = min(scale.short_side, scale.long_side)
+    l_max = max(scale.short_side, scale.long_side)
+    l_geom = (l_min**0.65) * (l_max**0.35) * (min(1.0, l_min / 4.0) ** 0.5)
+    f_dist = max(0.55, min(1.65, (max(2.0, scale.viewing_distance) / 16.0) ** 0.35))
+    s_eff = math.log1p(max(0.0, l_geom * f_dist - 3.0)) / math.log(33.0)
+    return max(0.0, min(1.0, s_eff))
+
+
+def resolve_scale_adaptive_budget(
+    scale: SurfaceScaleContext,
+    freedom_profile: MaterialFreedomProfile,
+) -> tuple[float, int, AttributeTolerance]:
+    """実効スケールと材質自由度から ``(S_eff, K_auto, AttributeTolerance)`` を算出する。"""
+    s_eff = compute_effective_scale(scale)
+    eff_energy = s_eff * freedom_profile.freedom
+    k_auto = max(1, min(freedom_profile.max_diversity, 1 + math.floor(4.2 * eff_energy + 0.35)))
+    tau_auto = max(0.15, min(0.95, 0.20 + 0.75 * eff_energy))
+    return (round(s_eff, 6), k_auto, AttributeTolerance.from_scalar(tau_auto))
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +405,7 @@ class MixingCompatibilityResult:
     reasons: tuple[str, ...] = ()
     processing_diff: float | None = None
     lightness_diff: float | None = None
+    correlation_discount: float = 0.0
     penalties: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
 
     def to_dict(self) -> dict[str, Any]:
@@ -237,6 +417,7 @@ class MixingCompatibilityResult:
             "reasons": list(self.reasons),
             "processingDiff": self.processing_diff,
             "lightnessDiff": self.lightness_diff,
+            "correlationDiscount": self.correlation_discount,
             "penalties": dict(self.penalties),
         }
 
@@ -263,23 +444,67 @@ class LayerGroupMixingReport:
         }
 
 
+def _is_chroma_exempt_weather_pair(
+    id_a: str,
+    id_b: str,
+    pa: _VisualProfile,
+    pb: _VisualProfile,
+    index: BlockIndex,
+    *,
+    max_lightness_diff: float,
+    max_chroma_diff: float,
+) -> bool:
+    """色度差免除対象（同一銅酸化連鎖、または苔/ひび除去基底同士が明度・色度条件を満たすペア）か判定する。"""
+    if pa.oxidation_waxed_chain is not None and pa.oxidation_waxed_chain == pb.oxidation_waxed_chain:
+        return True
+    if not any(p.degradation_kind in ("mossy", "cracked") for p in (pa, pb)):
+        return False
+    base_a = id_a.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
+    base_b = id_b.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
+    if base_a == base_b:
+        return True
+    clean_a = _resolve_visual_profile(f"minecraft:{base_a}", index)
+    clean_b = _resolve_visual_profile(f"minecraft:{base_b}", index)
+    if (
+        clean_a is None
+        or clean_b is None
+        or clean_a.side_oklab is None
+        or clean_b.side_oklab is None
+    ):
+        return False
+    clean_dl = abs(clean_a.side_oklab[0] - clean_b.side_oklab[0])
+    clean_dc = math.hypot(
+        clean_a.side_oklab[1] - clean_b.side_oklab[1],
+        clean_a.side_oklab[2] - clean_b.side_oklab[2],
+    )
+    return clean_dl <= max_lightness_diff and clean_dc <= max_chroma_diff
+
+
 def compute_mixing_compatibility(
     block_a: str,
     block_b: str,
     index: BlockIndex | None = None,
     *,
-    min_score: float = DEFAULT_MIN_MIXING_SCORE,
+    min_score: float | None = None,
+    tolerance: AttributeTolerance | None = None,
     allow_fantasy: bool = False,
 ) -> MixingCompatibilityResult:
     """2 ブロックを同一面内へ混色できるか（混合適性）を評価する。
 
-    異加工度、明度差、色相・彩度差、異材質、除外対象ブロックを遮断する。
-    色相・彩度差は同一系列の苔・ひび割れと同一銅酸化連鎖を除外し、
-    その他の視覚特性は連続減点で評価する。
+    ハードゲートは除外対象/不明ブロック/不明色・異材質・明度差・色度差の 4 条件のみとし、
+    加工度を含む相関 5 属性は代表主軸＋減衰残差で連続減点評価する。
     """
     idx = default_block_index() if index is None else index
     id_a = normalize_block_id(block_a)
     id_b = normalize_block_id(block_b)
+
+    max_l = tolerance.max_lightness_diff if tolerance is not None else MAX_LIGHTNESS_DIFF
+    max_c = tolerance.max_chroma_diff if tolerance is not None else MAX_CHROMA_DIFF
+    eff_min_score = (
+        float(min_score)
+        if min_score is not None
+        else (tolerance.min_mixing_score if tolerance is not None else DEFAULT_MIN_MIXING_SCORE)
+    )
 
     if is_block_excluded(id_a, block_index=idx, allow_fantasy=allow_fantasy) or is_block_excluded(
         id_b, block_index=idx, allow_fantasy=allow_fantasy
@@ -312,6 +537,7 @@ def compute_mixing_compatibility(
             reasons=(),
             processing_diff=0.0,
             lightness_diff=0.0,
+            correlation_discount=0.0,
         )
 
     mat_prox = _material_prox(pa.material, pb.material)
@@ -329,22 +555,27 @@ def compute_mixing_compatibility(
 
     light_diff = round(abs(pa.side_oklab[0] - pb.side_oklab[0]), 6)
     chroma_diff = math.hypot(pa.side_oklab[1] - pb.side_oklab[1], pa.side_oklab[2] - pb.side_oklab[2])
-    base_a = id_a.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
-    base_b = id_b.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
-    weather_pair = (
-        base_a == base_b and any(p.degradation_kind in ("mossy", "cracked") for p in (pa, pb))
-    ) or (
-        pa.oxidation_waxed_chain is not None and pa.oxidation_waxed_chain == pb.oxidation_waxed_chain
+    weather_pair = _is_chroma_exempt_weather_pair(
+        id_a,
+        id_b,
+        pa,
+        pb,
+        idx,
+        max_lightness_diff=max_l,
+        max_chroma_diff=max_c,
+    )
+    bark_allowance = (
+        WOOD_BARK_LIGHTNESS_ALLOWANCE
+        if (_is_same_wood_species(pa, pb) and (_is_bark_wood(id_a) or _is_bark_wood(id_b)))
+        else 0.0
     )
 
     hard_reasons: list[str] = []
     if mat_prox < MIN_MATERIAL_PROXIMITY:
         hard_reasons.append("material_mismatch")
-    if proc_diff > MAX_PROCESSING_LEVEL_DIFF:
-        hard_reasons.append("processing_level_mismatch")
-    if light_diff > MAX_LIGHTNESS_DIFF:
+    if light_diff > max_l + bark_allowance:
         hard_reasons.append("lightness_mismatch")
-    if not weather_pair and chroma_diff > MAX_CHROMA_DIFF:
+    if not weather_pair and chroma_diff > max_c:
         hard_reasons.append("chroma_mismatch")
 
     if hard_reasons:
@@ -358,20 +589,40 @@ def compute_mixing_compatibility(
             lightness_diff=light_diff,
         )
 
+    chroma_eff = 0.0 if weather_pair else chroma_diff
+    p_lightness = 0.18 * (light_diff / max_l)
+    p_chroma = 0.05 * (chroma_eff / max_c)
+    p_color = p_lightness + p_chroma
+
+    p_material = 0.12 * (1.0 - mat_prox)
+    p_scale = 0.08 * abs(pa.pattern_scale - pb.pattern_scale)
+    p_macro = p_material + p_scale
+
+    d_dir = _oriented_directionality_diff(pa, pb)
+    finish = compute_correlated_finish_penalty(
+        processing_diff=proc_diff,
+        roughness_diff=abs(pa.surface_roughness - pb.surface_roughness),
+        border_diff=abs(pa.border_prominence - pb.border_prominence),
+        regularity_diff=abs(pa.pattern_regularity - pb.pattern_regularity),
+        directionality_diff=d_dir,
+    )
+
     penalties: dict[str, float] = {
-        "processing_level": round((proc_diff / MAX_PROCESSING_LEVEL_DIFF) * 0.18, 6),
-        "lightness": round((light_diff / MAX_LIGHTNESS_DIFF) * 0.18, 6),
-        "chroma": 0.0 if weather_pair else round(chroma_diff / MAX_CHROMA_DIFF * 0.05, 6),
-        "roughness": round(abs(pa.surface_roughness - pb.surface_roughness) * 0.16, 6),
-        "pattern_scale": round(abs(pa.pattern_scale - pb.pattern_scale) * 0.12, 6),
-        "border_prominence": round(abs(pa.border_prominence - pb.border_prominence) * 0.14, 6),
-        "pattern_regularity": round(abs(pa.pattern_regularity - pb.pattern_regularity) * 0.10, 6),
-        "directionality": round(_directionality_penalty(pa, pb), 6),
-        "material": round((1.0 - mat_prox) * 0.12, 6),
+        "lightness": round(p_lightness, 6),
+        "chroma": round(p_chroma, 6),
+        "material": round(p_material, 6),
+        "pattern_scale": round(p_scale, 6),
+        "finish_correlated": finish.total,
+        "correlation_discount": finish.correlation_discount,
+        "processing_level": finish.components["processing_level"],
+        "roughness": finish.components["roughness"],
+        "border_prominence": finish.components["border_prominence"],
+        "pattern_regularity": finish.components["pattern_regularity"],
+        "directionality": finish.components["directionality"],
     }
 
-    score = round(max(0.0, min(1.0, 1.0 - sum(penalties.values()))), 6)
-    compatible = score >= min_score
+    score = round(max(0.0, min(1.0, 1.0 - (p_color + p_macro + finish.total))), 6)
+    compatible = score >= eff_min_score
     reasons = () if compatible else ("low_mixing_score",)
 
     return MixingCompatibilityResult(
@@ -382,6 +633,7 @@ def compute_mixing_compatibility(
         reasons=reasons,
         processing_diff=proc_diff,
         lightness_diff=light_diff,
+        correlation_discount=finish.correlation_discount,
         penalties=MappingProxyType(penalties),
     )
 
@@ -390,7 +642,8 @@ def validate_layer_group_mixing(
     block_ids: Sequence[str],
     index: BlockIndex | None = None,
     *,
-    min_score: float = DEFAULT_MIN_MIXING_SCORE,
+    min_score: float | None = None,
+    tolerance: AttributeTolerance | None = None,
     allow_fantasy: bool = False,
 ) -> LayerGroupMixingReport:
     """通常層・変化層・湿潤層・上面層など採用候補同士の全ペアを混合適性検査する。"""
@@ -422,6 +675,7 @@ def validate_layer_group_mixing(
                 unique_ids[j],
                 idx,
                 min_score=min_score,
+                tolerance=tolerance,
                 allow_fantasy=allow_fantasy,
             )
             pairs.append(res)
@@ -459,6 +713,8 @@ class SlotIntent:
     degradation: str | None = None
     fixed_block: str | None = None
     required_family_shapes: tuple[str, ...] | None = None
+    texturing: TexturingParams | None = None
+    surface_scale: SurfaceScaleContext | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> SlotIntent:
@@ -470,6 +726,18 @@ class SlotIntent:
             oklab = (float(raw_oklab[0]), float(raw_oklab[1]), float(raw_oklab[2]))
         has_req = "required_family_shapes" in data or "requiredFamilyShapes" in data
         req_shapes = data.get("required_family_shapes", data.get("requiredFamilyShapes"))
+        raw_tex = data.get("texturing")
+        tex = (
+            raw_tex
+            if isinstance(raw_tex, TexturingParams)
+            else (TexturingParams.from_dict(raw_tex) if isinstance(raw_tex, Mapping) else None)
+        )
+        raw_scale = data.get("surface_scale", data.get("surfaceScale"))
+        scale = (
+            raw_scale
+            if isinstance(raw_scale, SurfaceScaleContext)
+            else (SurfaceScaleContext.from_dict(raw_scale) if isinstance(raw_scale, Mapping) else None)
+        )
         return cls(
             color=str(data["color"]) if data.get("color") is not None else None,
             oklab=oklab,
@@ -498,6 +766,8 @@ class SlotIntent:
                 if (has_req and req_shapes is not None)
                 else None
             ),
+            texturing=tex,
+            surface_scale=scale,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -524,6 +794,10 @@ class SlotIntent:
             result["fixedBlock"] = self.fixed_block
         if self.required_family_shapes is not None:
             result["requiredFamilyShapes"] = list(self.required_family_shapes)
+        if self.texturing is not None:
+            result["texturing"] = self.texturing.to_dict()
+        if self.surface_scale is not None:
+            result["surfaceScale"] = self.surface_scale.to_dict()
         return result
 
 
@@ -539,20 +813,35 @@ class PaletteIntent:
     foundation: SlotIntent = field(default_factory=SlotIntent)
     floor: SlotIntent = field(default_factory=SlotIntent)
     decor: SlotIntent = field(default_factory=SlotIntent)
-    max_variations: int = 2
+    max_variations: int | None = None
     wavelength: float = 10.0
     seed_offset: int = 0
+    texturing: TexturingParams | None = None
+    surface_scale: SurfaceScaleContext | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.weathering) or not (0.0 <= self.weathering <= 1.0):
             raise WorldForgeError(f"weathering は 0..1 である必要があります: {self.weathering}")
-        if self.max_variations < 0:
+        if self.max_variations is not None and self.max_variations < 0:
             raise WorldForgeError(f"max_variations は 0 以上である必要があります: {self.max_variations}")
         if not (6.0 <= self.wavelength <= 14.0):
             raise WorldForgeError(f"wavelength は 6..14 である必要があります: {self.wavelength}")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PaletteIntent:
+        raw_max_v = data.get("max_variations", data.get("maxVariations"))
+        raw_tex = data.get("texturing")
+        tex = (
+            raw_tex
+            if isinstance(raw_tex, TexturingParams)
+            else (TexturingParams.from_dict(raw_tex) if isinstance(raw_tex, Mapping) else None)
+        )
+        raw_scale = data.get("surface_scale", data.get("surfaceScale"))
+        scale = (
+            raw_scale
+            if isinstance(raw_scale, SurfaceScaleContext)
+            else (SurfaceScaleContext.from_dict(raw_scale) if isinstance(raw_scale, Mapping) else None)
+        )
         return cls(
             theme=str(data.get("theme", "medieval")),
             weathering=float(data.get("weathering", 0.30)),
@@ -562,9 +851,11 @@ class PaletteIntent:
             foundation=SlotIntent.from_dict(data.get("foundation")),
             floor=SlotIntent.from_dict(data.get("floor")),
             decor=SlotIntent.from_dict(data.get("decor")),
-            max_variations=int(data.get("max_variations", data.get("maxVariations", 2))),
+            max_variations=int(raw_max_v) if raw_max_v is not None else None,
             wavelength=float(data.get("wavelength", 10.0)),
             seed_offset=int(data.get("seed_offset", data.get("seedOffset", 0))),
+            texturing=tex,
+            surface_scale=scale,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -572,10 +863,15 @@ class PaletteIntent:
             "theme": self.theme,
             "weathering": self.weathering,
             "allowFantasy": self.allow_fantasy,
-            "maxVariations": self.max_variations,
             "wavelength": self.wavelength,
             "seedOffset": self.seed_offset,
         }
+        if self.max_variations is not None:
+            result["maxVariations"] = self.max_variations
+        if self.texturing is not None:
+            result["texturing"] = self.texturing.to_dict()
+        if self.surface_scale is not None:
+            result["surfaceScale"] = self.surface_scale.to_dict()
         for slot_name, slot in (
             ("wall", self.wall),
             ("roof", self.roof),
@@ -1150,12 +1446,45 @@ class MaterialPaletteResolver:
                 if derived is not None:
                     family_variants[shp] = derived
 
+        # スケール適応予算と優先順位解決:
+        # 多様性上限: (1) 明示 texturing.material_diversity -> (2) 明示 max_variations
+        #             -> (3) surface_scale 自動算出 K_auto - 1 -> (4) レガシー既定値 2
+        eff_texturing = slot_intent.texturing if slot_intent.texturing is not None else intent.texturing
+        eff_scale = (
+            slot_intent.surface_scale
+            if slot_intent.surface_scale is not None
+            else intent.surface_scale
+        )
+        freedom_profile = classify_material_freedom_family(primary, self._index)
+        auto_k: int | None = None
+        auto_tolerance: AttributeTolerance | None = None
+        if eff_scale is not None:
+            _, auto_k, auto_tolerance = resolve_scale_adaptive_budget(eff_scale, freedom_profile)
+
+        if eff_texturing is not None and eff_texturing.material_diversity is not None:
+            max_vars = max(0, int(eff_texturing.material_diversity) - 1)
+        elif intent.max_variations is not None:
+            max_vars = int(intent.max_variations)
+        elif auto_k is not None:
+            max_vars = max(0, auto_k - 1)
+        else:
+            max_vars = 2
+
+        eff_tolerance: AttributeTolerance | None = None
+        if eff_texturing is not None and eff_texturing.attribute_tolerance is not None:
+            eff_tolerance = eff_texturing.resolved_tolerance()
+        elif auto_tolerance is not None:
+            eff_tolerance = auto_tolerance
+
+        eff_min_score: float | None = None if eff_tolerance is not None else self._min_mixing_score
+
         # 銅系は 4 段階酸化連鎖の全ペア混合適性を検証し、不適合時は単一主材質へフォールバックする
         if primary_rec.oxidation_waxed_chain is not None:
             ox_report = validate_layer_group_mixing(
                 primary_rec.oxidation_waxed_chain,
                 self._index,
-                min_score=self._min_mixing_score,
+                min_score=eff_min_score,
+                tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
             )
             if ox_report.compatible:
@@ -1172,7 +1501,8 @@ class MaterialPaletteResolver:
             single_report = validate_layer_group_mixing(
                 (primary,),
                 self._index,
-                min_score=self._min_mixing_score,
+                min_score=eff_min_score,
+                tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
             )
             return ResolvedSlot(
@@ -1186,7 +1516,7 @@ class MaterialPaletteResolver:
                 copper_oxidation_enabled=False,
             )
 
-        # 1. 変化材質候補を BlockIndex.select() から収集
+        # 1. 変化材質候補を BlockIndex.select() から収集（加工度横断の同系統候補も含める）
         side_oklab = primary_rec.face_oklab.get("side")
         var_candidates: list[ScoredBlockCandidate] = list(
             self._index.select(
@@ -1202,6 +1532,27 @@ class MaterialPaletteResolver:
                         material=primary_rec.material,
                         processing_level=primary_rec.processing_level,
                         roughness=primary_rec.surface_roughness,
+                        theme=theme,
+                        prefer_waxed=True,
+                    ),
+                    limit=30,
+                )
+            )
+        )
+        # 加工度ハードゲート廃止に伴い、同材質・近接色の異加工度候補も候補プールへ収集する
+        var_candidates.extend(
+            self._index.select(
+                BlockSelectionQuery(
+                    hard=HardConstraints(
+                        shapes=("full",),
+                        required_provided_support=_FULL_CUBE_SUPPORT,
+                        allow_fantasy=intent.allow_fantasy,
+                    ),
+                    soft=SoftConstraints(
+                        usage=slot,
+                        target_oklab=side_oklab,
+                        material=primary_rec.material,
+                        sub_material=primary_rec.sub_material if primary_rec.material == "wood" else None,
                         theme=theme,
                         prefer_waxed=True,
                     ),
@@ -1241,12 +1592,26 @@ class MaterialPaletteResolver:
             if c.score > prev:
                 best_select_score[c.block_id] = c.score
 
+        primary_prof = _profile_from_record(primary_rec)
+
         # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出
         ranked_vars: list[tuple[float, str]] = []
         for cand_id, sel_score in best_select_score.items():
             cand_rec = self._index.get(cand_id)
             path = cand_id.partition(":")[2]
-            if is_functional_block(cand_id) or (cand_rec and cand_rec.texture == "chiseled") or "chiseled" in path or path.endswith("_pillar"):
+            if (
+                is_functional_block(cand_id)
+                or (cand_rec and cand_rec.texture == "chiseled")
+                or "chiseled" in path
+                or path.endswith("_pillar")
+            ):
+                continue
+            if (
+                intent.weathering == 0.0
+                and primary_rec.degradation_kind == "none"
+                and cand_rec is not None
+                and cand_rec.degradation_kind != "none"
+            ):
                 continue
             if theme == "industrial" and cand_rec and cand_rec.material != primary_rec.material:
                 continue
@@ -1254,13 +1619,16 @@ class MaterialPaletteResolver:
                 continue
             if theme in ("japanese", "desert", "red_sandstone") and cand_rec and cand_rec.sub_material != primary_rec.sub_material:
                 continue
-            if cand_rec and "axis" in cand_rec.default_properties:
-                continue
+            # axis 付きブロックは同樹種木材のみ許可（石柱・玄武岩・骨・俵・異樹種原木は除外）
+            if cand_rec and ("axis" in cand_rec.default_properties or "axis" in cand_rec.properties):
+                if not _is_same_wood_species(primary_prof, _profile_from_record(cand_rec)):
+                    continue
             mix = compute_mixing_compatibility(
                 primary,
                 cand_id,
                 self._index,
-                min_score=self._min_mixing_score,
+                min_score=eff_min_score,
+                tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
             )
             if not mix.compatible:
@@ -1272,14 +1640,15 @@ class MaterialPaletteResolver:
         selected_variations: list[str] = []
         accepted_group: list[str] = [primary]
         for _, cand_id in ranked_vars:
-            if len(selected_variations) >= intent.max_variations:
+            if len(selected_variations) >= max_vars:
                 break
             if all(
                 compute_mixing_compatibility(
                     existing,
                     cand_id,
                     self._index,
-                    min_score=self._min_mixing_score,
+                    min_score=eff_min_score,
+                    tolerance=eff_tolerance,
                     allow_fantasy=intent.allow_fantasy,
                 ).compatible
                 for existing in accepted_group
@@ -1321,7 +1690,8 @@ class MaterialPaletteResolver:
                         existing,
                         c.block_id,
                         self._index,
-                        min_score=self._min_mixing_score,
+                        min_score=eff_min_score,
+                        tolerance=eff_tolerance,
                         allow_fantasy=intent.allow_fantasy,
                     ).compatible
                     for existing in accepted_group
@@ -1344,7 +1714,8 @@ class MaterialPaletteResolver:
         mixing_report = validate_layer_group_mixing(
             accepted_group,
             self._index,
-            min_score=self._min_mixing_score,
+            min_score=eff_min_score,
+            tolerance=eff_tolerance,
             allow_fantasy=intent.allow_fantasy,
         )
 

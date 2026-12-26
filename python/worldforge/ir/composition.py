@@ -24,7 +24,6 @@ from worldforge.ir.normalizer import (
     wall_host_span,
 )
 from worldforge.ir.palette_resolver import (
-    MAX_PROCESSING_LEVEL_DIFF,
     _resolve_visual_profile,
     validate_layer_group_mixing,
 )
@@ -1817,7 +1816,7 @@ def evaluate_building_facades(
                     code="FACADE_LAYER_MIXING_INCOMPATIBLE",
                     source_id=f"{building.source_id}.layer.{layer_key}",
                     message=(
-                        f"同一混色層 {layer_key!r} 内に異加工度または不適合ブロックが混在しています: {pair_desc}"
+                        f"同一混色層 {layer_key!r} 内に混合不適合ブロックが混在しています: {pair_desc}"
                     ),
                 )
             )
@@ -2315,8 +2314,8 @@ def _evaluate_whole_building_uniformity(
                     code="UNIFORMITY_PROCESSING_MISMATCH",
                     source_id=building.source_id,
                     message=(
-                        f"部位/階別混色層 {', '.join(incompat_roles)} に processing_level 不整合"
-                        f"（許容差 {MAX_PROCESSING_LEVEL_DIFF:.2f} 超過等）が検出されました。"
+                        f"部位/階別混色層 {', '.join(incompat_roles)} に混合不整合"
+                        "（材質・明度・色度・仕上げ差超過等）が検出されました。"
                     ),
                 )
             )

@@ -1009,7 +1009,7 @@ def test_negative_fixture_1_boxy_tofu_detected() -> None:
 
 
 def test_negative_fixture_2_chaotic_palette_and_processing_mismatch() -> None:
-    """陰性 2: 異加工度混色＋高彩度・異テーマ乱雑パレットで低統一感スコア・混色違反を検出する。"""
+    """陰性 2: 混合不適合（明度差超過）混色＋高彩度・異テーマ乱雑パレットで低統一感スコア・混色違反を検出する。"""
     chaotic_ir: dict[str, Any] = {
         "irVersion": AUTHORING_IR_VERSION,
         "style": "medieval_cottage",
@@ -1037,8 +1037,8 @@ def test_negative_fixture_2_chaotic_palette_and_processing_mismatch() -> None:
                     "target_blocks": ["minecraft:stone_bricks"],
                     "base_layers": [
                         ["minecraft:stone_bricks", 0.34],
+                        ["minecraft:deepslate_bricks", 0.33],
                         ["minecraft:cobblestone", 0.33],
-                        ["minecraft:andesite", 0.33],
                     ],
                 }
             ],
