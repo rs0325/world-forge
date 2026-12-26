@@ -1,9 +1,10 @@
 /* mc-blueprint-viewer (MIT) より移植。 */
 import { describe, expect, it, vi } from 'vitest'
-import { BufferGeometry, Float32BufferAttribute, ShaderLib } from 'three'
+import { Box3, BufferGeometry, Float32BufferAttribute, Scene, ShaderLib, Uint32BufferAttribute, Vector3 } from 'three'
+import type { WebGLRenderer } from 'three'
 import { propagateLight } from '../src/light/propagation'
 import { lightVertices } from '../src/light/vertices'
-import { lightMap, shadowResolution, sunAt } from '../src/light/environment'
+import { createLighting, lightMap, shadowResolution, skyGradientTexture, sunAt } from '../src/light/environment'
 import { loadLight } from '../src/light/load'
 import { lightMaterial } from '../src/light/material'
 import { BlockAccess, buildChunk } from '../src/mesh/chunk'
@@ -87,6 +88,51 @@ describe('頂点のスムースライティングとAO', () => {
     lightVertices(top, volume, { minY: 0, maxY: 2 })
     expect(top.getAttribute('light').getX(0)).toBe(15)
   })
+  it('非遮蔽 ambientLight は遮蔽セルを正面セルの光へフォールバックし、接地二重減衰を防ぐ', () => {
+    const volume = propagateLight(input([3, 3, 3], [[0, 1, 1, 1], [1, 1, 0, 1], [0, 1, 0, 1]]))
+    const geometry = vertex([1, 1, 1])
+    lightVertices(geometry, volume, { minY: 0, maxY: 2 })
+    // 既存 light.x は 15/4 のまま互換維持
+    expect(geometry.getAttribute('light').getX(0)).toBeCloseTo(15 / 4)
+    // ambientLight.x は遮蔽された3近傍を正面セル (1,1,1)=15 へフォールバックするため 15
+    expect(geometry.getAttribute('ambientLight').getX(0)).toBeCloseTo(15)
+    // シーン外周の水平方向（z = -1 等）は屋外の空光 15 として扱う
+    const outerWall = vertex([0.5, 0.5, 0], [0, 0, 0], [0, 0, -1])
+    lightVertices(outerWall, propagateLight(input([1, 1, 1], [[0, 0, 0, 1]])), { minY: 0, maxY: 0 })
+    expect(outerWall.getAttribute('ambientLight').getX(0)).toBe(15)
+  })
+  it('slice.box の X 境界外ブロックは AO と ambientLight を遮蔽しない', () => {
+    // x=0 側に不透明壁を置くが、slice.box で x>=1 のみ残すと AO は遮蔽されない
+    const volume = propagateLight(input([3, 3, 3], [[0, 1, 1, 1]]))
+    const geometry = vertex([1, 1, 1])
+    lightVertices(geometry, volume, { minY: 0, maxY: 2 })
+    expect(geometry.getAttribute('light').getZ(0)).toBeCloseTo(0.8)
+    const clippedBox = new Box3(new Vector3(1, 0, 0), new Vector3(2, 2, 2))
+    lightVertices(geometry, volume, { minY: 0, maxY: 2, box: clippedBox })
+    expect(geometry.getAttribute('light').getZ(0)).toBe(1)
+    // x=0 は clip 外で非遮蔽扱いのため、volume.sky[0,1,1]=0 がそのまま補間に使われる（遮蔽フォールバックされない）
+    expect(geometry.getAttribute('ambientLight').getX(0)).toBeCloseTo(15 * 0.75)
+  })
+  it('AO 対角分割は s0+s2 < s1+s3 のときに (v+1, v+3) へフリップする', () => {
+    // 1x1x1 のブロック上面 (y=1) の 4 頂点。v0=(1,1,1) の外側に遮蔽物を置いて v0 のみ AO を下げる
+    const volume = propagateLight(input([3, 3, 3], [[0, 1, 0, 1]]))
+    const geometry = new BufferGeometry()
+    const positions = [
+      1, 1, 1, // v0: corner (0,1,0) が遮蔽され ao=0.8
+      1, 1, 2, // v1: ao=1.0
+      2, 1, 2, // v2: ao=1.0
+      2, 1, 1, // v3: ao=1.0
+    ]
+    geometry.setAttribute('position', new Float32BufferAttribute(positions, 3))
+    geometry.setAttribute('normal', new Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], 3))
+    geometry.setAttribute('blockPosition', new Float32BufferAttribute([1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1], 3))
+    geometry.setAttribute('light', new Float32BufferAttribute([15, 0, 1, 15, 0, 1, 15, 0, 1, 15, 0, 1], 3))
+    geometry.setAttribute('ambientLight', new Float32BufferAttribute([15, 0, 15, 0, 15, 0, 15, 0], 2))
+    geometry.setIndex(new Uint32BufferAttribute([0, 1, 2, 0, 2, 3], 1))
+    lightVertices(geometry, volume, { minY: 0, maxY: 2 })
+    // s0+s2 < s1+s3 なので対角線が (1, 3) へフリップされる
+    expect(Array.from(geometry.getIndex()!.array)).toEqual([0, 1, 3, 1, 2, 3])
+  })
 })
 
 describe('時刻・明るさ・プレビュー設定', () => {
@@ -132,8 +178,41 @@ describe('時刻・明るさ・プレビュー設定', () => {
     const material = lightMaterial({}, lightMap(0.5, 1, true))
     material.onBeforeCompile(shader as Parameters<typeof material.onBeforeCompile>[0], {} as Parameters<typeof material.onBeforeCompile>[1])
     expect(shader.vertexShader).toContain('vVoxelLight = light;')
+    expect(shader.vertexShader).toContain('vVoxelLight.xy = ambientLight;')
+    expect(shader.fragmentShader).toContain('toSrgb(')
+    expect(shader.fragmentShader).toContain('toLinear(')
     expect(shader.fragmentShader).toContain('getShadowMask()')
     expect(shader.fragmentShader).not.toContain('reflectedLight.directDiffuse +')
+    expect(material.customProgramCacheKey()).toBe('voxel-light-v2')
+  })
+  it('昼のライトマップは sky=15 で白基準、夜は従来の青み係数を維持する', () => {
+    const day = lightMap(0.5, 1, true).image.data!
+    const night = lightMap(1, 0, true).image.data!
+    const idx = 15 * 4
+    expect(day[idx]).toBe(day[idx + 1])
+    expect(day[idx + 1]).toBe(day[idx + 2])
+    expect(night[idx]).toBeLessThan(night[idx + 2])
+  })
+  it('空グラデーションテクスチャを設定し、createLighting.dispose で解放する', () => {
+    expect(sunAt(6000).sky.getHex()).toBe(0x78a7ff)
+    const { texture } = skyGradientTexture(sunAt(6000).sky, 1)
+    expect(texture.image.width).toBe(1)
+    expect(texture.image.height).toBe(64)
+    texture.dispose()
+
+    const world = new Scene()
+    const renderer = { shadowMap: { enabled: false, type: 0 } } as unknown as WebGLRenderer
+    const doc = {
+      size: [8, 8, 8],
+      preview: { shadows: false, quality: 'low', timeOfDay: 6000, brightness: 1, blockLight: true },
+    } as unknown as SceneDocument
+    const lighting = createLighting(world, renderer, doc)
+    const bg = world.background as { dispose: () => void }
+    const bgDispose = vi.spyOn(bg, 'dispose')
+    expect(world.userData.fogColor).toBeDefined()
+    lighting.dispose()
+    expect(bgDispose).toHaveBeenCalledOnce()
+    expect(world.background).toBeNull()
   })
   it('共有AO uniformの切替を再コンパイルせず通常・特殊マテリアルへ反映できる', () => {
     const ao = { value: 1 }

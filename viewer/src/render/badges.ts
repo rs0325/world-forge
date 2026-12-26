@@ -3,9 +3,11 @@ import type { Camera, Vector3 } from 'three'
 export interface Marker { point: Vector3; text: string; color: string }
 
 /** 同じ位置の違反と生成元を上下に分けて表示する。 */
-export function drawBadges(canvas: HTMLCanvasElement, camera: Camera, markers: Marker[]) {
+export function drawBadges(canvas: HTMLCanvasElement, camera: Camera, markers: Marker[], pixelRatio = 1) {
   const ctx = canvas.getContext('2d')!
-  const { width, height } = canvas
+  const width = canvas.width / pixelRatio
+  const height = canvas.height / pixelRatio
+  ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0)
   ctx.clearRect(0, 0, width, height)
   ctx.font = 'bold 17px system-ui'
   ctx.textAlign = 'center'

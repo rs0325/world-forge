@@ -16,6 +16,7 @@ export function inSlice(slice: Slice, x: number, y: number, z: number) {
 }
 export type Shapes = (((at: Vec3) => ModelShape) | undefined)[]
 const opposite: Record<Side, Side> = { up: 'down', down: 'up', north: 'south', south: 'north', east: 'west', west: 'east' }
+const UV_SHRINK = 1e-4
 export const faceLimits = { low: 2_000_000, medium: 5_000_000, high: 10_000_000 }
 
 /** scene ローカル座標で検索する。省略チャンク・範囲外は空気 (palette 0) とする。 */
@@ -78,10 +79,15 @@ export function buildChunk(chunk: DecodedChunk, access: BlockAccess, shapes: Sha
         if (!buffers.has(tile.layer)) buffers.set(tile.layer, { position: [], normal: [], uv: [], color: [], blockPosition: [], index: [] })
         const out = buffers.get(tile.layer)!
         const start = out.position.length / 3
+        const cu = (face.uv[0][0] + face.uv[1][0] + face.uv[2][0] + face.uv[3][0]) * 0.25
+        const cv = (face.uv[0][1] + face.uv[1][1] + face.uv[2][1] + face.uv[3][1]) * 0.25
+        const uvScale = 1 - 2 * UV_SHRINK
         for (let v = 0; v < 4; v++) {
           out.position.push(...face.positions[v].map((p, i) => p + at[i]))
           out.normal.push(...face.normal)
-          out.uv.push(tile.u + face.uv[v][0] * tile.width, tile.v + face.uv[v][1] * tile.height)
+          const u = cu + (face.uv[v][0] - cu) * uvScale
+          const vv = cv + (face.uv[v][1] - cv) * uvScale
+          out.uv.push(tile.u + u * tile.width, tile.v + vv * tile.height)
           out.color.push(...(face.tint ? tints[id] : [1, 1, 1]))
           out.blockPosition.push(...at)
         }
@@ -98,6 +104,7 @@ export function buildChunk(chunk: DecodedChunk, access: BlockAccess, shapes: Sha
     }
     // sky / block / AO。#3 が計算後に書き換え、シェーダーへ接続する。
     geometry.setAttribute('light', new Float32BufferAttribute(Array(data.position.length / 3).fill([15, 0, 1]).flat(), 3))
+    geometry.setAttribute('ambientLight', new Float32BufferAttribute(Array(data.position.length / 3).fill([15, 0]).flat(), 2))
     geometry.setIndex(new Uint32BufferAttribute(data.index, 1))
     geometry.computeBoundingSphere()
     bytes += Object.values(geometry.attributes).reduce((sum, attr) => sum + attr.array.byteLength, 0) + geometry.index!.array.byteLength

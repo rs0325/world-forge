@@ -6,6 +6,7 @@ import { chooseWeighted, directions, loadModels, lockUV, modelFaces, selectModel
 import type { ModelShape } from '../src/mesh/models'
 import { BlockAccess, blockFromIntersection, buildChunk } from '../src/mesh/chunk'
 import { MeshWorld } from '../src/mesh/world'
+import { buildAtlasMipmaps } from '../src/mesh/atlas'
 import type { Atlas } from '../src/mesh/atlas'
 import type { LoadedScene, PaletteEntry, Vec3 } from '../src/scene/types'
 
@@ -182,5 +183,123 @@ describe('チャンクメッシュ・後続の境界', () => {
     expect((world.group.children[0].children[0] as Mesh).geometry.getAttribute('blockPosition').getX(0)).toBe(32)
     world.dispose()
     expect(world.stats.faces).toBe(0)
+  })
+
+  it('チャンクメッシュの UV を各 quad の中心側へ微小インセットする', () => {
+    const loaded = scene([1, 1, 1], [[0, 0, 0]])
+    const result = build(loaded)[0]
+    const uv = result.geometries.get('opaque')!.getAttribute('uv')
+    for (let i = 0; i < uv.count; i++) {
+      expect(uv.getX(i)).toBeGreaterThan(0)
+      expect(uv.getX(i)).toBeLessThan(1)
+      expect(uv.getY(i)).toBeGreaterThan(0)
+      expect(uv.getY(i)).toBeLessThan(1)
+      expect(Math.min(uv.getX(i), 1 - uv.getX(i))).toBeCloseTo(1e-4, 6)
+      expect(Math.min(uv.getY(i), 1 - uv.getY(i))).toBeCloseTo(1e-4, 6)
+    }
+    result.geometries.forEach(geometry => geometry.dispose())
+  })
+})
+
+describe('タイル独立ミップマップピラミッド', () => {
+  function solidTile(size: number, rgba: [number, number, number, number]) {
+    const data = new Uint8Array(size * size * 4)
+    for (let i = 0; i < size * size; i++) data.set(rgba, i * 4)
+    return data
+  }
+
+  it('隣接異色タイル間で Level 1..4 にブリーディングが起きず、各段にガターを保持する', () => {
+    const red = solidTile(16, [255, 0, 0, 255])
+    const blue = solidTile(16, [0, 0, 255, 255])
+    const built = buildAtlasMipmaps([
+      { id: 'minecraft:block/red', size: 16, data: red },
+      { id: 'minecraft:block/blue', size: 16, data: blue },
+    ], 4096)
+    expect(built.maxLevel).toBe(4)
+    expect(built.pad).toBe(16)
+    expect(built.mipmaps).toHaveLength(5)
+    expect(built.width % 16).toBe(0)
+    expect(built.height % 16).toBe(0)
+
+    const redTile = built.tiles.get('minecraft:block/red')!
+    const blueTile = built.tiles.get('minecraft:block/blue')!
+    const rx0 = Math.round(redTile.u * built.width)
+    const ry0 = Math.round(redTile.v * built.height)
+    const bx0 = Math.round(blueTile.u * built.width)
+    const by0 = Math.round(blueTile.v * built.height)
+
+    for (let level = 0; level <= built.maxLevel; level++) {
+      const mip = built.mipmaps[level]
+      const ts = 16 >> level
+      const tp = built.pad >> level
+      const rtx = rx0 >> level, rty = ry0 >> level
+      const btx = bx0 >> level, bty = by0 >> level
+      expect(tp).toBeGreaterThanOrEqual(1)
+      // 赤タイルの内部とガター外周すべてが純赤のままで青が混入しない
+      for (let py = rty - tp; py < rty + ts + tp; py++) {
+        for (let px = rtx - tp; px < rtx + ts + tp; px++) {
+          const offset = (py * mip.width + px) * 4
+          expect([mip.data[offset], mip.data[offset + 1], mip.data[offset + 2], mip.data[offset + 3]]).toEqual([255, 0, 0, 255])
+        }
+      }
+      // 青タイルの内部とガター外周すべてが純青のままで赤が混入しない
+      for (let py = bty - tp; py < bty + ts + tp; py++) {
+        for (let px = btx - tp; px < btx + ts + tp; px++) {
+          const offset = (py * mip.width + px) * 4
+          expect([mip.data[offset], mip.data[offset + 1], mip.data[offset + 2], mip.data[offset + 3]]).toEqual([0, 0, 255, 255])
+        }
+      }
+    }
+  })
+
+  it('cutout タイルで alpha=0 画素の黒滲みを防ぎ、gamma=2.2 でアルファを保持する', () => {
+    const data = new Uint8Array(16 * 16 * 4)
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const i = (y * 16 + x) * 4
+        const opaque = (x % 2 === 0) && (y % 2 === 0)
+        // 不透明画素は明るい緑、透明画素は黒(0,0,0,0)
+        data.set(opaque ? [64, 220, 64, 255] : [0, 0, 0, 0], i)
+      }
+    }
+    const built = buildAtlasMipmaps([{ id: 'minecraft:block/leaves', size: 16, data }], 4096)
+    const tile = built.tiles.get('minecraft:block/leaves')!
+    expect(tile.layer).toBe('cutout')
+    const x0 = Math.round(tile.u * built.width)
+    const y0 = Math.round(tile.v * built.height)
+    const mip1 = built.mipmaps[1]
+    const offset = ((y0 >> 1) * mip1.width + (x0 >> 1)) * 4
+    // alpha=0 の黒が混ざらず、不透明画素の緑がそのまま保たれる
+    expect([mip1.data[offset], mip1.data[offset + 1], mip1.data[offset + 2]]).toEqual([64, 220, 64])
+    // gamma=2.2 平均: (0.25)^(1/2.2) * 255 ≈ 136 (> 算術平均 64)
+    expect(mip1.data[offset + 3]).toBeGreaterThan(128)
+  })
+
+  it('24×24 の非 2 冪タイルは maxLevel=3 (3×3) へ制限し、右端・下端画素を欠落させない', () => {
+    const size = 24
+    const data = new Uint8Array(size * size * 4)
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4
+        const cornerBlock = x >= 16 && y >= 16
+        data.set(cornerBlock ? [255, 255, 0, 255] : [0, 0, 255, 255], i)
+      }
+    }
+    const built = buildAtlasMipmaps([{ id: 'minecraft:block/nonpow2', size, data }], 4096)
+    expect(built.maxLevel).toBe(3)
+    expect(built.pad).toBe(8)
+    expect(built.mipmaps).toHaveLength(4)
+    const tile = built.tiles.get('minecraft:block/nonpow2')!
+    const x0 = Math.round(tile.u * built.width)
+    const y0 = Math.round(tile.v * built.height)
+    const mip3 = built.mipmaps[3]
+    const tx = x0 >> 3
+    const ty = y0 >> 3
+    // 最終ミップ段 (3×3) の右下画素 (tx+2, ty+2) が純黄のまま欠落しない
+    const cornerOffset = ((ty + 2) * mip3.width + (tx + 2)) * 4
+    expect([mip3.data[cornerOffset], mip3.data[cornerOffset + 1], mip3.data[cornerOffset + 2], mip3.data[cornerOffset + 3]]).toEqual([255, 255, 0, 255])
+    // 左上画素 (tx, ty) は純青のまま
+    const topLeftOffset = (ty * mip3.width + tx) * 4
+    expect([mip3.data[topLeftOffset], mip3.data[topLeftOffset + 1], mip3.data[topLeftOffset + 2], mip3.data[topLeftOffset + 3]]).toEqual([0, 0, 255, 255])
   })
 })
