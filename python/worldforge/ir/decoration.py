@@ -2181,7 +2181,13 @@ def apply_building_density_shader_and_weather(
 
             if shader_to_apply is not None and eff_shader_mix > 0.0:
                 if eff_shader_mix >= 0.999:
-                    apply_material_shader(local_vol, shader_to_apply, seed=0, ground_height=ground_y)
+                    apply_material_shader(
+                        local_vol,
+                        shader_to_apply,
+                        seed=0,
+                        ground_height=ground_y,
+                        clearances=clearances,
+                    )
                     for pos in b_cells:
                         new_st = local_vol.get(pos)
                         if new_st is not None and new_st != volume.get(pos):
@@ -2199,7 +2205,13 @@ def apply_building_density_shader_and_weather(
                             shader_vol.set(
                                 pos, st, local_vol.attributes(pos), source_id=local_vol.source_id_at(pos)
                             )
-                    apply_material_shader(shader_vol, shader_to_apply, seed=0, ground_height=ground_y)
+                    apply_material_shader(
+                        shader_vol,
+                        shader_to_apply,
+                        seed=0,
+                        ground_height=ground_y,
+                        clearances=clearances,
+                    )
                     diff_positions = [pos for pos in b_cells if local_vol.get(pos) != shader_vol.get(pos)]
                     if diff_positions:
                         xs = np.array([p.x for p in diff_positions], dtype=np.float32)

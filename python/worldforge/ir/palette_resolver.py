@@ -897,6 +897,7 @@ class ResolvedSlot:
     family_variants: Mapping[str, str]
     mixing_report: LayerGroupMixingReport
     copper_oxidation_enabled: bool = False
+    texturing: TexturingParams | None = None
 
     @property
     def all_layer_blocks(self) -> tuple[str, ...]:
@@ -907,7 +908,7 @@ class ResolvedSlot:
         return tuple(seen)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "slot": self.slot,
             "primary": self.primary,
             "variations": list(self.variations),
@@ -916,6 +917,9 @@ class ResolvedSlot:
             "familyVariants": dict(self.family_variants),
             "mixingReport": self.mixing_report.to_dict(),
         }
+        if self.texturing is not None:
+            result["texturing"] = self.texturing.to_dict()
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1056,6 +1060,7 @@ class ResolvedPalette:
                     top_exposure_weight=top_w,
                     height_gradient_weight=height_w,
                     match_family_shapes=True,
+                    texturing=resolved_slot.texturing,
                 )
             )
 
@@ -1497,6 +1502,7 @@ class MaterialPaletteResolver:
                     family_variants=MappingProxyType(family_variants),
                     mixing_report=ox_report,
                     copper_oxidation_enabled=True,
+                    texturing=eff_texturing,
                 )
             single_report = validate_layer_group_mixing(
                 (primary,),
@@ -1514,6 +1520,7 @@ class MaterialPaletteResolver:
                 family_variants=MappingProxyType(family_variants),
                 mixing_report=single_report,
                 copper_oxidation_enabled=False,
+                texturing=eff_texturing,
             )
 
         # 1. 変化材質候補を BlockIndex.select() から収集（加工度横断の同系統候補も含める）
@@ -1727,6 +1734,7 @@ class MaterialPaletteResolver:
             top_layers=tuple(selected_top),
             family_variants=MappingProxyType(family_variants),
             mixing_report=mixing_report,
+            texturing=eff_texturing,
         )
 
     def _resolve_decor(

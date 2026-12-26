@@ -487,6 +487,7 @@ def _apply_stage4_shader_and_weather(
     volume: BlockVolume,
     normalized: NormalizedIR,
     physical_shapes: Mapping[str, BlockPhysicalShape],
+    clearances: Sequence[ClearanceReservation] = (),
 ) -> None:
     """Stage 4 マテリアルシェーダ・風化を絶対世界座標ベースで適用する。
 
@@ -521,6 +522,7 @@ def _apply_stage4_shader_and_weather(
             shader,
             seed=shader_seed,
             ground_height=ground_y,
+            clearances=clearances,
         )
 
     if normalized.weathering is not None:
@@ -868,7 +870,9 @@ def compile_authoring_ir(
                 )
 
     if _should_stage_run("props_weathering", resolved_stage):
-        _apply_stage4_shader_and_weather(volume, normalized, physical_shapes)
+        _apply_stage4_shader_and_weather(
+            volume, normalized, physical_shapes, clearances=clearances
+        )
         palette_shaders_by_building: dict[str, MaterialShader] = {}
         if normalized.material_shader is None:
             palette_resolver: MaterialPaletteResolver | None = None
