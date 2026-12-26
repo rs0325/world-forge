@@ -20,7 +20,10 @@ export class RenderPipeline {
     this.dispose()
     const cinematic = quality.shader === 'cinematic'
     this.renderer.toneMapping = cinematic ? ACESFilmicToneMapping : quality.shader === 'soft' ? LinearToneMapping : NoToneMapping
-    this.world.fog = cinematic ? new Fog((this.world.background as Color).clone(), this.extent * 2, this.extent * 6) : null
+    const fogColor = this.world.background instanceof Color
+      ? this.world.background.clone()
+      : (this.world.userData.fogColor as Color).clone()
+    this.world.fog = cinematic ? new Fog(fogColor, this.extent * 2, this.extent * 6) : null
     if (quality.shader === 'vanilla') return
     const composer = new EffectComposer(this.renderer)
     composer.addPass(new RenderPass(this.world, this.camera))

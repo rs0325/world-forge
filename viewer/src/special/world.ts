@@ -12,6 +12,7 @@ import type { LightVolume } from '../light/propagation'
 
 const water = 'minecraft:block/water_still'
 const lava = 'minecraft:block/lava_still'
+const UV_SHRINK = 1e-4
 const bedTexture = (color: string) => `minecraft:entity/bed/${color}`
 const fluidSides = ['up', 'north', 'south', 'west', 'east'] as const
 type FluidSide = typeof fluidSides[number]
@@ -26,14 +27,21 @@ const faces = [
 
 function geometry(quads: { at: Vec3; points: number[][]; tile: string; uv?: number[][]; color?: Vec3 }[], atlas: Atlas) {
   const positions: number[] = [], uvs: number[] = [], colors: number[] = [], owners: number[] = [], indices: number[] = []
+  const defaultUv = [[0, 0], [0, 1], [1, 1], [1, 0]]
+  const uvScale = 1 - 2 * UV_SHRINK
   for (const quad of quads) {
     const tile = atlas.tiles.get(quad.tile)
     if (!tile) continue
     const start = positions.length / 3
+    const quadUv = quad.uv ?? defaultUv
+    const cu = (quadUv[0][0] + quadUv[1][0] + quadUv[2][0] + quadUv[3][0]) * 0.25
+    const cv = (quadUv[0][1] + quadUv[1][1] + quadUv[2][1] + quadUv[3][1]) * 0.25
     quad.points.forEach((point, i) => {
       positions.push(...point.map((v, axis) => v + quad.at[axis]))
-      const uv = quad.uv?.[i] ?? [[0, 0], [0, 1], [1, 1], [1, 0]][i]
-      uvs.push(tile.u + uv[0] * tile.width, tile.v + uv[1] * tile.height)
+      const uv = quadUv[i]
+      const u = cu + (uv[0] - cu) * uvScale
+      const v = cv + (uv[1] - cv) * uvScale
+      uvs.push(tile.u + u * tile.width, tile.v + v * tile.height)
       colors.push(...(quad.color ?? [1, 1, 1]))
       owners.push(...quad.at)
     })
@@ -45,6 +53,7 @@ function geometry(quads: { at: Vec3; points: number[][]; tile: string; uv?: numb
   result.setAttribute('color', new Float32BufferAttribute(colors, 3))
   result.setAttribute('blockPosition', new Float32BufferAttribute(owners, 3))
   result.setAttribute('light', new Float32BufferAttribute(Array(positions.length / 3).fill([15, 0, 1]).flat(), 3))
+  result.setAttribute('ambientLight', new Float32BufferAttribute(Array(positions.length / 3).fill([15, 0]).flat(), 2))
   result.setIndex(indices)
   result.computeVertexNormals()
   return result
@@ -84,6 +93,7 @@ function boxGeometry(at: Vec3, owner: Vec3) {
   result.setAttribute('position', new Float32BufferAttribute(positions, 3))
   result.setAttribute('blockPosition', new Float32BufferAttribute(owners, 3))
   result.setAttribute('light', new Float32BufferAttribute(Array(positions.length / 3).fill([15, 0, 1]).flat(), 3))
+  result.setAttribute('ambientLight', new Float32BufferAttribute(Array(positions.length / 3).fill([15, 0]).flat(), 2))
   result.setIndex(indices)
   result.computeVertexNormals()
   return result

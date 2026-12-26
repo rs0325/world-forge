@@ -11,7 +11,9 @@ import math
 from collections.abc import Collection
 
 from worldforge.contracts.types import (
+    SHOT_PRESETS,
     OverlayRequest,
+    ShotPreset,
     ShotSpec,
     SuggestedCamera,
     ViolationItem,
@@ -114,7 +116,7 @@ def _collect_source_ids_in_bounds(
     return tuple(seen)
 
 
-def _build_violation_shot(item: ViolationItem) -> ShotSpec:
+def _build_violation_shot(item: ViolationItem, *, preset: ShotPreset = "vanilla") -> ShotSpec:
     camera = item.suggested_camera or _camera_from_direction(
         item.bounds,
         (0.7, 0.35, 0.7),
@@ -125,7 +127,7 @@ def _build_violation_shot(item: ViolationItem) -> ShotSpec:
     return ShotSpec(
         shot_id=f"roi_{item.violation_id}",
         kind="violation_closeup",
-        preset="inspection_edge",
+        preset=preset,
         camera=camera,
         clip_box=camera.clip_box,
         overlays=OverlayRequest(
@@ -141,6 +143,8 @@ def _build_standard_shot(
     shot_id: str,
     volume_bounds: AABB,
     report: ViolationReport,
+    *,
+    preset: ShotPreset = "vanilla",
 ) -> ShotSpec:
     mid_z = (volume_bounds.min.z + volume_bounds.max.z) // 2
     floor1_max_y = min(volume_bounds.max.y, volume_bounds.min.y + 2)
@@ -152,7 +156,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="orbit",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (0.7, 0.45, 0.7)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -164,7 +168,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="orbit",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (-0.7, 0.45, -0.7)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -176,7 +180,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="elevation",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (0.0, 0.15, 1.0)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -188,7 +192,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="elevation",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (0.0, 0.15, -1.0)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -199,7 +203,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="elevation",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (1.0, 0.15, 0.0)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -210,7 +214,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="elevation",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (-1.0, 0.15, 0.0)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -221,7 +225,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="eave_upward",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(volume_bounds, (0.65, -0.35, 0.65)),
             overlays=OverlayRequest(
                 show_violation_badges=True,
@@ -236,7 +240,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="section",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(clip, (0.0, 0.15, 1.0), clip_box=clip),
             clip_box=clip,
             overlays=OverlayRequest(
@@ -253,7 +257,7 @@ def _build_standard_shot(
         return ShotSpec(
             shot_id=shot_id,
             kind="top",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(clip, (0.0, 1.0, 0.01), clip_box=clip),
             clip_box=clip,
             overlays=OverlayRequest(
@@ -274,6 +278,7 @@ def plan_inspection_shots(
     delivered_shot_ids: Collection[str] = (),
     max_shots: int = MAX_STAGE_SHOTS,
     stage: str | None = None,
+    preset: ShotPreset = "vanilla",
 ) -> tuple[ShotSpec, ...]:
     """ROI 優先または Stage 確定差分の検査ショット列を決定論的に計画する。
 
@@ -284,6 +289,8 @@ def plan_inspection_shots(
     """
     if type(max_shots) is not int or max_shots < 1 or max_shots > MAX_STAGE_SHOTS:
         raise WorldForgeError(f"max_shots は 1..{MAX_STAGE_SHOTS} の整数である必要があります: {max_shots!r}")
+    if preset not in SHOT_PRESETS:
+        raise WorldForgeError(f"未対応の preset です: {preset!r}")
 
     volume_bounds = volume.bounds()
     if volume_bounds is None:
@@ -303,7 +310,7 @@ def plan_inspection_shots(
 
     if stage_lock:
         for shot_id in required_stage_shot_ids(stage):
-            _try_add(_build_standard_shot(shot_id, volume_bounds, report), max_shots)
+            _try_add(_build_standard_shot(shot_id, volume_bounds, report, preset=preset), max_shots)
         return tuple(planned)
 
     roi_limit = min(max_shots, MAX_ROI_SHOTS)
@@ -313,14 +320,14 @@ def plan_inspection_shots(
         key=lambda item: (_SEVERITY_RANK.get(item.severity, 9), item.badge, item.violation_id),
     )
     for item in ordered_violations:
-        _try_add(_build_violation_shot(item), roi_limit)
+        _try_add(_build_violation_shot(item, preset=preset), roi_limit)
 
     if changed_bounds is not None:
         changed_sources = _collect_source_ids_in_bounds(volume, changed_bounds)
         changed_spec = ShotSpec(
             shot_id="roi_changed_bounds",
             kind="orbit",
-            preset="inspection_edge",
+            preset=preset,
             camera=_camera_from_direction(
                 changed_bounds,
                 (0.7, 0.35, 0.7),
@@ -336,6 +343,6 @@ def plan_inspection_shots(
         _try_add(changed_spec, roi_limit)
 
     if not planned and not ordered_violations and changed_bounds is None:
-        _try_add(_build_standard_shot("orbit_south_east", volume_bounds, report), roi_limit)
+        _try_add(_build_standard_shot("orbit_south_east", volume_bounds, report, preset=preset), roi_limit)
 
     return tuple(planned)

@@ -1,6 +1,7 @@
 """mc-blueprint/src/mcblueprint/render.py (MIT) の隔離撮影方式を移植。"""
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -9,6 +10,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 from worldforge.contracts.types import (
+    SHOT_PRESETS,
+    ShotPreset,
     ShotSpec as ContractShotSpec,
     ViolationItem,
     ViolationReport,
@@ -77,6 +80,9 @@ class ShotSpec:
     clip_box: Bounds | AABB | None = None
     violations: list[dict | ViolationItem] = field(default_factory=list)
     label_source_ids: list[str] | None = None
+    preset: ShotPreset | None = None
+    fov: float | None = None
+    camera: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
 
 
 def shot_from_contract(
@@ -114,6 +120,7 @@ def shot_from_contract(
         clip_box=_normalize_bounds(clip),
         violations=violations,
         label_source_ids=label_source_ids,
+        preset=spec.preset,
     )
 
 
@@ -142,9 +149,19 @@ def _synthetic(route, path: str) -> None:
         route.fulfill(status=404)
 
 
+def _validate_fov(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} は有限の実数である必要があります: {value!r}")
+    fov_f = float(value)
+    if not math.isfinite(fov_f) or not (0.0 < fov_f < 179.0):
+        raise ValueError(f"{name} は 0 < fov < 179 の範囲で指定してください: {value!r}")
+    return fov_f
+
+
 def render_shots(
     scene: bytes, shots: list[ShotSpec], output: Path, *,
     assets: Path | None = None, synthetic: bool = False, width: int = 960, height: int = 720,
+    preset: ShotPreset = "vanilla", fov: float = 50.0, device_scale_factor: int = 1,
 ) -> list[dict]:
     """export_scene の結果を撮影し、各 shot_id の PNG と JSON を保存して凡例を順に返す。
 
@@ -155,6 +172,16 @@ def render_shots(
 
     if not synthetic and assets is None:
         raise ValueError("アセットの展開先を指定してください")
+    if preset not in SHOT_PRESETS:
+        raise ValueError(f"未対応の preset です: {preset!r}")
+    base_fov = _validate_fov(fov, "fov")
+    if type(device_scale_factor) is not int or device_scale_factor not in (1, 2):
+        raise ValueError(f"device_scale_factor は 1 または 2 を指定してください: {device_scale_factor!r}")
+    for shot in shots:
+        if shot.preset is not None and shot.preset not in SHOT_PRESETS:
+            raise ValueError(f"未対応の shot.preset です ({shot.shot_id}): {shot.preset!r}")
+        if shot.fov is not None:
+            _validate_fov(shot.fov, f"shot.fov ({shot.shot_id})")
     if not (_DIST / "index.html").is_file():
         raise FileNotFoundError("先に viewer で npm run build を実行してください")
     ids = [shot.shot_id for shot in shots]
@@ -188,11 +215,13 @@ def render_shots(
         else:
             route.fulfill(path=file)
 
+    initial_preset = shots[0].preset if shots and shots[0].preset is not None else preset
     legends = []
     with lock_paths(output), TemporaryDirectory(prefix="wf-shot-") as profile, sync_playwright() as pw:
         output.mkdir(parents=True, exist_ok=True)
         context = pw.chromium.launch_persistent_context(
             profile, headless=True, viewport={"width": width, "height": height},
+            device_scale_factor=device_scale_factor,
             args=["--enable-unsafe-swiftshader"], service_workers="block",
         )
         try:
@@ -201,18 +230,28 @@ def render_shots(
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-            page.goto(f"{_ORIGIN}/?still=front&preset=inspection_edge")
+            page.goto(f"{_ORIGIN}/?still=front&preset={initial_preset}")
             page.wait_for_function("window.viewer?.ready || document.querySelector('#status').role === 'alert'")
             if not page.evaluate("window.viewer?.ready"):
                 raise RuntimeError(page.locator("#status").inner_text())
             for shot in shots:
+                target_preset = shot.preset if shot.preset is not None else preset
+                target_fov = float(shot.fov) if shot.fov is not None else base_fov
+                target_camera = (
+                    [[float(v) for v in shot.camera[0]], [float(v) for v in shot.camera[1]]]
+                    if shot.camera is not None else None
+                )
                 legend = page.evaluate("""async s => {
                     const v = window.viewer
+                    if (v.quality.shader !== s.preset) await v.setPreset(s.preset)
                     await v.setClipBox(s.clipBox)
-                    await v.frameBounds(s.bounds, {view: s.view})
+                    await v.frameBounds(s.bounds, {view: s.view, fov: s.fov, camera: s.camera})
                     await v.setOverlays(s.overlay)
                     return v.getOverlayLegend()
                 }""", {
+                    "preset": target_preset,
+                    "fov": target_fov,
+                    "camera": target_camera,
                     "clipBox": _normalize_bounds(shot.clip_box),
                     "bounds": _normalize_bounds(shot.bounds),
                     "view": shot.view,
@@ -225,7 +264,15 @@ def render_shots(
                 })
                 if legend["pendingChunkCount"] or errors:
                     raise RuntimeError(f"描画未完了: {shot.shot_id}, 残り {legend['pendingChunkCount']} 件 {errors}")
-                page.screenshot(path=output / f"{shot.shot_id}.png")
+                png_path = output / f"{shot.shot_id}.png"
+                if device_scale_factor == 2:
+                    from PIL import Image
+
+                    raw_png = page.screenshot()
+                    with Image.open(BytesIO(raw_png)) as img:
+                        img.resize((width, height), Image.Resampling.BOX).save(png_path, format="PNG")
+                else:
+                    page.screenshot(path=png_path)
                 (output / f"{shot.shot_id}.json").write_text(
                     json.dumps(legend, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                 )

@@ -125,7 +125,7 @@ def export_scene(volume: BlockVolume) -> bytes:
         engine=dict(version=__version__, commit="unknown"),
         source=dict(kind="blueprint", path="BlockVolume", sha256=digest),
         blockEntities=[], environment=dict(biome="minecraft:plains", tints=_TINTS),
-        preview=dict(enabled=True, shader="inspection_edge", shadows=False,
+        preview=dict(enabled=True, shader="vanilla", shadows=False,
                      brightness=1, timeOfDay=6000, blockLight=True, quality="high"),
     )
     return gzip.compress(json.dumps(data, separators=(",", ":")).encode(), mtime=0)

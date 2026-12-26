@@ -113,7 +113,7 @@ try {
     unsupported.hidden = specials.unsupportedEntities.length === 0
     unsupported.textContent = unsupported.hidden ? '' : `簡易表示のブロックエンティティ: ${specials.unsupportedEntities.join('、')}`
     pipeline.render()
-    drawBadges(badges, camera, overlays.markers)
+    drawBadges(badges, camera, overlays.markers, renderer.getPixelRatio())
     ready = true
     status.setAttribute('role', 'status')
     const stats = meshes.stats
@@ -156,13 +156,16 @@ try {
   floor.addEventListener('change', () => { void refresh().catch(fail) })
   const resize = () => {
     const width = viewport.clientWidth, height = viewport.clientHeight
+    const pixelRatio = renderer.getPixelRatio()
     const current = renderer.getSize(new Vector2())
     camera.aspect = width / height
     camera.updateProjectionMatrix()
-    if (current.x === width && current.y === height) return
+    const badgeWidth = Math.round(width * pixelRatio)
+    const badgeHeight = Math.round(height * pixelRatio)
+    if (current.x === width && current.y === height && badges.width === badgeWidth && badges.height === badgeHeight) return
     renderer.setSize(width, height)
-    badges.width = width
-    badges.height = height
+    badges.width = badgeWidth
+    badges.height = badgeHeight
     pipeline.setSize(width, height)
   }
   new ResizeObserver(resize).observe(viewport)
@@ -193,7 +196,7 @@ try {
     lastFrame = ready && !document.hidden ? now : undefined
     try {
       pipeline.render()
-      if (overlays.markers.length) drawBadges(badges, camera, overlays.markers)
+      if (overlays.markers.length) drawBadges(badges, camera, overlays.markers, renderer.getPixelRatio())
     } catch (error) { renderer.setAnimationLoop(null); fail(error) }
   })
   Object.assign(window, { viewer: { loaded, meshes, specials, camera, controls, renderer, light,
@@ -206,12 +209,41 @@ try {
       updateOverlays()
       await renderFrame()
     },
-    async frameBounds(bounds: Bounds | null, { view = 'north' }: { view?: View } = {}) {
+    async frameBounds(
+      bounds: Bounds | null,
+      { view = 'north', fov, camera: cam }: {
+        view?: View
+        fov?: number
+        camera?: [[number, number, number], [number, number, number]]
+      } = {},
+    ) {
       region = (clip ?? full).clone()
       if (bounds) region.intersect(localBox(bounds, scene.origin))
       cells = inspectCells(loaded, region)
+      if (fov !== undefined) {
+        camera.fov = fov
+        camera.updateProjectionMatrix()
+      }
       resize()
-      frameBounds(camera, controls.target, cells.occupied, view)
+      if (cam) {
+        const [pos, tgt] = cam
+        camera.up.set(0, 1, 0)
+        camera.position.set(pos[0] - scene.origin[0], pos[1] - scene.origin[1], pos[2] - scene.origin[2])
+        controls.target.set(tgt[0] - scene.origin[0], tgt[1] - scene.origin[1], tgt[2] - scene.origin[2])
+        camera.lookAt(controls.target)
+        const boundsBox = cells.occupied.isEmpty() ? full : cells.occupied
+        const boxCenter = boundsBox.getCenter(new Vector3())
+        const radius = boundsBox.getSize(new Vector3()).length() / 2
+        camera.far = Math.max(
+          camera.far,
+          camera.position.distanceTo(boxCenter) + radius * 2 + 16,
+          camera.position.distanceTo(controls.target) + radius * 2 + 16,
+        )
+        camera.updateProjectionMatrix()
+        camera.updateMatrixWorld()
+      } else {
+        frameBounds(camera, controls.target, cells.occupied, view)
+      }
       updateOverlays()
       await renderFrame()
     },
