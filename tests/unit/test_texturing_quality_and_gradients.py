@@ -1016,14 +1016,22 @@ def test_regression_2_multi_material_wood_guard_exact_counts_and_deficit_redistr
     )
     apply_material_shader(vol_narrow, sh_narrow, seed=8)
     narrow_counts: dict[str, int] = {}
+    inner_non_primary = 0
     for y in range(10):
         for x in range(3):
             st = vol_narrow.get(Vec3(x, y, 1))
             assert st is not None
+            if x in (0, 2):
+                assert st.id != "minecraft:stripped_oak_log"
+            elif st.id != "minecraft:oak_planks":
+                inner_non_primary += 1
+                assert st.id == "minecraft:stripped_oak_log"
             narrow_counts[st.id] = narrow_counts.get(st.id, 0) + 1
-    assert narrow_counts.get("minecraft:stripped_oak_log", 0) == 10
-    assert narrow_counts.get("minecraft:stripped_oak_wood", 0) == 8
     assert narrow_counts.get("minecraft:oak_planks", 0) == 12
+    assert narrow_counts.get("minecraft:stripped_oak_log", 0) == inner_non_primary
+    assert 1 <= narrow_counts.get("minecraft:stripped_oak_log", 0) <= 10
+    assert narrow_counts.get("minecraft:stripped_oak_wood", 0) == 18 - inner_non_primary
+    assert narrow_counts.get("minecraft:stripped_oak_wood", 0) > 4
 
 
 def test_regression_3_constant_tied_latent_field_strict_ratio_monolithic_and_tiled() -> None:

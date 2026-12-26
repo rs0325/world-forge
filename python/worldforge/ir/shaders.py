@@ -69,6 +69,20 @@ def normalize_block_id(block_id: str) -> str:
     return f"minecraft:{block_id}"
 
 
+def canonical_side_appearance_id(block_id: str) -> str:
+    """同一側面外観を持つ 6 面木材を対応する log/stem ID へ正規化する。
+
+    ``(stripped_)X_wood -> (stripped_)X_log``, ``(stripped_)X_hyphae -> (stripped_)X_stem``。
+    """
+    norm = normalize_block_id(block_id)
+    ns, _, path = norm.partition(":")
+    if path.endswith("_wood"):
+        return f"{ns}:{path[:-5]}_log"
+    if path.endswith("_hyphae"):
+        return f"{ns}:{path[:-7]}_stem"
+    return norm
+
+
 def resolve_block_shape(
     block_id: str,
     *,
@@ -266,8 +280,8 @@ def _compute_texturing_potential_field(
     clearances: Sequence[ClearanceReservation],
     exposure: np.ndarray | None,
     water_distances: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """分散↔クラスタ連続潜在場と勾配ポテンシャルを合成し ``(phi_tie, u_noise)`` を返す。"""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """2 段階割当て用の第 1 潜在場 ``(phi_tie, u_tie_1)`` と第 2 場 ``(upsilon_tie, u_tie_2)`` を返す。"""
     core_size = core.size
     wy_i = (np.arange(core_size.y, dtype=np.int64) + int(core.min.y))[:, None, None]
     wz_i = (np.arange(core_size.z, dtype=np.int64) + int(core.min.z))[None, :, None]
@@ -279,8 +293,9 @@ def _compute_texturing_potential_field(
 
     rule_seed = int(seed) + rule_idx * 97
     c = float(tex.cluster_strength)
+    denom = math.hypot(c, 1.0 - c)
 
-    # 低周波クラスタ場 Z_low(x)
+    # 第 1 場: 低周波クラスタ場 Z_low(x) + 高周波分散場 Z_high(x)
     if c > 0.0:
         z_low = (
             fbm_3d(
@@ -296,7 +311,6 @@ def _compute_texturing_potential_field(
     else:
         z_low = np.zeros((core_size.y, core_size.z, core_size.x), dtype=np.float64)
 
-    # 高周波分散場 Z_high(x)（世界座標決定論ハッシュから Box-Muller で標準正規化）
     u1 = np.clip(
         hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0xA1B2C3),
         np.float32(1e-7),
@@ -305,10 +319,39 @@ def _compute_texturing_potential_field(
     u2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0xD4E5F6).astype(np.float64)
     z_high = np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * math.pi * u2)
 
-    denom = math.hypot(c, 1.0 - c)
     z_noise = (c * z_low + (1.0 - c) * z_high) / denom
     u_noise = 0.5 * (1.0 + erf(z_noise / math.sqrt(2.0)))
     u_noise = np.clip(u_noise, 0.0, np.nextafter(1.0, 0.0))
+
+    # 第 2 場: 独立シード (rule_seed + 0x9E37)・独立ハッシュ塩・波長 max(6.0, 1.4 * cluster_size)
+    psi_seed = rule_seed + 0x9E37
+    psi_wavelength = max(6.0, 1.4 * float(tex.cluster_size))
+    if c > 0.0:
+        z_low_2 = (
+            fbm_3d(
+                xs,
+                ys,
+                zs,
+                seed=psi_seed,
+                octaves=2,
+                wavelength=psi_wavelength,
+            )
+            / np.float32(_FBM_3D_SIGMA)
+        ).astype(np.float64)
+    else:
+        z_low_2 = np.zeros((core_size.y, core_size.z, core_size.x), dtype=np.float64)
+
+    u1_2 = np.clip(
+        hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x3C4D5E),
+        np.float32(1e-7),
+        np.float32(1.0),
+    ).astype(np.float64)
+    u2_2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x6F7081).astype(np.float64)
+    z_high_2 = np.sqrt(-2.0 * np.log(u1_2)) * np.cos(2.0 * math.pi * u2_2)
+
+    z_noise_2 = (c * z_low_2 + (1.0 - c) * z_high_2) / denom
+    psi = 0.5 * (1.0 + erf(z_noise_2 / math.sqrt(2.0)))
+    psi = np.clip(psi, 0.0, np.nextafter(1.0, 0.0))
 
     g_s = float(tex.gradient_strength)
     if g_s > 0.0:
@@ -327,17 +370,131 @@ def _compute_texturing_potential_field(
             water_distances=water_distances,
         ).astype(np.float64)
         phi = (1.0 - g_s) * u_noise + g_s * g_field
+        g_s2 = g_s * g_s
+        upsilon = (1.0 - g_s2) * psi + g_s2 * g_field
     else:
         phi = u_noise
+        upsilon = psi
 
-    # 独立した世界座標決定論ハッシュによる厳密全順序タイブレーク場（c=1, cluster_size=1 等の定数場でも分離）
-    u_tie = hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0x71EBA4).astype(np.float64)
-    phi_tie = (1.0 - 1e-6) * phi + 1e-6 * u_tie
-    return phi_tie, u_tie
+    # 独立した世界座標決定論ハッシュによる厳密全順序タイブレーク場
+    u_tie_1 = hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0x71EBA4).astype(np.float64)
+    phi_tie = (1.0 - 1e-6) * phi + 1e-6 * u_tie_1
+    u_tie_2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x82FCB5).astype(np.float64)
+    upsilon_tie = (1.0 - 1e-6) * upsilon + 1e-6 * u_tie_2
+    return phi_tie, u_tie_1, upsilon_tie, u_tie_2
 
 
 _OrderKey = tuple[float, float, int, int, int]
 _RuleMaterialCutoffs = tuple[tuple[str, _OrderKey], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TwoStageRuleCutoffs:
+    """2 段階割当ての共有しきい値（RegionTile ビット完全一致再生用）。"""
+
+    non_primary_min_phi_key: _OrderKey
+    var_psi_cutoffs: _RuleMaterialCutoffs
+
+
+_DEG_TIER_BY_KIND: Mapping[str, float] = {
+    "none": 0.0,
+    "cracked": 0.30,
+    "chipped": 0.30,
+    "damaged": 0.30,
+    "weathered": 0.55,
+    "aged": 0.55,
+    "exposed": 0.55,
+    "mossy": 0.78,
+    "oxidized": 1.00,
+    "rusted": 1.00,
+}
+
+
+def _deg_tier(block_id: str, profile: Any | None = None) -> float:
+    """``degradation_kind`` および明示接頭辞から風化段階ティアを確定定義する。
+
+    26.4.1 では ``cracked`` と ``mossy`` が共に ``degradation_level=0.6`` のため、
+    生 ``degradation_level`` ではなく種別・接頭辞で ``none < cracked < weathered < mossy < oxidized`` を保証する。
+    """
+    path = normalize_block_id(block_id).partition(":")[2].removeprefix("waxed_")
+    if path.startswith(("oxidized_", "rusted_")):
+        return 1.00
+    if path.startswith("mossy_"):
+        return 0.78
+    if path.startswith(("weathered_", "aged_", "exposed_")):
+        return 0.55
+    if path.startswith(("cracked_", "chipped_", "damaged_")):
+        return 0.30
+    if profile is not None:
+        return float(_DEG_TIER_BY_KIND.get(str(profile.degradation_kind), 0.0))
+    return 0.0
+
+
+def _variation_tier_and_visual_distance(
+    primary_id: str,
+    variation_id: str,
+    *,
+    block_index: BlockIndex | None = None,
+) -> tuple[float, float]:
+    """変化材の風化段階ティア ``deg_tier`` と正規化視覚距離 ``visual_term ∈ [0, 1]`` を返す。"""
+    from worldforge.ir.palette_resolver import compute_information_scalar, resolve_visual_profile
+
+    idx = default_block_index() if block_index is None else block_index
+    p_prim = resolve_visual_profile(primary_id, idx)
+    p_var = resolve_visual_profile(variation_id, idx)
+    tier = _deg_tier(variation_id, p_var)
+    if p_prim is None or p_var is None:
+        return tier, 0.0
+
+    if p_prim.side_oklab is not None and p_var.side_oklab is not None:
+        de = math.sqrt(
+            (p_prim.side_oklab[0] - p_var.side_oklab[0]) ** 2
+            + (p_prim.side_oklab[1] - p_var.side_oklab[1]) ** 2
+            + (p_prim.side_oklab[2] - p_var.side_oklab[2]) ** 2
+        )
+    else:
+        de = 0.0
+    di = abs(compute_information_scalar(p_var) - compute_information_scalar(p_prim))
+    drough = abs(p_var.surface_roughness - p_prim.surface_roughness)
+    dproc = abs(p_var.processing_level - p_prim.processing_level)
+    visual_term = max(0.0, min(1.0, 1.8 * de + 0.45 * di + 0.25 * drough + 0.20 * dproc))
+    return tier, visual_term
+
+
+def _variation_severity(
+    primary_id: str,
+    variation_id: str,
+    *,
+    block_index: BlockIndex | None = None,
+) -> float:
+    """変化材の風化度・視覚差に基づくスカラー強度 ``severity(v)`` を算出する。"""
+    tier, visual_term = _variation_tier_and_visual_distance(
+        primary_id, variation_id, block_index=block_index
+    )
+    return 0.55 * tier + 0.45 * visual_term
+
+
+def _stage2_priority_key(
+    primary_id: str,
+    variation_id: str,
+    var_index: int,
+    *,
+    gradient_enabled: bool,
+    block_index: BlockIndex | None = None,
+) -> tuple[float, float, float]:
+    """一括・共有しきい値・単一パス共通の Stage 2 優先順ソートキー（小さいほど高優先＝シード近傍）。
+
+    - 第 1 キー: ``-deg_tier``（視覚差による風化段階の逆転を構造的に防止）
+    - 第 2 キー:
+      - 勾配有効時（``gradient_strength > 0``）: 明示指定順（``base_layers`` 後半＝シード近傍強変化を優先）
+      - 無勾配時: 視覚距離降順（同値は ``base_layers`` 前方優先）
+    """
+    tier, visual_term = _variation_tier_and_visual_distance(
+        primary_id, variation_id, block_index=block_index
+    )
+    if gradient_enabled:
+        return (-tier, -float(var_index), -visual_term)
+    return (-tier, -visual_term, float(var_index))
 
 
 def _uses_texturing_pipeline(rule: MaterialLayerRule) -> bool:
@@ -506,7 +663,8 @@ class _TexturingCellRecord:
     original: BlockState
     attr: Any
     source_id: str | None
-    order_key: _OrderKey
+    phi_key: _OrderKey
+    psi_key: _OrderKey
     primary_state: BlockState
     placeable_vars: dict[str, BlockState]
 
@@ -515,101 +673,146 @@ def _assign_texturing_monolithic_and_cutoffs(
     cells: Sequence[_TexturingCellRecord],
     canonical_layers: Sequence[tuple[str, float]],
     tex: TexturingParams,
-) -> tuple[list[BlockState], _RuleMaterialCutoffs]:
-    """制約の強い素材から優先配分＋不足分再配分を行い、割当て結果と再現用しきい値を返す。
+    *,
+    block_index: BlockIndex | None = None,
+) -> tuple[list[BlockState], _TwoStageRuleCutoffs]:
+    """2 段階割当て（Stage 1: 非主材マスク確定 → Stage 2: 第 2 場による変化材配分）を実行する。
 
-    返却する ``_RuleMaterialCutoffs``（優先順の ``(material_id, min_order_key)`` 列）を
-    ``RegionTile`` 分割時に再生することで、木口ガード・構造軸保護・同値潜在場を含む
-    全ケースで一括適用と 100% ビット完全一致および厳密比率保証を両立する。
+    返却する ``_TwoStageRuleCutoffs`` を ``RegionTile`` 分割時に再生することで、
+    制約多素材・不足再配分・木口ガード・構造軸保護・同値潜在場を含む全ケースで
+    一括適用と 100% ビット完全一致および厳密比率保証を両立する。
     """
     n = len(cells)
+    primary_id = canonical_layers[0][0]
     variation_ids = [bid for bid, _ in canonical_layers[1:]]
-    _, exact_counts = _compute_target_weights_and_counts(canonical_layers, tex, n)
-    raw_targets = {
-        bid: exact_counts[i + 1] for i, bid in enumerate(variation_ids)
-    }
+    weights, exact_counts = _compute_target_weights_and_counts(canonical_layers, tex, n)
+    m_raw = sum(exact_counts[1:])
 
-    # 各変化材の配置可能セル数を集計し、配置制約の強い素材（候補が少ない順）に並べる
-    eligible_counts = {
-        bid: sum(1 for c in cells if bid in c.placeable_vars) for bid in variation_ids
+    # Stage 1: 配置可能セル集合 E から phi_key 降順上位 M セルを非主材集合 S_np として厳密確定
+    eligible_indices = [i for i, c in enumerate(cells) if c.placeable_vars]
+    m_target = min(len(eligible_indices), m_raw)
+    if m_target <= 0 or not variation_ids:
+        return (
+            [c.primary_state for c in cells],
+            _TwoStageRuleCutoffs(
+                non_primary_min_phi_key=(math.inf, math.inf, 0, 0, 0),
+                var_psi_cutoffs=(),
+            ),
+        )
+
+    eligible_desc = sorted(
+        eligible_indices,
+        key=lambda idx: cells[idx].phi_key,
+        reverse=True,
+    )
+    s_np = eligible_desc[:m_target]
+    non_primary_min_phi_key = cells[s_np[-1]].phi_key
+
+    # Stage 2: S_np 内変化材割当て（制約強素材最優先・同条件は severity 降順で psi_key 降順走査）
+    var_counts = _largest_remainder_counts(weights[1:], m_target)
+    raw_targets = {bid: var_counts[i] for i, bid in enumerate(variation_ids)}
+    eligible_in_np = {
+        bid: sum(1 for idx in s_np if bid in cells[idx].placeable_vars)
+        for bid in variation_ids
     }
-    constrained_order = sorted(
+    gradient_enabled = float(tex.gradient_strength) > 0.0
+    priority_keys = {
+        bid: _stage2_priority_key(
+            primary_id,
+            bid,
+            idx_v,
+            gradient_enabled=gradient_enabled,
+            block_index=block_index,
+        )
+        for idx_v, bid in enumerate(variation_ids)
+    }
+    stage2_order = sorted(
         variation_ids,
-        key=lambda bid: (eligible_counts[bid], variation_ids.index(bid)),
+        key=lambda bid: (
+            0 if eligible_in_np[bid] < m_target else 1,
+            eligible_in_np[bid] if eligible_in_np[bid] < m_target else 0,
+            priority_keys[bid],
+        ),
     )
 
-    # 降順の厳密全順序でセルを走査するインデックス列
-    order_desc = sorted(
-        range(n),
-        key=lambda idx: cells[idx].order_key,
+    np_psi_desc = sorted(
+        s_np,
+        key=lambda idx: cells[idx].psi_key,
         reverse=True,
     )
 
-    # Phase 1: 実現可能な目標個数を算出し、制約で不足した分を他の配置可能変化材へ再配分する
-    def _simulate_allocation(
+    def _simulate_stage2(
         targets: Mapping[str, int],
-    ) -> tuple[list[str | None], dict[str, int], dict[str, _OrderKey]]:
-        assigned_id: list[str | None] = [None] * n
-        taken = [False] * n
-        actual_given: dict[str, int] = {bid: 0 for bid in constrained_order}
+    ) -> tuple[dict[int, str | None], dict[str, int], dict[str, _OrderKey]]:
+        assigned_in_np: dict[int, str | None] = {idx: None for idx in s_np}
+        actual_given: dict[str, int] = {bid: 0 for bid in stage2_order}
         cutoffs: dict[str, _OrderKey] = {}
-        for bid in constrained_order:
+        for bid in stage2_order:
             need = targets.get(bid, 0)
             if need <= 0:
                 cutoffs[bid] = (math.inf, math.inf, 0, 0, 0)
                 continue
             given = 0
             last_key: _OrderKey = (math.inf, math.inf, 0, 0, 0)
-            for idx in order_desc:
-                if taken[idx]:
+            for idx in np_psi_desc:
+                if assigned_in_np[idx] is not None:
                     continue
                 if bid in cells[idx].placeable_vars:
-                    assigned_id[idx] = bid
-                    taken[idx] = True
+                    assigned_in_np[idx] = bid
                     given += 1
-                    last_key = cells[idx].order_key
+                    last_key = cells[idx].psi_key
                     if given >= need:
                         break
             actual_given[bid] = given
             if given < need:
-                # 配置可能セルをすべて使い切った場合は -inf で全候補セルを拾う
                 cutoffs[bid] = (-math.inf, -math.inf, 0, 0, 0)
             else:
                 cutoffs[bid] = last_key
-        return assigned_id, actual_given, cutoffs
+        return assigned_in_np, actual_given, cutoffs
 
-    assigned_id, actual_given, cutoffs = _simulate_allocation(raw_targets)
-    total_deficit = sum(max(0, raw_targets[bid] - actual_given[bid]) for bid in constrained_order)
+    assigned_in_np, actual_given, cutoffs = _simulate_stage2(raw_targets)
 
-    if total_deficit > 0:
-        # 余力のある変化材へ不足分を再配分し、再配分後の実現可能目標でクリーンに再割当てする
+    # 不足再配分: 全目標充足または進展停止まで収束させ、確定結果からカットオフを生成する
+    seen_targets: set[tuple[int, ...]] = {
+        tuple(raw_targets.get(bid, 0) for bid in stage2_order)
+    }
+    while True:
+        unassigned = [idx for idx in np_psi_desc if assigned_in_np[idx] is None]
+        if not unassigned:
+            break
         adjusted_targets = dict(actual_given)
-        remaining_free = [
-            idx for idx in order_desc if assigned_id[idx] is None
-        ]
-        # 余力のある変化材を元の重み比（または逆制約順）で優先し、可能な限り総混合比率を維持
         expandable = [
-            bid for bid in reversed(constrained_order) if raw_targets[bid] > 0 or eligible_counts[bid] > actual_given[bid]
+            bid
+            for bid in reversed(stage2_order)
+            if eligible_in_np[bid] > actual_given[bid]
         ]
-        for idx in remaining_free:
-            if total_deficit <= 0:
-                break
+        added = 0
+        for idx in unassigned:
             for bid in expandable:
                 if bid in cells[idx].placeable_vars:
                     adjusted_targets[bid] += 1
-                    total_deficit -= 1
+                    added += 1
                     break
-        assigned_id, _, cutoffs = _simulate_allocation(adjusted_targets)
+        if added == 0:
+            break
+        target_sig = tuple(adjusted_targets.get(bid, 0) for bid in stage2_order)
+        if target_sig in seen_targets:
+            break
+        seen_targets.add(target_sig)
+        assigned_in_np, actual_given, cutoffs = _simulate_stage2(adjusted_targets)
 
     assigned_states = [
         (
-            cells[i].placeable_vars[assigned_id[i]]
-            if assigned_id[i] is not None
+            cells[i].placeable_vars[assigned_in_np[i]]
+            if assigned_in_np.get(i) is not None
             else cells[i].primary_state
         )
         for i in range(n)
     ]
-    cutoff_spec: _RuleMaterialCutoffs = tuple((bid, cutoffs[bid]) for bid in constrained_order)
+    cutoff_spec = _TwoStageRuleCutoffs(
+        non_primary_min_phi_key=non_primary_min_phi_key,
+        var_psi_cutoffs=tuple((bid, cutoffs[bid]) for bid in stage2_order),
+    )
     return assigned_states, cutoff_spec
 
 
@@ -618,13 +821,24 @@ def _select_texturing_state_from_thresholds(
     canonical_layers: Sequence[tuple[str, float]],
     weights: Sequence[float],
     rule_thresholds: Any | None,
+    *,
+    streaming_severity_asc: Sequence[tuple[str, float]] | None = None,
 ) -> BlockState:
-    """共有しきい値または単一パス重みしきい値から 1 セルの割当て状態を選択する共通ヘルパー。"""
+    """共有しきい値または単一パスストリーミング条件付き区間から 1 セルの割当て状態を選択する。"""
     variation_ids = [bid for bid, _ in canonical_layers[1:]]
-    if not variation_ids:
+    if not variation_ids or not cell.placeable_vars:
         return cell.primary_state
 
-    # 形式 A: compute_rule_ratio_thresholds が返す (material_id, min_order_key) 優先順ペア列
+    # 形式 A: 2 段階共有しきい値（一括適用と 100% ビット完全一致）
+    if isinstance(rule_thresholds, _TwoStageRuleCutoffs):
+        if cell.phi_key < rule_thresholds.non_primary_min_phi_key:
+            return cell.primary_state
+        for bid, min_psi_key in rule_thresholds.var_psi_cutoffs:
+            if bid in cell.placeable_vars and cell.psi_key >= min_psi_key:
+                return cell.placeable_vars[bid]
+        return cell.primary_state
+
+    # 形式 B: レガシー優先順 (material_id, min_order_key) ペア列互換
     if (
         rule_thresholds is not None
         and len(rule_thresholds) > 0
@@ -633,27 +847,48 @@ def _select_texturing_state_from_thresholds(
         and isinstance(rule_thresholds[0][0], str)
     ):
         for bid, min_key in rule_thresholds:
-            if bid in cell.placeable_vars and cell.order_key >= min_key:
+            if bid in cell.placeable_vars and cell.phi_key >= min_key:
                 return cell.placeable_vars[bid]
         return cell.primary_state
 
-    # 形式 B: 数値しきい値列（単一パスストリーミングまたは外部指定スカラーしきい値）
+    # 形式 C: 外部指定スカラーしきい値列互換
     if rule_thresholds is not None:
         cuts = list(rule_thresholds)
-    else:
-        cuts = []
-        acc = 0.0
-        for w in weights[:-1]:
-            acc += w
-            cuts.append(acc)
-
-    bucket = min(bisect_right(cuts, cell.order_key[0]), len(canonical_layers) - 1)
-    if bucket == 0:
+        bucket = min(bisect_right(cuts, cell.phi_key[0]), len(canonical_layers) - 1)
+        if bucket == 0:
+            return cell.primary_state
+        target_bid = canonical_layers[bucket][0]
+        if target_bid in cell.placeable_vars:
+            return cell.placeable_vars[target_bid]
+        for alt_bid in reversed(variation_ids):
+            if alt_bid in cell.placeable_vars:
+                return cell.placeable_vars[alt_bid]
         return cell.primary_state
-    target_bid = canonical_layers[bucket][0]
+
+    # 形式 D: 単一パスストリーミング（Stage 1: phi_key[0] >= 1 - m_eff / Stage 2: psi_key[0] 累積区間）
+    m_eff = max(0.0, min(1.0, 1.0 - float(weights[0])))
+    if m_eff <= 0.0 or cell.phi_key[0] < 1.0 - m_eff:
+        return cell.primary_state
+
+    ordered_vars = (
+        list(streaming_severity_asc)
+        if streaming_severity_asc is not None
+        else list(zip(variation_ids, weights[1:], strict=True))
+    )
+    var_w_sum = sum(w for _, w in ordered_vars)
+    if var_w_sum <= 0.0:
+        return cell.primary_state
+
+    cuts_psi: list[float] = []
+    acc = 0.0
+    for _, w in ordered_vars[:-1]:
+        acc += w / var_w_sum
+        cuts_psi.append(acc)
+    v_idx = min(bisect_right(cuts_psi, cell.psi_key[0]), len(ordered_vars) - 1)
+    target_bid = ordered_vars[v_idx][0]
     if target_bid in cell.placeable_vars:
         return cell.placeable_vars[target_bid]
-    for alt_bid in reversed(variation_ids):
+    for alt_bid, _ in reversed(ordered_vars):
         if alt_bid in cell.placeable_vars:
             return cell.placeable_vars[alt_bid]
     return cell.primary_state
@@ -827,6 +1062,13 @@ class MaterialShader:
             raise WorldForgeError(f"octaves は 1 以上である必要があります: {self.octaves}")
         if not self.rules:
             raise WorldForgeError("MaterialShader には 1 つ以上のルールが必要です")
+        seen_rule_names: set[str] = set()
+        for rule in self.rules:
+            if rule.name in seen_rule_names:
+                raise WorldForgeError(
+                    f"MaterialShader 内のルール名が重複しています: {rule.name!r}"
+                )
+            seen_rule_names.add(rule.name)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MaterialShader:
@@ -1429,13 +1671,14 @@ def compute_rule_ratio_thresholds(
     clearances: Sequence[ClearanceReservation] = (),
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
-) -> dict[str, _RuleMaterialCutoffs]:
-    """``TexturingParams`` 付き各ルールの共有しきい値 ``ratio_thresholds`` を事前集計する。
+) -> dict[str, _TwoStageRuleCutoffs]:
+    """``TexturingParams`` 付き各ルールの 2 段階共有しきい値 ``ratio_thresholds`` を事前集計する。
 
-    一括適用と完全に同一の候補確定（形状互換性・構造軸保護・木口ガード）・制約優先配分・
-    厳密全順序タイブレークを使用して各素材のカットオフキーを算出するため、
-    ``RegionTile`` 分割時の ``apply_material_shader(..., ratio_thresholds=...)`` で
-    一括適用との 100% ビット完全一致および厳密比率保証を両立する。
+    一括適用と完全に同一の候補確定（形状互換性・構造軸保護・木口ガード）・
+    Stage 1 非主材マスク確定・Stage 2 制約優先／severity 降順配分（不足再配分含む）を
+    使用してカットオフキーを算出するため、``RegionTile`` 分割時の
+    ``apply_material_shader(..., ratio_thresholds=...)`` で一括適用との
+    100% ビット完全一致および厳密比率保証を両立する。
     """
     index = default_block_index() if block_index is None else block_index
     tile, _ = _to_region_tile(target)
@@ -1459,7 +1702,7 @@ def compute_rule_ratio_thresholds(
     ]
     nz_y, nz_z, nz_x = np.nonzero(core_blocks)
 
-    potential_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    potential_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     canonical_cache: dict[int, list[tuple[str, float]]] = {}
     compat_cache: dict[tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]] = {}
     cells_by_rule: dict[int, list[_TexturingCellRecord]] = {}
@@ -1520,10 +1763,17 @@ def compute_rule_ratio_thresholds(
         if not has_compat:
             continue
 
-        phi_arr, tie_arr = potential_cache[matched_idx]
-        order_key: _OrderKey = (
+        phi_arr, tie1_arr, upsilon_arr, tie2_arr = potential_cache[matched_idx]
+        phi_key: _OrderKey = (
             float(phi_arr[ly_i, lz_i, lx_i]),
-            float(tie_arr[ly_i, lz_i, lx_i]),
+            float(tie1_arr[ly_i, lz_i, lx_i]),
+            pos.y,
+            pos.z,
+            pos.x,
+        )
+        psi_key: _OrderKey = (
+            float(upsilon_arr[ly_i, lz_i, lx_i]),
+            float(tie2_arr[ly_i, lz_i, lx_i]),
             pos.y,
             pos.z,
             pos.x,
@@ -1534,13 +1784,14 @@ def compute_rule_ratio_thresholds(
                 original=original,
                 attr=attr,
                 source_id=volume.source_id_at(pos),
-                order_key=order_key,
+                phi_key=phi_key,
+                psi_key=psi_key,
                 primary_state=primary_st,
                 placeable_vars=placeable_vars,
             )
         )
 
-    thresholds_out: dict[str, _RuleMaterialCutoffs] = {}
+    thresholds_out: dict[str, _TwoStageRuleCutoffs] = {}
     for r_idx, cells in cells_by_rule.items():
         rule = shader.rules[r_idx]
         tex = rule.texturing
@@ -1548,7 +1799,9 @@ def compute_rule_ratio_thresholds(
         canonical_layers = canonical_cache[r_idx]
         if len(canonical_layers) <= 1 or not cells:
             continue
-        _, cutoff_spec = _assign_texturing_monolithic_and_cutoffs(cells, canonical_layers, tex)
+        _, cutoff_spec = _assign_texturing_monolithic_and_cutoffs(
+            cells, canonical_layers, tex, block_index=index
+        )
         thresholds_out[rule.name] = cutoff_spec
     return thresholds_out
 
@@ -1560,7 +1813,7 @@ def apply_material_shader(
     seed: int = 0,
     ground_height: int | Mapping[tuple[int, int], int] | None = None,
     clearances: Sequence[ClearanceReservation] = (),
-    ratio_thresholds: Mapping[str, Sequence[Any]] | None = None,
+    ratio_thresholds: Mapping[str, Any] | None = None,
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
     warnings_out: list[MixingNotice] | None = None,
@@ -1569,14 +1822,17 @@ def apply_material_shader(
 
     - ``rule.texturing is None``（または銅酸化ルール）は従来経路を 100% 維持する。
     - ``rule.texturing`` 指定ルールは以下の 2 モードを明確に区別する:
-      1. **厳密比率保証モード**（既定: 一括 Volume / ``tile.core == tile.world_bounds``、
-         または事前集計 ``ratio_thresholds`` 渡し時）: 構造軸保護・透過面考慮木口ガードによる
-         各セルの配置可能候補を割当て前に確定し、経験分位ランク＋最大剰余法で
-         任意の ``cluster_strength`` / ``gradient_strength`` / ``seed`` に対し
-         実混合比率誤差 ``|m̂ - m| <= 1/(2N)`` を保証する。
+      1. **厳密比率保証モード（2 段階割当て）**（既定: 一括 Volume / ``tile.core == tile.world_bounds``、
+         または事前集計 ``ratio_thresholds`` 渡し時）:
+         Stage 1 で第 1 潜在場 ``phi_key`` 上位から非主材マスクを厳密確定し、
+         Stage 2 で独立第 2 場 ``psi_key`` と制約優先／``severity`` 降順で変化材を割り当てる。
+         共有しきい値（``compute_rule_ratio_thresholds``）渡し時は、制約多素材＋再配分ケースを含む
+         全ケースで一括適用と **100% ビット完全一致**および ``|m̂ - m| <= 1/(2N)`` を保証する。
       2. **単一パス ``RegionTile`` ストリーミングモード**（``tile.core != tile.world_bounds`` かつ
-         ``ratio_thresholds is None``）: 世界座標＋halo 有界距離場のみの単一パス統計近似とし、
-         タイル境界ビット完全一致を保証する。
+         ``ratio_thresholds is None``）:
+         Stage 1 を ``phi_key[0] >= 1 - m_eff``、Stage 2 を ``psi_key[0]`` の条件付き累積重み区間で
+         世界座標＋halo のみから単一パス判定し、異なるタイル分割間で **100% ビット完全一致**
+         （統計近似比率）を保証する。
     - ``sourceId`` および ``CellAttributes`` は 100% 保持される。
     - 明示カスタムシェーダに異加工度混合が含まれる場合も適用は遮断せず、
       構造化警告（``MixingNotice``）を ``report.warnings`` および ``warnings_out`` へ返す。
@@ -1632,7 +1888,7 @@ def apply_material_shader(
     default_base_y = world_bounds.min.y if ground_height is None else ground_height
 
     # TexturingParams 付きルールの潜在場・正規化層・セル収集キャッシュ
-    texturing_potential_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    texturing_potential_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     texturing_canonical_cache: dict[int, list[tuple[str, float]]] = {}
     texturing_compat_cache: dict[
         tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]
@@ -1726,10 +1982,17 @@ def apply_material_shader(
                 )
                 continue
 
-            phi_arr, tie_arr = texturing_potential_cache[matched_idx]
-            order_key: _OrderKey = (
+            phi_arr, tie1_arr, upsilon_arr, tie2_arr = texturing_potential_cache[matched_idx]
+            phi_key: _OrderKey = (
                 float(phi_arr[ly_i, lz_i, lx_i]),
-                float(tie_arr[ly_i, lz_i, lx_i]),
+                float(tie1_arr[ly_i, lz_i, lx_i]),
+                pos.y,
+                pos.z,
+                pos.x,
+            )
+            psi_key: _OrderKey = (
+                float(upsilon_arr[ly_i, lz_i, lx_i]),
+                float(tie2_arr[ly_i, lz_i, lx_i]),
                 pos.y,
                 pos.z,
                 pos.x,
@@ -1740,7 +2003,8 @@ def apply_material_shader(
                     original=original,
                     attr=attr,
                     source_id=volume.source_id_at(pos),
-                    order_key=order_key,
+                    phi_key=phi_key,
+                    psi_key=psi_key,
                     primary_state=primary_st,
                     placeable_vars=placeable_vars,
                 )
@@ -1898,16 +2162,42 @@ def apply_material_shader(
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))
         elif is_monolithic:
             assigned_states, _ = _assign_texturing_monolithic_and_cutoffs(
-                cells, canonical_layers, tex
+                cells, canonical_layers, tex, block_index=index
             )
             for cell, chosen_st in zip(cells, assigned_states, strict=True):
                 if chosen_st != cell.original:
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))
         else:
             weights, _ = _compute_target_weights_and_counts(canonical_layers, tex, len(cells))
+            primary_id = canonical_layers[0][0]
+            gradient_enabled = float(tex.gradient_strength) > 0.0
+            var_pairs = [
+                (
+                    bid,
+                    w,
+                    _stage2_priority_key(
+                        primary_id,
+                        bid,
+                        idx_v,
+                        gradient_enabled=gradient_enabled,
+                        block_index=index,
+                    ),
+                )
+                for idx_v, (bid, w) in enumerate(
+                    zip((b for b, _ in canonical_layers[1:]), weights[1:], strict=True)
+                )
+            ]
+            # 一括・共有しきい値と同一の共通ソートキーで高優先→低優先へ並べ、反転して
+            # psi_key[0] が大きいほど高優先（シード近傍）へ対応させる
+            var_pairs.sort(key=lambda item: item[2])
+            streaming_asc = [(bid, w) for bid, w, _ in reversed(var_pairs)]
             for cell in cells:
                 chosen_st = _select_texturing_state_from_thresholds(
-                    cell, canonical_layers, weights, None
+                    cell,
+                    canonical_layers,
+                    weights,
+                    None,
+                    streaming_severity_asc=streaming_asc,
                 )
                 if chosen_st != cell.original:
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))

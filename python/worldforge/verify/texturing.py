@@ -29,14 +29,16 @@ from worldforge.ir.distance_fields import (
     compute_gradient_potential,
 )
 from worldforge.ir.palette_resolver import (
-    _VisualProfile,
-    _oriented_directionality_diff,
-    _resolve_visual_profile,
+    VisualProfile,
     compute_correlated_finish_penalty,
+    compute_information_scalar,
+    oriented_directionality_diff,
+    resolve_visual_profile,
 )
 from worldforge.ir.shaders import (
     _has_end_grain_wood,
     _to_region_tile,
+    canonical_side_appearance_id,
     is_opaque_full_cube,
     normalize_block_id,
 )
@@ -121,38 +123,66 @@ def _oklab_dist(a: tuple[float, float, float], b: tuple[float, float, float]) ->
     return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
 
-def _state_wood_grain_axis(state: BlockState, profile: _VisualProfile | None) -> str | None:
-    """木目方向を ``'x' | 'y' | 'z' | 'horizontal' | None`` として返す。"""
+def _state_wood_grain_orientation(
+    state: BlockState,
+    profile: VisualProfile | None,
+) -> str | None:
+    """実測 ``profile.directionality_kind`` と回転軸から実効木目方向を返す。
+
+    ``birch_log`` / ``cherry_log`` / ``mangrove_log`` / ``poplar_log`` 等（縦軸 ``axis=y`` で
+    水平模様、横倒し ``axis=x/z`` で垂直模様）と ``oak_log`` 等（縦軸で垂直模様、横倒しで
+    水平模様）の双方を正確に表現する。
+    """
     if profile is None or profile.material != "wood":
         return None
+    kind = profile.directionality_kind
+    if kind not in ("horizontal", "vertical"):
+        return None
     axis_val = state.get("axis")
-    if axis_val in ("x", "y", "z"):
-        return axis_val
-    if profile.has_axis:
-        return "y"
-    if profile.directionality_kind == "horizontal":
-        return "horizontal"
-    if profile.directionality_kind == "vertical":
-        return "y"
-    return None
+    if axis_val in ("x", "y", "z") or profile.has_axis:
+        eff_axis = axis_val if axis_val in ("x", "y", "z") else "y"
+        if kind == "vertical":
+            return "vertical" if eff_axis == "y" else f"horizontal_{eff_axis}"
+        return "horizontal" if eff_axis == "y" else "vertical"
+    return kind
 
 
 def _has_wood_grain_conflict(
     state_a: BlockState,
-    prof_a: _VisualProfile | None,
+    prof_a: VisualProfile | None,
     state_b: BlockState,
-    prof_b: _VisualProfile | None,
+    prof_b: VisualProfile | None,
 ) -> bool:
-    """回転後の木目方向が直交衝突しているかを判定する（異種・同一 ID 異軸の両方を検査）。"""
-    ga = _state_wood_grain_axis(state_a, prof_a)
-    gb = _state_wood_grain_axis(state_b, prof_b)
+    """回転後の実測木目方向が直交衝突しているかを判定する（異種・同一 ID 異軸の両方を検査）。"""
+    ga = _state_wood_grain_orientation(state_a, prof_a)
+    gb = _state_wood_grain_orientation(state_b, prof_b)
     if ga is None or gb is None or ga == gb:
         return False
-    if ga == "horizontal":
-        return gb == "y"
-    if gb == "horizontal":
-        return ga == "y"
+    if ga == "horizontal" and gb.startswith("horizontal_"):
+        return False
+    if gb == "horizontal" and ga.startswith("horizontal_"):
+        return False
     return True
+
+
+def _is_same_side_appearance(
+    state_a: BlockState,
+    prof_a: VisualProfile | None,
+    state_b: BlockState,
+    prof_b: VisualProfile | None,
+    *,
+    explicit_split_canons: Collection[str] = (),
+) -> bool:
+    """同一 ID または木目衝突なしの同一側面木材ペア（個別明示ペアを除く）かを判定する。"""
+    if state_a.id == state_b.id:
+        return True
+    canon_a = canonical_side_appearance_id(state_a.id)
+    if canon_a in explicit_split_canons:
+        return False
+    return (
+        canon_a == canonical_side_appearance_id(state_b.id)
+        and not _has_wood_grain_conflict(state_a, prof_a, state_b, prof_b)
+    )
 
 
 def _box_sum_2d(arr: np.ndarray, wh: int, ww: int) -> np.ndarray:
@@ -380,13 +410,20 @@ def evaluate_texturing_quality(
         else id_counts.most_common(1)[0][0]
     )
 
-    profile_cache: dict[str, _VisualProfile | None] = {}
+    profile_cache: dict[str, VisualProfile | None] = {}
     oklab_cache: dict[str, tuple[float, float, float]] = {}
+    info_cache: dict[str, float | None] = {}
 
-    def _get_profile(bid: str) -> _VisualProfile | None:
+    def _get_profile(bid: str) -> VisualProfile | None:
         if bid not in profile_cache:
-            profile_cache[bid] = _resolve_visual_profile(bid, index)
+            profile_cache[bid] = resolve_visual_profile(bid, index)
         return profile_cache[bid]
+
+    def _get_info(bid: str) -> float | None:
+        if bid not in info_cache:
+            prof = _get_profile(bid)
+            info_cache[bid] = compute_information_scalar(prof) if prof is not None else None
+        return info_cache[bid]
 
     def _get_oklab(bid: str) -> tuple[float, float, float]:
         if bid not in oklab_cache:
@@ -398,11 +435,6 @@ def evaluate_texturing_quality(
             )
         return oklab_cache[bid]
 
-    primary_lab = _get_oklab(resolved_primary)
-    primary_count = id_counts.get(resolved_primary, 0)
-    non_primary_count = n - primary_count
-    m_hat = non_primary_count / float(n)
-
     norm_target_weights: dict[str, float] | None = None
     if target_weights is not None:
         raw_sum = sum(float(w) for w in target_weights.values() if float(w) > 0.0)
@@ -413,21 +445,52 @@ def evaluate_texturing_quality(
                 if float(w) > 0.0
             }
 
+    # target_weights に同一正規化先を持つ複数実 ID（例: stripped_oak_log と stripped_oak_wood）が
+    # 個別明示されたペア単位のみ正規化を解除し、他ペアは主材判定・混合率・TV・孤立・サリエンシーで一貫正規化する
+    explicit_split_canons: set[str] = set()
+    if norm_target_weights is not None:
+        canons_to_raw: dict[str, set[str]] = {}
+        for bid in norm_target_weights:
+            canons_to_raw.setdefault(canonical_side_appearance_id(bid), set()).add(bid)
+        explicit_split_canons = {
+            cid for cid, raw_ids in canons_to_raw.items() if len(raw_ids) >= 2
+        }
+
+    def _logical_id(bid: str) -> str:
+        cid = canonical_side_appearance_id(bid)
+        return bid if cid in explicit_split_canons else cid
+
+    primary_prof = _get_profile(resolved_primary)
+    primary_info = _get_info(resolved_primary)
+    primary_logical_id = _logical_id(resolved_primary)
+    primary_lab = _get_oklab(resolved_primary)
+    logical_counts = Counter(_logical_id(st.id) for st in states)
+    primary_count = logical_counts.get(primary_logical_id, 0)
+    non_primary_count = n - primary_count
+    m_hat = non_primary_count / float(n)
+
+    logical_target_weights: dict[str, float] | None = None
+    if norm_target_weights is not None:
+        logical_target_weights = {}
+        for bid, w in norm_target_weights.items():
+            lid = _logical_id(bid)
+            logical_target_weights[lid] = logical_target_weights.get(lid, 0.0) + w
+
     m_star: float | None = None
     if eff_tex is not None and eff_tex.mix_intensity is not None:
         m_star = float(eff_tex.mix_intensity)
-    elif norm_target_weights is not None:
-        m_star = max(0.0, min(1.0, 1.0 - norm_target_weights.get(resolved_primary, 0.0)))
+    elif logical_target_weights is not None:
+        m_star = max(0.0, min(1.0, 1.0 - logical_target_weights.get(primary_logical_id, 0.0)))
 
     # ---- ① mixing_ratio_score ----
     ratio_tol = max(0.03, 2.0 / float(n))
     mixing_ratio_error = abs(m_hat - m_star) if m_star is not None else 0.0
     tv_distance: float | None = None
-    if norm_target_weights is not None:
-        all_ids = set(id_counts.keys()) | set(norm_target_weights.keys())
+    if logical_target_weights is not None:
+        all_lids = set(logical_counts.keys()) | set(logical_target_weights.keys())
         tv_distance = 0.5 * sum(
-            abs(id_counts.get(bid, 0) / float(n) - norm_target_weights.get(bid, 0.0))
-            for bid in all_ids
+            abs(logical_counts.get(lid, 0) / float(n) - logical_target_weights.get(lid, 0.0))
+            for lid in all_lids
         )
     eff_ratio_err = max(mixing_ratio_error, tv_distance if tv_distance is not None else 0.0)
     if eff_ratio_err <= ratio_tol:
@@ -502,7 +565,7 @@ def evaluate_texturing_quality(
         idx_grid = np.full((h, w), -1, dtype=np.int32)
         for r, c_col, cell_idx in entries:
             valid_mask[r, c_col] = 1.0
-            if states[cell_idx].id != resolved_primary:
+            if _logical_id(states[cell_idx].id) != primary_logical_id:
                 non_prim_grid[r, c_col] = 1.0
             exp_grid[r, c_col] = exp_prob_per_cell[cell_idx]
             idx_grid[r, c_col] = cell_idx
@@ -552,15 +615,23 @@ def evaluate_texturing_quality(
         for r, c_col, cell_idx in entries:
             id_grid[r, c_col] = cell_idx
         for r, c_col, cell_idx in entries:
-            bid = states[cell_idx].id
-            if bid == resolved_primary:
+            st_cur = states[cell_idx]
+            bid = st_cur.id
+            if _logical_id(bid) == primary_logical_id:
                 continue
+            prof_cur = _get_profile(bid)
             has_same_nbr = False
             for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nr, nc = r + dr, c_col + dc
                 if 0 <= nr < h and 0 <= nc < w:
                     n_idx = int(id_grid[nr, nc])
-                    if n_idx >= 0 and states[n_idx].id == bid:
+                    if n_idx >= 0 and _is_same_side_appearance(
+                        st_cur,
+                        prof_cur,
+                        states[n_idx],
+                        _get_profile(states[n_idx].id),
+                        explicit_split_canons=explicit_split_canons,
+                    ):
                         has_same_nbr = True
                         break
             if not has_same_nbr:
@@ -575,14 +646,36 @@ def evaluate_texturing_quality(
                     Vec3(0, 0, -1),
                 ):
                     n_idx = pos_to_idx.get(p + delta)
-                    if n_idx is not None and states[n_idx].id == bid:
+                    if n_idx is not None and _is_same_side_appearance(
+                        st_cur,
+                        prof_cur,
+                        states[n_idx],
+                        _get_profile(states[n_idx].id),
+                        explicit_split_canons=explicit_split_canons,
+                    ):
                         has_same_nbr = True
                         break
             if not has_same_nbr:
                 p = coords[cell_idx]
                 isolated_coords.append((p.x, p.y, p.z))
                 v_contrast = _oklab_dist(_get_oklab(bid), primary_lab)
-                weight = 0.35 * cluster_c + 0.65 * max(0.0, v_contrast - _SUBTLE_PROMINENCE_THRESHOLD)
+                info_cur = _get_info(bid)
+                di_pos = (
+                    max(0.0, info_cur - primary_info)
+                    if (info_cur is not None and primary_info is not None)
+                    else 0.0
+                )
+                drough_pos = (
+                    max(0.0, prof_cur.surface_roughness - primary_prof.surface_roughness)
+                    if (prof_cur is not None and primary_prof is not None)
+                    else 0.0
+                )
+                weight = (
+                    0.35 * cluster_c
+                    + 0.65 * max(0.0, v_contrast - _SUBTLE_PROMINENCE_THRESHOLD)
+                    + 0.90 * max(0.0, di_pos - 0.08)
+                    + 0.45 * max(0.0, drough_pos - 0.25)
+                )
                 iso_penalty_sum += weight
 
     if non_primary_count > 0:
@@ -617,10 +710,18 @@ def evaluate_texturing_quality(
 
             adj_de_sum += _oklab_dist(lab_a, lab_b)
 
-            if _has_wood_grain_conflict(st_a, prof_a, st_b, prof_b):
+            has_grain_conflict = _has_wood_grain_conflict(st_a, prof_a, st_b, prof_b)
+            if has_grain_conflict:
                 grain_conflict_edges += 1
 
-            if st_a.id != st_b.id:
+            is_het = not _is_same_side_appearance(
+                st_a,
+                prof_a,
+                st_b,
+                prof_b,
+                explicit_split_canons=explicit_split_canons,
+            )
+            if is_het:
                 het_edges += 1
                 if prof_a is not None and prof_b is not None:
                     seam_diff_sum += (
@@ -633,7 +734,7 @@ def evaluate_texturing_quality(
                         roughness_diff=prof_a.surface_roughness - prof_b.surface_roughness,
                         border_diff=prof_a.border_prominence - prof_b.border_prominence,
                         regularity_diff=prof_a.pattern_regularity - prof_b.pattern_regularity,
-                        directionality_diff=_oriented_directionality_diff(prof_a, prof_b),
+                        directionality_diff=oriented_directionality_diff(prof_a, prof_b),
                     )
                     corr_penalty_sum += pen.total
                     corr_discount_sum += pen.correlation_discount
@@ -645,7 +746,7 @@ def evaluate_texturing_quality(
     all_labs = np.array([_get_oklab(st.id) for st in states], dtype=np.float64)
     mean_surface_lab = all_labs.mean(axis=0)
     non_prim_labs = [
-        _get_oklab(st.id) for st in states if st.id != resolved_primary
+        _get_oklab(st.id) for st in states if _logical_id(st.id) != primary_logical_id
     ]
     mean_var_lab = (
         np.array(non_prim_labs, dtype=np.float64).mean(axis=0)
@@ -743,25 +844,42 @@ def evaluate_texturing_quality(
 
     end_grain_rate = len(end_grain_exposed) / float(n)
     grain_conflict_rate = grain_conflict_edges / float(total_edges) if total_edges > 0 else 0.0
-    mean_seam_diff = seam_diff_sum / float(total_edges) if total_edges > 0 else 0.0
+    het_mean_seam_diff = seam_diff_sum / float(het_edges) if het_edges > 0 else 0.0
+    seam_penalty = 0.75 * max(0.0, het_mean_seam_diff - 0.15)
     boundary_score = max(
         0.0,
         min(
             1.0,
-            1.0 - 3.0 * end_grain_rate - 2.5 * grain_conflict_rate - 0.8 * mean_seam_diff,
+            1.0 - 3.0 * end_grain_rate - 2.5 * grain_conflict_rate - seam_penalty,
         ),
     )
 
     # ---- ⑥ primary_dominance_score ----
     p_0 = primary_count / float(n)
-    non_prim_counts = [cnt for bid, cnt in id_counts.items() if bid != resolved_primary]
+    non_prim_counts = [cnt for lid, cnt in logical_counts.items() if lid != primary_logical_id]
     p_2 = (max(non_prim_counts) / float(n)) if non_prim_counts else 0.0
     centroid_delta_e = float(np.linalg.norm(mean_surface_lab - prim_lab_arr))
 
-    core_dom_mask = [
-        (st.id == resolved_primary) or (_oklab_dist(_get_oklab(st.id), primary_lab) <= 0.08)
-        for st in states
-    ]
+    def _is_core_dominant_block(bid: str) -> bool:
+        if _logical_id(bid) == primary_logical_id:
+            return True
+        if _oklab_dist(_get_oklab(bid), primary_lab) > 0.08:
+            return False
+        if primary_prof is None or primary_info is None:
+            return True
+        prof_b = _get_profile(bid)
+        info_b = _get_info(bid)
+        if prof_b is None or info_b is None:
+            return False
+        return (
+            prof_b.material == primary_prof.material
+            and abs(info_b - primary_info) <= 0.12
+            and abs(prof_b.surface_roughness - primary_prof.surface_roughness) <= 0.20
+            and abs(prof_b.processing_level - primary_prof.processing_level) <= 0.25
+            and abs(prof_b.border_prominence - primary_prof.border_prominence) <= 0.18
+        )
+
+    core_dom_mask = [_is_core_dominant_block(st.id) for st in states]
     visited = [False] * n
     max_comp = 0
     for start_idx in range(n):
@@ -790,6 +908,25 @@ def evaluate_texturing_quality(
             max_comp = comp_size
     primary_lcc_ratio = max_comp / float(n)
 
+    # セル単位サリエンシー重みによるサリエンシー非主材占有率 m_sal
+    total_sal_weight = 0.0
+    non_prim_sal_weight = 0.0
+    for st in states:
+        if _logical_id(st.id) == primary_logical_id:
+            total_sal_weight += 1.0
+            continue
+        prof_b = _get_profile(st.id)
+        info_b = _get_info(st.id)
+        if prof_b is not None and primary_prof is not None and info_b is not None and primary_info is not None:
+            di_pos = max(0.0, info_b - primary_info)
+            db_pos = max(0.0, prof_b.border_prominence - primary_prof.border_prominence)
+            w_sal = 1.0 + 1.4 * di_pos + 0.9 * db_pos
+        else:
+            w_sal = 1.0
+        total_sal_weight += w_sal
+        non_prim_sal_weight += w_sal
+    m_sal = (non_prim_sal_weight / total_sal_weight) if total_sal_weight > 0.0 else 0.0
+
     if m_star is not None and m_star > 0.45:
         p_feasible = max(0.0, 1.0 - m_star)
         dom_ratio_score = max(
@@ -803,7 +940,14 @@ def evaluate_texturing_quality(
         )
         lcc_target = max(0.25, p_feasible * 0.70)
         lcc_score = max(0.0, min(1.0, primary_lcc_ratio / lcc_target))
-        primary_dominance_score = 0.45 * dom_ratio_score + 0.30 * centroid_score + 0.25 * lcc_score
+        base_dom_score = 0.45 * dom_ratio_score + 0.30 * centroid_score + 0.25 * lcc_score
+        mean_var_sal = (non_prim_sal_weight / float(non_primary_count)) if non_primary_count > 0 else 1.0
+        exp_sal_share = (
+            (m_star * mean_var_sal) / ((1.0 - m_star) + m_star * mean_var_sal)
+            if ((1.0 - m_star) + m_star * mean_var_sal) > 0.0
+            else 0.0
+        )
+        m_allow = exp_sal_share + 0.12
     else:
         req_p0 = max(0.45, p_2 + 0.12)
         mode_score = 1.0 if p_0 >= req_p0 else max(0.0, min(1.0, 1.0 - (req_p0 - p_0) / 0.35))
@@ -813,7 +957,11 @@ def evaluate_texturing_quality(
             else max(0.0, min(1.0, 1.0 - (centroid_delta_e - 0.06) / 0.15))
         )
         lcc_score = max(0.0, min(1.0, primary_lcc_ratio / 0.50))
-        primary_dominance_score = 0.45 * mode_score + 0.30 * centroid_score + 0.25 * lcc_score
+        base_dom_score = 0.45 * mode_score + 0.30 * centroid_score + 0.25 * lcc_score
+        m_allow = 0.48
+
+    salience_penalty = min(0.45, 1.8 * max(0.0, m_sal - m_allow))
+    primary_dominance_score = max(0.0, min(1.0, base_dom_score - salience_penalty))
 
     # ---- ⑦ correlation_adjusted_score ----
     mean_corr_pen = corr_penalty_sum / float(total_edges) if total_edges > 0 else 0.0
@@ -896,6 +1044,7 @@ def evaluate_texturing_quality(
             "heterogeneousEdges": het_edges,
             "primaryShare": round(p_0, 6),
             "secondMaterialShare": round(p_2, 6),
+            "visualSalienceShare": round(m_sal, 6),
             "ratioTolerance": round(ratio_tol, 6),
             "planeCount": len(planes),
         },
