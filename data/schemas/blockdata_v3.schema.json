@@ -163,6 +163,43 @@
         }
       }
     },
+    "FaceVisualAttributesCompact": {
+      "type": "array",
+      "minItems": 9,
+      "maxItems": 9,
+      "prefixItems": [
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "enum": ["isotropic", "horizontal", "vertical", "grid", "diagonal"] },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "number", "minimum": 0, "maximum": 1 }
+      ],
+      "items": false
+    },
+    "FaceVisualAttributesObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "processingLevel": { "type": "number", "minimum": 0, "maximum": 1 },
+        "patternRegularity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "surfaceRoughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "patternScale": { "type": "number", "minimum": 0, "maximum": 1 },
+        "directionality": { "$ref": "#/$defs/DirectionalitySpec" },
+        "visualComplexity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "metallicGloss": { "type": "number", "minimum": 0, "maximum": 1 },
+        "borderProminence": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "FaceVisualAttributesEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/FaceVisualAttributesCompact" },
+        { "$ref": "#/$defs/FaceVisualAttributesObject" }
+      ]
+    },
     "SemanticAttributes": {
       "type": "object",
       "required": ["subMaterial", "texture", "usages", "degradation"],
@@ -259,6 +296,20 @@
         "minecraftVersion": {
           "type": "string",
           "minLength": 1
+        },
+        "faceAttributes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "side": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "end": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "down": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "up": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "north": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "south": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "west": { "$ref": "#/$defs/FaceVisualAttributesEntry" },
+            "east": { "$ref": "#/$defs/FaceVisualAttributesEntry" }
+          }
         }
       }
     },

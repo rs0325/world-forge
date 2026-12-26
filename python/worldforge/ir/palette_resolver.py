@@ -21,6 +21,7 @@ from types import MappingProxyType
 from typing import Any
 
 from worldforge.blockdata.classification import (
+    SEMANTIC_USAGES,
     _material,
     _shape_and_base,
     copper_oxidation_chain,
@@ -28,6 +29,7 @@ from worldforge.blockdata.classification import (
 )
 from worldforge.contracts.types import FACE_ORDER
 from worldforge.blockdata.index import (
+    VALID_QUERY_FACES,
     BlockIndex,
     BlockRecordV3,
     BlockSelectionQuery,
@@ -36,8 +38,14 @@ from worldforge.blockdata.index import (
     SoftConstraints,
     default_block_index,
     is_functional_block,
+    resolve_query_face,
+    resolve_record_face_visual,
 )
-from worldforge.blockdata.texture_metrics import load_bundled_visual_attributes
+from worldforge.blockdata.texture_metrics import (
+    decode_face_visual_entry,
+    load_bundled_face_visual_attributes,
+    load_bundled_visual_attributes,
+)
 from worldforge.ir.shaders import (
     CopperOxidationRule,
     MaterialLayerRule,
@@ -52,7 +60,102 @@ from worldforge.ir.texturing_types import (
     SurfaceScaleContext,
     TexturingParams,
 )
+from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
+
+USAGE_LOCATIONS: tuple[str, ...] = (
+    "wall",
+    "floor",
+    "ceiling",
+    "terrain",
+    "pillar",
+    "beam",
+    "decor",
+)
+_VALID_PROFILE_USAGES: frozenset[str] = frozenset((*USAGE_LOCATIONS, *SEMANTIC_USAGES))
+_VALID_AXIS_VALUES: frozenset[str] = frozenset({"x", "y", "z"})
+_HORIZONTAL_FACINGS: tuple[str, ...] = ("north", "east", "south", "west")
+_ALL_FACINGS: frozenset[str] = frozenset((*_HORIZONTAL_FACINGS, "up", "down"))
+
+# 代表版フォールバック専用の正確な 74 種 axis ブロック集合（実 BlockIndex 存在時は rec.properties を優先）
+_KNOWN_XZ_AXIS_BLOCKS: frozenset[str] = frozenset({"minecraft:nether_portal"})
+_KNOWN_XYZ_AXIS_BLOCKS: frozenset[str] = frozenset(
+    {
+        "minecraft:acacia_log",
+        "minecraft:acacia_wood",
+        "minecraft:bamboo_block",
+        "minecraft:basalt",
+        "minecraft:birch_log",
+        "minecraft:birch_wood",
+        "minecraft:bone_block",
+        "minecraft:calcite_pillar",
+        "minecraft:cherry_log",
+        "minecraft:cherry_wood",
+        "minecraft:copper_chain",
+        "minecraft:creaking_heart",
+        "minecraft:crimson_hyphae",
+        "minecraft:crimson_stem",
+        "minecraft:dark_oak_log",
+        "minecraft:dark_oak_wood",
+        "minecraft:deepslate",
+        "minecraft:exposed_copper_chain",
+        "minecraft:hay_block",
+        "minecraft:infested_deepslate",
+        "minecraft:iron_chain",
+        "minecraft:jungle_log",
+        "minecraft:jungle_wood",
+        "minecraft:mangrove_log",
+        "minecraft:mangrove_wood",
+        "minecraft:muddy_mangrove_roots",
+        "minecraft:oak_log",
+        "minecraft:oak_wood",
+        "minecraft:ochre_froglight",
+        "minecraft:oxidized_copper_chain",
+        "minecraft:pale_oak_log",
+        "minecraft:pale_oak_wood",
+        "minecraft:pearlescent_froglight",
+        "minecraft:polished_basalt",
+        "minecraft:poplar_log",
+        "minecraft:poplar_wood",
+        "minecraft:purpur_pillar",
+        "minecraft:quartz_pillar",
+        "minecraft:spruce_log",
+        "minecraft:spruce_wood",
+        "minecraft:stripped_acacia_log",
+        "minecraft:stripped_acacia_wood",
+        "minecraft:stripped_bamboo_block",
+        "minecraft:stripped_birch_log",
+        "minecraft:stripped_birch_wood",
+        "minecraft:stripped_cherry_log",
+        "minecraft:stripped_cherry_wood",
+        "minecraft:stripped_crimson_hyphae",
+        "minecraft:stripped_crimson_stem",
+        "minecraft:stripped_dark_oak_log",
+        "minecraft:stripped_dark_oak_wood",
+        "minecraft:stripped_jungle_log",
+        "minecraft:stripped_jungle_wood",
+        "minecraft:stripped_mangrove_log",
+        "minecraft:stripped_mangrove_wood",
+        "minecraft:stripped_oak_log",
+        "minecraft:stripped_oak_wood",
+        "minecraft:stripped_pale_oak_log",
+        "minecraft:stripped_pale_oak_wood",
+        "minecraft:stripped_poplar_log",
+        "minecraft:stripped_poplar_wood",
+        "minecraft:stripped_spruce_log",
+        "minecraft:stripped_spruce_wood",
+        "minecraft:stripped_warped_hyphae",
+        "minecraft:stripped_warped_stem",
+        "minecraft:verdant_froglight",
+        "minecraft:warped_hyphae",
+        "minecraft:warped_stem",
+        "minecraft:waxed_copper_chain",
+        "minecraft:waxed_exposed_copper_chain",
+        "minecraft:waxed_oxidized_copper_chain",
+        "minecraft:waxed_weathered_copper_chain",
+        "minecraft:weathered_copper_chain",
+    }
+)
 
 __all__ = [
     "DEFAULT_MIN_MIXING_SCORE",
@@ -61,6 +164,7 @@ __all__ = [
     "MAX_LIGHTNESS_DIFF",
     "MIN_MATERIAL_PROXIMITY",
     "MIXING_MATERIAL_SIMILARITY",
+    "USAGE_LOCATIONS",
     "CorrelatedFinishPenalty",
     "DirectionalAccentAdjustment",
     "LayerGroupMixingReport",
@@ -199,9 +303,207 @@ class VisualProfile:
     oxidation_waxed_chain: tuple[str, str, str, str] | None
     theme_affinity: Mapping[str, float]
     has_axis: bool = False
+    target_face: str = "side"
+    target_oklab: tuple[float, float, float] | None = None
+    effective_state: BlockState | None = None
+    state_oriented: bool = False
 
 
-def _profile_from_record(rec: BlockRecordV3) -> VisualProfile:
+def _canonical_target_face(raw_face: str) -> str:
+    if raw_face == "top":
+        return "up"
+    if raw_face == "bottom":
+        return "down"
+    return raw_face
+
+
+def _swap_hv_kind(kind: str) -> str:
+    if kind == "vertical":
+        return "horizontal"
+    if kind == "horizontal":
+        return "vertical"
+    return kind
+
+
+def _inverse_facing_face_and_swap(
+    world_face: str, cur_facing: str, def_facing: str
+) -> tuple[str, bool]:
+    """明示 ``facing`` が既定 ``def_facing`` から回転しているとき、``(モデル面, UV90度回転有無)`` を返す。"""
+    if cur_facing == def_facing or world_face not in FACE_ORDER:
+        return world_face, False
+
+    # 水平面間の Y 軸回転: up/down 面は 90° / 270° 回転時に UV 方向交換（horizontal <-> vertical）
+    if cur_facing in _HORIZONTAL_FACINGS and def_facing in _HORIZONTAL_FACINGS:
+        steps = (_HORIZONTAL_FACINGS.index(cur_facing) - _HORIZONTAL_FACINGS.index(def_facing)) % 4
+        if world_face in ("up", "down"):
+            return world_face, steps in (1, 3)
+        return _HORIZONTAL_FACINGS[(_HORIZONTAL_FACINGS.index(world_face) - steps) % 4], False
+
+    # 6 方向 facing（up / down を含む）: まず cur_facing -> north へ逆回転し、次に north -> def_facing へ回転
+    def _to_north(f: str, facing: str) -> tuple[str, bool]:
+        if facing == "north":
+            return f, False
+        if facing in _HORIZONTAL_FACINGS:
+            steps = _HORIZONTAL_FACINGS.index(facing)
+            if f in ("up", "down"):
+                return f, steps in (1, 3)
+            return _HORIZONTAL_FACINGS[(_HORIZONTAL_FACINGS.index(f) - steps) % 4], False
+        if facing == "up":
+            mapped = {
+                "up": "north",
+                "down": "south",
+                "north": "down",
+                "south": "up",
+                "east": "east",
+                "west": "west",
+            }[f]
+            return mapped, f in ("east", "west")
+        # facing == "down"
+        mapped = {
+            "down": "north",
+            "up": "south",
+            "north": "up",
+            "south": "down",
+            "east": "east",
+            "west": "west",
+        }[f]
+        return mapped, f in ("east", "west")
+
+    def _from_north(f: str, facing: str) -> tuple[str, bool]:
+        if facing == "north":
+            return f, False
+        if facing in _HORIZONTAL_FACINGS:
+            steps = _HORIZONTAL_FACINGS.index(facing)
+            if f in ("up", "down"):
+                return f, steps in (1, 3)
+            return _HORIZONTAL_FACINGS[(_HORIZONTAL_FACINGS.index(f) + steps) % 4], False
+        if facing == "up":
+            mapped = {
+                "north": "up",
+                "south": "down",
+                "down": "north",
+                "up": "south",
+                "east": "east",
+                "west": "west",
+            }[f]
+            return mapped, f in ("east", "west")
+        mapped = {
+            "north": "down",
+            "south": "up",
+            "up": "north",
+            "down": "south",
+            "east": "east",
+            "west": "west",
+        }[f]
+        return mapped, f in ("east", "west")
+
+    mid_face, swap1 = _to_north(world_face, cur_facing)
+    out_face, swap2 = _from_north(mid_face, def_facing)
+    return out_face, (swap1 ^ swap2)
+
+
+def _resolve_model_face_and_swap(
+    *,
+    norm_id: str,
+    target_face: str,
+    explicit_props: Mapping[str, str],
+    eff_props: Mapping[str, str],
+    default_props: Mapping[str, str],
+    has_axis: bool,
+) -> tuple[str, bool]:
+    """世界面 ``target_face`` と BlockState 回転から ``(model_face, swap_hv)`` を決定する。"""
+    model_face = target_face
+    swap_hv = False
+
+    # 1. 全 74 種 axis ブロック（axis in {x,y,z} default y 73種 + nether_portal axis in {x,z} default x）
+    eff_axis = eff_props.get("axis")
+    if has_axis and eff_axis is not None:
+        if norm_id == "minecraft:nether_portal":
+            if eff_axis == "z":
+                if model_face in _HORIZONTAL_FACINGS:
+                    model_face = _HORIZONTAL_FACINGS[(_HORIZONTAL_FACINGS.index(model_face) - 1) % 4]
+                elif model_face in ("up", "down"):
+                    swap_hv = not swap_hv
+        else:
+            if eff_axis == "x":
+                if model_face == "east":
+                    model_face = "up"
+                elif model_face == "west":
+                    model_face = "down"
+                elif model_face in ("north", "south", "side"):
+                    model_face = "side"
+                    swap_hv = not swap_hv
+                elif model_face in ("up", "down"):
+                    # axis=x の上下面は Y 軸が東西 (X) 方向へ 90° 回転するため UV 方向交換が発生する
+                    model_face = "side"
+                    swap_hv = not swap_hv
+            elif eff_axis == "z":
+                if model_face == "south":
+                    model_face = "up"
+                elif model_face == "north":
+                    model_face = "down"
+                elif model_face in ("east", "west", "side"):
+                    model_face = "side"
+                    swap_hv = not swap_hv
+                elif model_face in ("up", "down"):
+                    # axis=z の上下面は UV 回転なし
+                    model_face = "side"
+
+    # 2. 明示 facing 回転
+    if "facing" in explicit_props and explicit_props["facing"] in _ALL_FACINGS:
+        def_facing = default_props.get("facing", "north")
+        model_face, facing_swap = _inverse_facing_face_and_swap(
+            model_face, explicit_props["facing"], def_facing
+        )
+        if facing_swap:
+            swap_hv = not swap_hv
+
+    # 3. 明示 half 反転
+    if "half" in explicit_props and explicit_props["half"] in ("top", "bottom"):
+        def_half = default_props.get("half", "bottom")
+        if explicit_props["half"] != def_half:
+            if model_face == "up":
+                model_face = "down"
+            elif model_face == "down":
+                model_face = "up"
+
+    return model_face, swap_hv
+
+
+def _profile_from_record(
+    rec: BlockRecordV3,
+    *,
+    target_face: str = "side",
+    model_face: str = "side",
+    swap_hv: bool = False,
+    effective_state: BlockState | None = None,
+    state_oriented: bool = False,
+) -> VisualProfile:
+    fv = resolve_record_face_visual(rec, model_face)
+    proc = float(fv["processingLevel"]) if fv is not None else rec.processing_level
+    reg = float(fv["patternRegularity"]) if fv is not None else rec.pattern_regularity
+    rough = float(fv["surfaceRoughness"]) if fv is not None else rec.surface_roughness
+    scale = float(fv["patternScale"]) if fv is not None else rec.pattern_scale
+    dir_kind = str(fv["directionality"]["kind"]) if fv is not None else rec.directionality_kind
+    dir_strength = (
+        float(fv["directionality"]["strength"]) if fv is not None else rec.directionality_strength
+    )
+    comp = float(fv["visualComplexity"]) if fv is not None else rec.visual_complexity
+    gloss = float(fv["metallicGloss"]) if fv is not None else rec.metallic_gloss
+    border = float(fv["borderProminence"]) if fv is not None else rec.border_prominence
+    if swap_hv:
+        dir_kind = _swap_hv_kind(dir_kind)
+
+    side_oklab = rec.face_oklab.get("side")
+    target_oklab = rec.face_oklab.get(model_face)
+    if target_oklab is None:
+        target_oklab = side_oklab
+    eff_state = (
+        effective_state
+        if effective_state is not None
+        else BlockState(rec.block_id, tuple(sorted(rec.default_properties.items())))
+    )
+
     return VisualProfile(
         block_id=rec.block_id,
         material=rec.material,
@@ -209,32 +511,145 @@ def _profile_from_record(rec: BlockRecordV3) -> VisualProfile:
         texture=rec.texture,
         degradation_kind=rec.degradation_kind,
         degradation_stage=rec.degradation_stage,
-        processing_level=rec.processing_level,
-        pattern_regularity=rec.pattern_regularity,
-        surface_roughness=rec.surface_roughness,
-        pattern_scale=rec.pattern_scale,
-        directionality_kind=rec.directionality_kind,
-        directionality_strength=rec.directionality_strength,
-        visual_complexity=rec.visual_complexity,
-        metallic_gloss=rec.metallic_gloss,
-        border_prominence=rec.border_prominence,
-        side_oklab=rec.face_oklab.get("side"),
+        processing_level=proc,
+        pattern_regularity=reg,
+        surface_roughness=rough,
+        pattern_scale=scale,
+        directionality_kind=dir_kind,
+        directionality_strength=dir_strength,
+        visual_complexity=comp,
+        metallic_gloss=gloss,
+        border_prominence=border,
+        side_oklab=side_oklab,
         oxidation_waxed_chain=rec.oxidation_waxed_chain,
         theme_affinity=rec.theme_affinity,
         has_axis=("axis" in rec.default_properties or "axis" in rec.properties),
+        target_face=target_face,
+        target_oklab=target_oklab,
+        effective_state=eff_state,
+        state_oriented=state_oriented,
     )
 
 
+def _lookup_bundled_face_visual(
+    face_map: Mapping[str, Any] | None,
+    model_face: str,
+    base_entry: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    if not face_map:
+        return None
+    if model_face in ("up", "top"):
+        keys: tuple[str, ...] = ("up", "end")
+    elif model_face in ("down", "bottom"):
+        keys = ("down", "end")
+    elif model_face in ("north", "south", "west", "east"):
+        keys = (model_face, "side")
+    else:
+        keys = ("side",)
+    for k in keys:
+        if k in face_map:
+            return decode_face_visual_entry(face_map[k], base=base_entry)
+    return None
+
+
 def resolve_visual_profile(
-    block_id: str,
+    block_or_state: str | BlockState,
     index: BlockIndex | None = None,
+    *,
+    usage: str | None = None,
+    face: str | None = None,
 ) -> VisualProfile | None:
-    """BlockIndex 優先・同梱 26.4.1 数値テーブル補完で視覚プロファイルを取得する。"""
+    """BlockIndex 優先・同梱 26.4.1 数値テーブル補完で面・回転対応の視覚プロファイルを取得する。
+
+    - ``block_or_state``: ブロック ID・BlockState 文字列（例 ``minecraft:oak_log[axis=x]``）・``BlockState``
+    - ``usage``: 7 使用箇所（``USAGE_LOCATIONS``）または ``SEMANTIC_USAGES`` 別名
+    - ``face``: ``VALID_QUERY_FACES``（``auto``/明示面; 明示面優先）
+    """
+    if usage is not None and usage not in _VALID_PROFILE_USAGES:
+        raise WorldForgeError(
+            f"未対応の usage 指定です: {usage!r}（利用可能: {tuple(sorted(_VALID_PROFILE_USAGES))}）"
+        )
+    if face is not None and face not in VALID_QUERY_FACES:
+        raise WorldForgeError(f"未対応の face 指定です: {face!r}")
+
+    if isinstance(block_or_state, BlockState):
+        parsed = block_or_state
+    else:
+        raw_str = str(block_or_state).strip()
+        if "[" in raw_str:
+            parsed = BlockState.parse(raw_str)
+        else:
+            parsed = BlockState.of(normalize_block_id(raw_str))
+
     idx = default_block_index() if index is None else index
-    norm_id = normalize_block_id(block_id)
+    norm_id = parsed.id
+    explicit_props = dict(parsed.properties)
+    has_explicit_state_props = bool(explicit_props)
+    state_oriented = bool(has_explicit_state_props or usage is not None or face is not None)
+
+    raw_face = "auto" if face is None else face
+    target_face = _canonical_target_face(resolve_query_face(raw_face, usage))
+
     rec = idx.get(norm_id)
     if rec is not None:
-        return _profile_from_record(rec)
+        explicit_axis = explicit_props.get("axis")
+        allowed_axes = rec.properties.get("axis")
+        if explicit_axis is not None:
+            if allowed_axes is not None:
+                if explicit_axis not in allowed_axes:
+                    raise WorldForgeError(
+                        f"{norm_id}: 不正な axis 値です: {explicit_axis!r}（許容値: {allowed_axes}）"
+                    )
+            elif explicit_axis not in _VALID_AXIS_VALUES:
+                raise WorldForgeError(f"{norm_id}: 不正な axis 値です: {explicit_axis!r}")
+
+        eff_state = parsed.with_defaults(rec.default_properties)
+        has_axis = "axis" in rec.default_properties or "axis" in rec.properties
+        # 明示軸がなく対象ブロックが該当 axis を持つ場合のみ、pillar -> axis=y / beam -> axis=x を暗黙適用
+        if explicit_axis is None and has_axis:
+            effective_allowed = allowed_axes if allowed_axes is not None else _VALID_AXIS_VALUES
+            if usage == "pillar" and "y" in effective_allowed:
+                eff_state = eff_state.with_property("axis", "y")
+            elif usage == "beam" and "x" in effective_allowed:
+                eff_state = eff_state.with_property("axis", "x")
+
+        # decor で明示面指定がなく側面色が欠損している場合（カーペット等）は上面 (up) へフォールバック
+        if (
+            usage == "decor"
+            and face in (None, "auto")
+            and target_face == "side"
+            and rec.face_oklab.get("side") is None
+            and rec.face_oklab.get("up") is not None
+        ):
+            target_face = "up"
+
+        eff_props = dict(eff_state.properties)
+        model_face, swap_hv = _resolve_model_face_and_swap(
+            norm_id=norm_id,
+            target_face=target_face,
+            explicit_props=explicit_props,
+            eff_props=eff_props,
+            default_props=rec.default_properties,
+            has_axis=has_axis,
+        )
+        return _profile_from_record(
+            rec,
+            target_face=target_face,
+            model_face=model_face,
+            swap_hv=swap_hv,
+            effective_state=eff_state,
+            state_oriented=state_oriented,
+        )
+
+    # 同梱 26.4.1 数値テーブルフォールバック（正確な 74 種 axis 集合で判定）
+    has_axis = norm_id in _KNOWN_XYZ_AXIS_BLOCKS or norm_id in _KNOWN_XZ_AXIS_BLOCKS
+    explicit_axis = explicit_props.get("axis")
+    if explicit_axis is not None:
+        allowed_fallback = ("x", "z") if norm_id in _KNOWN_XZ_AXIS_BLOCKS else ("x", "y", "z")
+        if explicit_axis not in allowed_fallback:
+            raise WorldForgeError(
+                f"{norm_id}: 不正な axis 値です: {explicit_axis!r}（許容値: {allowed_fallback}）"
+            )
 
     _, bundled = load_bundled_visual_attributes(idx.version)
     entry = bundled.get(norm_id)
@@ -250,7 +665,31 @@ def resolve_visual_profile(
         minecraft_version=idx.version,
     )
     deg = sem.get("degradation", {})
-    dir_raw = entry["directionality"]
+    default_props: dict[str, str] = {}
+    if has_axis:
+        default_props["axis"] = "x" if norm_id in _KNOWN_XZ_AXIS_BLOCKS else "y"
+    eff_state = parsed.with_defaults(default_props)
+    if explicit_axis is None and has_axis:
+        allowed_fb = ("x", "z") if norm_id in _KNOWN_XZ_AXIS_BLOCKS else ("x", "y", "z")
+        if usage == "pillar" and "y" in allowed_fb:
+            eff_state = eff_state.with_property("axis", "y")
+        elif usage == "beam" and "x" in allowed_fb:
+            eff_state = eff_state.with_property("axis", "x")
+    eff_props = dict(eff_state.properties)
+    model_face, swap_hv = _resolve_model_face_and_swap(
+        norm_id=norm_id,
+        target_face=target_face,
+        explicit_props=explicit_props,
+        eff_props=eff_props,
+        default_props=default_props,
+        has_axis=has_axis,
+    )
+
+    _, bundled_faces = load_bundled_face_visual_attributes(idx.version)
+    fv = _lookup_bundled_face_visual(bundled_faces.get(norm_id), model_face, entry)
+    src_entry = fv if fv is not None else entry
+    dir_raw = src_entry["directionality"]
+    dir_kind = _swap_hv_kind(str(dir_raw["kind"])) if swap_hv else str(dir_raw["kind"])
     return VisualProfile(
         block_id=norm_id,
         material=mat,
@@ -258,19 +697,23 @@ def resolve_visual_profile(
         texture=str(sem.get("texture", "other")),
         degradation_kind=str(deg.get("kind", "none")),
         degradation_stage=str(deg.get("stage", "clean")),
-        processing_level=float(entry["processingLevel"]),
-        pattern_regularity=float(entry["patternRegularity"]),
-        surface_roughness=float(entry["surfaceRoughness"]),
-        pattern_scale=float(entry["patternScale"]),
-        directionality_kind=str(dir_raw["kind"]),
+        processing_level=float(src_entry["processingLevel"]),
+        pattern_regularity=float(src_entry["patternRegularity"]),
+        surface_roughness=float(src_entry["surfaceRoughness"]),
+        pattern_scale=float(src_entry["patternScale"]),
+        directionality_kind=dir_kind,
         directionality_strength=float(dir_raw["strength"]),
-        visual_complexity=float(entry["visualComplexity"]),
-        metallic_gloss=float(entry["metallicGloss"]),
-        border_prominence=float(entry["borderProminence"]),
+        visual_complexity=float(src_entry["visualComplexity"]),
+        metallic_gloss=float(src_entry["metallicGloss"]),
+        border_prominence=float(src_entry["borderProminence"]),
         side_oklab=None,
         oxidation_waxed_chain=copper_oxidation_chain(norm_id, waxed=True),
         theme_affinity=MappingProxyType(dict(entry["themeAffinity"])),
-        has_axis=path.endswith(_BARK_WOOD_SUFFIXES) or path.endswith("bamboo_block"),
+        has_axis=has_axis,
+        target_face=target_face,
+        target_oklab=None,
+        effective_state=eff_state,
+        state_oriented=state_oriented,
     )
 
 
@@ -351,8 +794,14 @@ def _has_facing_property(rec: BlockRecordV3 | None) -> bool:
 
 
 def oriented_directionality_kind(profile: VisualProfile) -> str:
-    """軸付き木材は水平接線軸へ 90 度回転後の実測方向性（vertical <-> horizontal）へ変換する。"""
+    """軸付き木材は水平接線軸へ 90 度回転後の実測方向性（vertical <-> horizontal）へ変換する。
+
+    ``profile.state_oriented=True``（状態・用途・面指定による回転解決済み）の場合は二重反転を防止し、
+    そのまま ``profile.directionality_kind`` を返す。
+    """
     kind = profile.directionality_kind
+    if profile.state_oriented:
+        return kind
     if profile.material == "wood" and profile.has_axis:
         if kind == "vertical":
             return "horizontal"
@@ -639,6 +1088,8 @@ def _is_chroma_exempt_weather_pair(
     *,
     max_lightness_diff: float,
     max_chroma_diff: float,
+    usage: str | None = None,
+    face: str | None = None,
 ) -> bool:
     """色度差免除対象（同一銅酸化連鎖、または苔/ひび除去基底同士が明度・色度条件を満たすペア）か判定する。"""
     if pa.oxidation_waxed_chain is not None and pa.oxidation_waxed_chain == pb.oxidation_waxed_chain:
@@ -649,31 +1100,29 @@ def _is_chroma_exempt_weather_pair(
     base_b = id_b.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
     if base_a == base_b:
         return True
-    clean_a = _resolve_visual_profile(f"minecraft:{base_a}", index)
-    clean_b = _resolve_visual_profile(f"minecraft:{base_b}", index)
-    if (
-        clean_a is None
-        or clean_b is None
-        or clean_a.side_oklab is None
-        or clean_b.side_oklab is None
-    ):
+    clean_a = resolve_visual_profile(f"minecraft:{base_a}", index, usage=usage, face=face)
+    clean_b = resolve_visual_profile(f"minecraft:{base_b}", index, usage=usage, face=face)
+    if clean_a is None or clean_b is None:
         return False
-    clean_dl = abs(clean_a.side_oklab[0] - clean_b.side_oklab[0])
-    clean_dc = math.hypot(
-        clean_a.side_oklab[1] - clean_b.side_oklab[1],
-        clean_a.side_oklab[2] - clean_b.side_oklab[2],
-    )
+    lab_a = clean_a.target_oklab if clean_a.target_oklab is not None else clean_a.side_oklab
+    lab_b = clean_b.target_oklab if clean_b.target_oklab is not None else clean_b.side_oklab
+    if lab_a is None or lab_b is None:
+        return False
+    clean_dl = abs(lab_a[0] - lab_b[0])
+    clean_dc = math.hypot(lab_a[1] - lab_b[1], lab_a[2] - lab_b[2])
     return clean_dl <= max_lightness_diff and clean_dc <= max_chroma_diff
 
 
 def compute_mixing_compatibility(
-    block_a: str,
-    block_b: str,
+    block_a: str | BlockState,
+    block_b: str | BlockState,
     index: BlockIndex | None = None,
     *,
     min_score: float | None = None,
     tolerance: AttributeTolerance | None = None,
     allow_fantasy: bool = False,
+    usage: str | None = None,
+    face: str | None = None,
 ) -> MixingCompatibilityResult:
     """2 ブロックを同一面内へ混色できるか（混合適性）を評価する。
 
@@ -681,8 +1130,10 @@ def compute_mixing_compatibility(
     加工度を含む相関 5 属性は代表主軸＋減衰残差で連続減点評価する。
     """
     idx = default_block_index() if index is None else index
-    id_a = normalize_block_id(block_a)
-    id_b = normalize_block_id(block_b)
+    raw_a = block_a.to_string() if isinstance(block_a, BlockState) else str(block_a)
+    raw_b = block_b.to_string() if isinstance(block_b, BlockState) else str(block_b)
+    id_a = block_a.id if isinstance(block_a, BlockState) else normalize_block_id(raw_a.split("[", 1)[0])
+    id_b = block_b.id if isinstance(block_b, BlockState) else normalize_block_id(raw_b.split("[", 1)[0])
 
     max_l = tolerance.max_lightness_diff if tolerance is not None else MAX_LIGHTNESS_DIFF
     max_c = tolerance.max_chroma_diff if tolerance is not None else MAX_CHROMA_DIFF
@@ -703,8 +1154,8 @@ def compute_mixing_compatibility(
             reasons=("excluded_block",),
         )
 
-    pa = resolve_visual_profile(id_a, idx)
-    pb = resolve_visual_profile(id_b, idx)
+    pa = resolve_visual_profile(block_a, idx, usage=usage, face=face)
+    pb = resolve_visual_profile(block_b, idx, usage=usage, face=face)
     if _is_non_architectural_mixing_block(id_a, pa) or _is_non_architectural_mixing_block(id_b, pb):
         return MixingCompatibilityResult(
             block_a=id_a,
@@ -722,7 +1173,7 @@ def compute_mixing_compatibility(
             reasons=("unknown_block",),
         )
 
-    if id_a == id_b:
+    if id_a == id_b and pa.effective_state == pb.effective_state:
         return MixingCompatibilityResult(
             block_a=id_a,
             block_b=id_b,
@@ -736,7 +1187,9 @@ def compute_mixing_compatibility(
 
     mat_prox = _mixing_material_prox(pa, pb)
     proc_diff = round(abs(pa.processing_level - pb.processing_level), 6)
-    if pa.side_oklab is None or pb.side_oklab is None:
+    lab_a = pa.target_oklab if pa.target_oklab is not None else pa.side_oklab
+    lab_b = pb.target_oklab if pb.target_oklab is not None else pb.side_oklab
+    if lab_a is None or lab_b is None:
         return MixingCompatibilityResult(
             block_a=id_a,
             block_b=id_b,
@@ -747,8 +1200,8 @@ def compute_mixing_compatibility(
             lightness_diff=None,
         )
 
-    light_diff = round(abs(pa.side_oklab[0] - pb.side_oklab[0]), 6)
-    chroma_diff = math.hypot(pa.side_oklab[1] - pb.side_oklab[1], pa.side_oklab[2] - pb.side_oklab[2])
+    light_diff = round(abs(lab_a[0] - lab_b[0]), 6)
+    chroma_diff = math.hypot(lab_a[1] - lab_b[1], lab_a[2] - lab_b[2])
     weather_pair = _is_chroma_exempt_weather_pair(
         id_a,
         id_b,
@@ -757,6 +1210,8 @@ def compute_mixing_compatibility(
         idx,
         max_lightness_diff=max_l,
         max_chroma_diff=max_c,
+        usage=usage,
+        face=face,
     )
 
     hard_reasons: list[str] = []
@@ -780,8 +1235,8 @@ def compute_mixing_compatibility(
             lightness_diff=light_diff,
         )
 
-    chroma_a = math.hypot(pa.side_oklab[1], pa.side_oklab[2])
-    chroma_b = math.hypot(pb.side_oklab[1], pb.side_oklab[2])
+    chroma_a = math.hypot(lab_a[1], lab_a[2])
+    chroma_b = math.hypot(lab_b[1], lab_b[2])
     alpha_achrom = max(0.0, 1.0 - min(chroma_a, chroma_b) / 0.005)
 
     chroma_eff = 0.0 if weather_pair else chroma_diff
@@ -844,24 +1299,34 @@ def compute_mixing_compatibility(
 
 
 def validate_layer_group_mixing(
-    block_ids: Sequence[str],
+    block_ids: Sequence[str | BlockState],
     index: BlockIndex | None = None,
     *,
     min_score: float | None = None,
     tolerance: AttributeTolerance | None = None,
     allow_fantasy: bool = False,
+    usage: str | None = None,
+    face: str | None = None,
 ) -> LayerGroupMixingReport:
     """通常層・変化層・湿潤層・上面層など採用候補同士の全ペアを混合適性検査する。"""
     idx = default_block_index() if index is None else index
+    unique_items: list[str | BlockState] = []
     unique_ids: list[str] = []
     seen: set[str] = set()
-    for raw_id in block_ids:
-        norm = normalize_block_id(raw_id)
-        if norm not in seen:
-            seen.add(norm)
-            unique_ids.append(norm)
+    for raw_item in block_ids:
+        if isinstance(raw_item, BlockState):
+            key = raw_item.to_string()
+            label = key
+        else:
+            raw_s = str(raw_item).strip()
+            key = BlockState.parse(raw_s).to_string() if "[" in raw_s else normalize_block_id(raw_s)
+            label = key
+        if key not in seen:
+            seen.add(key)
+            unique_items.append(raw_item)
+            unique_ids.append(label)
 
-    if len(unique_ids) < 2:
+    if len(unique_items) < 2:
         return LayerGroupMixingReport(
             block_ids=tuple(unique_ids),
             compatible=True,
@@ -873,15 +1338,17 @@ def validate_layer_group_mixing(
 
     pairs: list[MixingCompatibilityResult] = []
     incompatible: list[MixingCompatibilityResult] = []
-    for i in range(len(unique_ids)):
-        for j in range(i + 1, len(unique_ids)):
+    for i in range(len(unique_items)):
+        for j in range(i + 1, len(unique_items)):
             res = compute_mixing_compatibility(
-                unique_ids[i],
-                unique_ids[j],
+                unique_items[i],
+                unique_items[j],
                 idx,
                 min_score=min_score,
                 tolerance=tolerance,
                 allow_fantasy=allow_fantasy,
+                usage=usage,
+                face=face,
             )
             pairs.append(res)
             if not res.compatible:
@@ -1713,6 +2180,7 @@ class MaterialPaletteResolver:
             eff_tolerance = auto_tolerance
 
         eff_min_score: float | None = None if eff_tolerance is not None else self._min_mixing_score
+        slot_face = "up" if slot == "floor" else "side"
 
         # 銅系は 4 段階酸化連鎖の全ペア混合適性を検証し、不適合時は単一主材質へフォールバックする
         if primary_rec.oxidation_waxed_chain is not None:
@@ -1722,6 +2190,8 @@ class MaterialPaletteResolver:
                 min_score=eff_min_score,
                 tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
+                usage=slot,
+                face=slot_face,
             )
             if ox_report.compatible:
                 return ResolvedSlot(
@@ -1742,6 +2212,8 @@ class MaterialPaletteResolver:
                 min_score=eff_min_score,
                 tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
+                usage=slot,
+                face=slot_face,
             )
             return ResolvedSlot(
                 slot=slot,
@@ -1756,8 +2228,14 @@ class MaterialPaletteResolver:
                 resolved_tolerance=eff_tolerance,
             )
 
-        # 1. 変化材質候補を BlockIndex.select() から収集（加工度横断の同系統候補も含める）
-        side_oklab = primary_rec.face_oklab.get("side")
+        # 1. 変化材質候補を BlockIndex.select() から収集（floor は up 面 OKLab・面属性で評価）
+        primary_prof = resolve_visual_profile(primary, self._index, usage=slot, face=slot_face)
+        assert primary_prof is not None
+        target_face_oklab = (
+            primary_prof.target_oklab
+            if primary_prof.target_oklab is not None
+            else primary_rec.face_oklab.get(slot_face)
+        )
         var_candidates: list[ScoredBlockCandidate] = list(
             self._index.select(
                 BlockSelectionQuery(
@@ -1768,10 +2246,11 @@ class MaterialPaletteResolver:
                     ),
                     soft=SoftConstraints(
                         usage=slot,
-                        target_oklab=side_oklab,
+                        face=slot_face,
+                        target_oklab=target_face_oklab,
                         material=primary_rec.material,
-                        processing_level=primary_rec.processing_level,
-                        roughness=primary_rec.surface_roughness,
+                        processing_level=primary_prof.processing_level,
+                        roughness=primary_prof.surface_roughness,
                         theme=theme,
                         prefer_waxed=True,
                     ),
@@ -1790,7 +2269,8 @@ class MaterialPaletteResolver:
                     ),
                     soft=SoftConstraints(
                         usage=slot,
-                        target_oklab=side_oklab,
+                        face=slot_face,
+                        target_oklab=target_face_oklab,
                         material=primary_rec.material,
                         sub_material=(
                             primary_rec.sub_material
@@ -1815,7 +2295,8 @@ class MaterialPaletteResolver:
                         ),
                         soft=SoftConstraints(
                             usage=slot,
-                            target_oklab=side_oklab,
+                            face=slot_face,
+                            target_oklab=target_face_oklab,
                             sub_material="quartz",
                             theme=theme,
                             prefer_waxed=True,
@@ -1836,9 +2317,10 @@ class MaterialPaletteResolver:
                             ),
                             soft=SoftConstraints(
                                 usage=slot,
-                                target_oklab=side_oklab,
+                                face=slot_face,
+                                target_oklab=target_face_oklab,
                                 material=primary_rec.material,
-                                processing_level=primary_rec.processing_level,
+                                processing_level=primary_prof.processing_level,
                                 degradation=deg_kind,
                                 prefer_waxed=True,
                             ),
@@ -1855,8 +2337,6 @@ class MaterialPaletteResolver:
             prev = best_select_score.get(c.block_id, -1.0)
             if c.score > prev:
                 best_select_score[c.block_id] = c.score
-
-        primary_prof = _profile_from_record(primary_rec)
 
         # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出
         ranked_vars: list[tuple[float, str]] = []
@@ -1885,7 +2365,9 @@ class MaterialPaletteResolver:
                 continue
             if theme == "industrial" and cand_rec.material != primary_rec.material:
                 continue
-            cand_prof = _profile_from_record(cand_rec)
+            cand_prof = resolve_visual_profile(cand_id, self._index, usage=slot, face=slot_face)
+            if cand_prof is None:
+                continue
             # 自動壁面変化材において、木材（material == "wood"）は同樹種限定
             if primary_rec.material == "wood" and not _is_same_wood_species(primary_prof, cand_prof):
                 continue
@@ -1902,6 +2384,8 @@ class MaterialPaletteResolver:
                 min_score=eff_min_score,
                 tolerance=eff_tolerance,
                 allow_fantasy=intent.allow_fantasy,
+                usage=slot,
+                face=slot_face,
             )
             if not mix.compatible:
                 continue
@@ -1923,6 +2407,8 @@ class MaterialPaletteResolver:
                     min_score=eff_min_score,
                     tolerance=eff_tolerance,
                     allow_fantasy=intent.allow_fantasy,
+                    usage=slot,
+                    face=slot_face,
                 ).compatible
                 for existing in accepted_group
             ):
@@ -1941,9 +2427,10 @@ class MaterialPaletteResolver:
                     ),
                     soft=SoftConstraints(
                         usage=slot,
-                        target_oklab=side_oklab,
+                        face=slot_face,
+                        target_oklab=target_face_oklab,
                         material=primary_rec.material,
-                        processing_level=primary_rec.processing_level,
+                        processing_level=primary_prof.processing_level,
                         degradation="mossy",
                         prefer_waxed=True,
                     ),
@@ -1973,6 +2460,8 @@ class MaterialPaletteResolver:
                         min_score=eff_min_score,
                         tolerance=eff_tolerance,
                         allow_fantasy=intent.allow_fantasy,
+                        usage=slot,
+                        face=slot_face,
                     ).compatible
                     for existing in accepted_group
                 ):
@@ -1997,6 +2486,8 @@ class MaterialPaletteResolver:
             min_score=eff_min_score,
             tolerance=eff_tolerance,
             allow_fantasy=intent.allow_fantasy,
+            usage=slot,
+            face=slot_face,
         )
 
         return ResolvedSlot(

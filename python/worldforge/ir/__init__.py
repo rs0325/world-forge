@@ -160,6 +160,7 @@ from worldforge.ir.distance_fields import (
     required_gradient_halo,
 )
 from worldforge.ir.palette_resolver import (
+    USAGE_LOCATIONS,
     DirectionalAccentAdjustment,
     VisualProfile,
     compute_directional_accent_adjustment,
@@ -260,6 +261,7 @@ __all__ = [
     "SOURCE_ID_VEGETATION",
     "STAGES",
     "TREE_CANOPY_RADIUS",
+    "USAGE_LOCATIONS",
     "VALID_GRADING_STRATEGIES",
     "VALID_LARGE_TERRAIN_PRESETS",
     "VALID_TERRAIN_KINDS",

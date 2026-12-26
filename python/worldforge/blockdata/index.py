@@ -29,7 +29,9 @@ from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _is_nether, extra
 from worldforge.blockdata.store import load_full_blockdata_v3
 from worldforge.blockdata.texture_metrics import (
     DIRECTIONALITY_KINDS,
+    decode_face_visual_entry,
     estimate_visual_attributes,
+    load_bundled_face_visual_attributes,
     load_bundled_visual_attributes,
 )
 from worldforge.contracts.types import (
@@ -41,10 +43,52 @@ from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 
-VALID_QUERY_FACES: frozenset[str] = frozenset((*FACE_ORDER, "top", "bottom", "side"))
+_CONCRETE_QUERY_FACES: tuple[str, ...] = (*FACE_ORDER, "top", "bottom", "side")
+VALID_QUERY_FACES: frozenset[str] = frozenset((*_CONCRETE_QUERY_FACES, "auto"))
 SIDE_FACES: tuple[str, ...] = ("north", "south", "west", "east")
 FANTASY_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
 MAX_LIMIT = 50
+
+
+def resolve_query_face(face: str, usage: str | None = None) -> str:
+    """``SoftConstraints.face`` / クエリ面指定を実評価面（``up/down/side/north/...``）へ解決する。
+
+    ``face="auto"`` のとき ``floor`` / ``terrain`` は ``up``、``ceiling`` は ``down``、
+    それ以外は ``side`` を返す。明示 ``face`` 指定がある場合はそのまま優先する。
+    """
+    if face not in VALID_QUERY_FACES:
+        raise WorldForgeError(f"未対応の face 指定です: {face!r}")
+    if face != "auto":
+        return face
+    if usage in ("floor", "terrain"):
+        return "up"
+    if usage == "ceiling":
+        return "down"
+    return "side"
+
+
+def _face_visual_lookup_keys(face: str) -> tuple[str, ...]:
+    if face in ("up", "top"):
+        return ("up", "end")
+    if face in ("down", "bottom"):
+        return ("down", "end")
+    if face in SIDE_FACES:
+        return (face, "side")
+    return ("side",)
+
+
+def resolve_record_face_visual(
+    rec: BlockRecordV3,
+    face: str,
+) -> Mapping[str, Any] | None:
+    """``BlockRecordV3.face_visuals`` から対象面の視覚属性辞書を取得する（差分なしなら ``None``）。"""
+    if not rec.face_visuals:
+        return None
+    for key in _face_visual_lookup_keys(face):
+        entry = rec.face_visuals.get(key)
+        if entry is not None:
+            return entry
+    return None
 
 SupportLevel = Literal["full", "center", "rigid", "carpetSupport"]
 AvailableSupport = Literal["any", "none", "center_down", "rigid_down", "full_side"]
@@ -207,6 +251,9 @@ class BlockRecordV3:
     theme_affinity: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
     visual_attribute_source: str = "estimated"
     visual_attribute_minecraft_version: str = DEFAULT_MINECRAFT_VERSION
+    face_visuals: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 _FUNCTIONAL_BLOCKS = frozenset({
@@ -275,7 +322,7 @@ class SoftConstraints:
     target_oklab: tuple[float, float, float] | None = None
     target_hex: str | None = None
     target_color: str | None = None
-    face: str = "side"
+    face: str = "auto"
     material: str | None = None
     sub_material: str | None = None
     texture: str | None = None
@@ -651,7 +698,7 @@ class BlockIndex:
         count = len(ordered)
         self._oklab: dict[str, np.ndarray] = {}
         self._has_color: dict[str, np.ndarray] = {}
-        for face in VALID_QUERY_FACES:
+        for face in _CONCRETE_QUERY_FACES:
             arr = np.full((count, 3), np.nan, dtype=np.float32)
             has = np.zeros(count, dtype=bool)
             for idx, rec in enumerate(ordered):
@@ -796,6 +843,21 @@ class BlockIndex:
                 visual_raw = base_visual
             dir_raw = visual_raw.get("directionality", {})
             theme_raw = visual_raw.get("themeAffinity", {})
+            raw_face_attrs = attrs.get("faceAttributes")
+            if not isinstance(raw_face_attrs, Mapping) and not has_all_visual:
+                has_custom_override = any(
+                    k in attrs for k in (*_VISUAL_SCALAR_KEYS, "directionality")
+                )
+                if not has_custom_override:
+                    _, bundled_face_map = load_bundled_face_visual_attributes(version)
+                    raw_face_attrs = bundled_face_map.get(block_id)
+            frozen_face_visuals: dict[str, Mapping[str, Any]] = {}
+            if isinstance(raw_face_attrs, Mapping):
+                for fk, fv in raw_face_attrs.items():
+                    decoded = decode_face_visual_entry(fv, base=visual_raw)
+                    if isinstance(decoded.get("directionality"), Mapping):
+                        decoded["directionality"] = MappingProxyType(dict(decoded["directionality"]))
+                    frozen_face_visuals[str(fk)] = MappingProxyType(decoded)
             sp_raw = raw.get("supportProfiles", ())
             frozen_profiles = tuple(
                 MappingProxyType(
@@ -852,6 +914,7 @@ class BlockIndex:
                     visual_attribute_minecraft_version=str(
                         visual_raw.get("minecraftVersion", version)
                     ),
+                    face_visuals=MappingProxyType(frozen_face_visuals),
                 )
             )
 
@@ -899,8 +962,7 @@ class BlockIndex:
     def search(self, query: SearchQuery | None = None) -> tuple[SearchCandidate, ...]:
         """6 面 / 集約面 OKLab 知覚最近傍検索＋タグ/半透明/材質フィルタを実行する。"""
         q = SearchQuery() if query is None else query
-        if q.face not in VALID_QUERY_FACES:
-            raise WorldForgeError(f"未対応の face 指定です: {q.face!r}")
+        eff_face = resolve_query_face(q.face)
         if not 1 <= q.limit <= MAX_LIMIT:
             raise WorldForgeError(f"limit は 1〜{MAX_LIMIT} の範囲で指定してください: {q.limit}")
         if q.target_oklab is not None and q.target_hex is not None:
@@ -940,7 +1002,7 @@ class BlockIndex:
             mask &= inc_union
 
         if target_vec is not None:
-            mask &= self._has_color[q.face]
+            mask &= self._has_color[eff_face]
 
         if q.shapes is not None:
             shape_union = np.zeros(count, dtype=bool)
@@ -979,15 +1041,15 @@ class BlockIndex:
             return ()
 
         if target_vec is not None:
-            diff = self._oklab[q.face][indices] - target_vec
+            diff = self._oklab[eff_face][indices] - target_vec
             distances = np.sqrt(np.einsum("ij,ij->i", diff, diff))
             order = np.argsort(distances, kind="stable")[: q.limit]
             return tuple(
-                self._build_candidate(int(idx), q.face, round(float(dist), 6))
+                self._build_candidate(int(idx), eff_face, round(float(dist), 6))
                 for idx, dist in zip(indices[order], distances[order], strict=True)
             )
 
-        return tuple(self._build_candidate(int(idx), q.face, None) for idx in indices[: q.limit])
+        return tuple(self._build_candidate(int(idx), eff_face, None) for idx in indices[: q.limit])
 
     def select(
         self, query: BlockSelectionQuery | None = None
@@ -997,8 +1059,7 @@ class BlockIndex:
         hard = q.hard
         soft = q.soft
 
-        if soft.face not in VALID_QUERY_FACES:
-            raise WorldForgeError(f"未対応の face 指定です: {soft.face!r}")
+        eff_face = resolve_query_face(soft.face, soft.usage)
         if not 1 <= q.limit <= MAX_LIMIT:
             raise WorldForgeError(f"limit は 1〜{MAX_LIMIT} の範囲で指定してください: {q.limit}")
         if hard.available_support not in VALID_AVAILABLE_SUPPORTS:
@@ -1214,8 +1275,25 @@ class BlockIndex:
             weighted_sum = 0.0
             raw_color_dist: float | None = None
 
+            fv = resolve_record_face_visual(rec, eff_face)
+            eff_proc = float(fv["processingLevel"]) if fv is not None else rec.processing_level
+            eff_rough = float(fv["surfaceRoughness"]) if fv is not None else rec.surface_roughness
+            eff_reg = float(fv["patternRegularity"]) if fv is not None else rec.pattern_regularity
+            eff_scale = float(fv["patternScale"]) if fv is not None else rec.pattern_scale
+            eff_dir_kind = (
+                str(fv["directionality"]["kind"]) if fv is not None else rec.directionality_kind
+            )
+            eff_dir_strength = (
+                float(fv["directionality"]["strength"])
+                if fv is not None
+                else rec.directionality_strength
+            )
+            eff_comp = float(fv["visualComplexity"]) if fv is not None else rec.visual_complexity
+            eff_gloss = float(fv["metallicGloss"]) if fv is not None else rec.metallic_gloss
+            eff_border = float(fv["borderProminence"]) if fv is not None else rec.border_prominence
+
             if target_vec is not None:
-                med = rec.face_oklab.get(soft.face)
+                med = rec.face_oklab.get(eff_face)
                 if med is not None:
                     dL = med[0] - target_vec[0]
                     da = med[1] - target_vec[1]
@@ -1254,31 +1332,31 @@ class BlockIndex:
                 weighted_sum += weights.degradation * s_deg
 
             if soft.processing_level is not None and weights.processing_level > 0.0:
-                s_proc = max(0.0, 1.0 - abs(rec.processing_level - float(soft.processing_level)))
+                s_proc = max(0.0, 1.0 - abs(eff_proc - float(soft.processing_level)))
                 breakdown["processing_level"] = round(s_proc, 6)
                 weighted_sum += weights.processing_level * s_proc
 
             if soft.roughness is not None and weights.roughness > 0.0:
-                s_rough = max(0.0, 1.0 - abs(rec.surface_roughness - float(soft.roughness)))
+                s_rough = max(0.0, 1.0 - abs(eff_rough - float(soft.roughness)))
                 breakdown["roughness"] = round(s_rough, 6)
                 weighted_sum += weights.roughness * s_rough
 
             if soft.regularity is not None and weights.regularity > 0.0:
-                s_reg = max(0.0, 1.0 - abs(rec.pattern_regularity - float(soft.regularity)))
+                s_reg = max(0.0, 1.0 - abs(eff_reg - float(soft.regularity)))
                 breakdown["regularity"] = round(s_reg, 6)
                 weighted_sum += weights.regularity * s_reg
 
             if soft.pattern_scale is not None and weights.pattern_scale > 0.0:
-                s_scale = max(0.0, 1.0 - abs(rec.pattern_scale - float(soft.pattern_scale)))
+                s_scale = max(0.0, 1.0 - abs(eff_scale - float(soft.pattern_scale)))
                 breakdown["pattern_scale"] = round(s_scale, 6)
                 weighted_sum += weights.pattern_scale * s_scale
 
             if soft.directionality is not None and weights.directionality > 0.0:
-                if rec.directionality_kind == soft.directionality:
+                if eff_dir_kind == soft.directionality:
                     s_dir = (
-                        max(0.0, 1.0 - 0.5 * rec.directionality_strength)
+                        max(0.0, 1.0 - 0.5 * eff_dir_strength)
                         if soft.directionality == "isotropic"
-                        else min(1.0, 0.5 + 0.5 * rec.directionality_strength)
+                        else min(1.0, 0.5 + 0.5 * eff_dir_strength)
                     )
                 else:
                     s_dir = 0.15
@@ -1286,17 +1364,17 @@ class BlockIndex:
                 weighted_sum += weights.directionality * s_dir
 
             if soft.visual_complexity is not None and weights.visual_complexity > 0.0:
-                s_comp = max(0.0, 1.0 - abs(rec.visual_complexity - float(soft.visual_complexity)))
+                s_comp = max(0.0, 1.0 - abs(eff_comp - float(soft.visual_complexity)))
                 breakdown["visual_complexity"] = round(s_comp, 6)
                 weighted_sum += weights.visual_complexity * s_comp
 
             if soft.metallic_gloss is not None and weights.metallic_gloss > 0.0:
-                s_gloss = max(0.0, 1.0 - abs(rec.metallic_gloss - float(soft.metallic_gloss)))
+                s_gloss = max(0.0, 1.0 - abs(eff_gloss - float(soft.metallic_gloss)))
                 breakdown["metallic_gloss"] = round(s_gloss, 6)
                 weighted_sum += weights.metallic_gloss * s_gloss
 
             if soft.border_prominence is not None and weights.border_prominence > 0.0:
-                s_border = max(0.0, 1.0 - abs(rec.border_prominence - float(soft.border_prominence)))
+                s_border = max(0.0, 1.0 - abs(eff_border - float(soft.border_prominence)))
                 breakdown["border_prominence"] = round(s_border, 6)
                 weighted_sum += weights.border_prominence * s_border
 
@@ -1311,8 +1389,8 @@ class BlockIndex:
                 score *= 0.75
 
             # 大面積 wall / floor では過度な縁取り (borderProminence) を穏やかに抑制する
-            if suppress_large_surface_border and rec.border_prominence > 0.55:
-                excess = (rec.border_prominence - 0.55) / 0.45
+            if suppress_large_surface_border and eff_border > 0.55:
+                excess = (eff_border - 0.55) / 0.45
                 score *= 1.0 - 0.12 * excess
 
             # 銅酸化ブロックに対する waxed 選好（スコア順序の微小バイアス、0..1 の範囲を維持）
@@ -1333,7 +1411,7 @@ class BlockIndex:
                 material=rec.material,
                 sub_material=rec.sub_material,
                 texture=rec.texture,
-                median_oklab=rec.face_oklab.get(soft.face),
+                median_oklab=rec.face_oklab.get(eff_face),
                 color_distance=raw_color_dist,
                 translucent=rec.translucent,
                 context_tags=rec.context_tags,
