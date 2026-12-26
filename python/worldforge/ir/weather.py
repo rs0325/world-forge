@@ -26,11 +26,13 @@ from worldforge.blockdata.classification import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
-from worldforge.ir.shaders import (
-    _compute_exposure_mask,
-    _compute_water_distances,
-    is_shape_and_property_compatible,
+from worldforge.ir.distance_fields import (
+    compute_exposure_mask,
+    compute_ground_distance_factor,
+    compute_water_distances,
+    compute_water_proximity_factor,
 )
+from worldforge.ir.shaders import is_shape_and_property_compatible
 from worldforge.ir.terrain import fbm_3d
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -329,8 +331,8 @@ def apply_weather(
     check_size = check_box.size
 
     max_water_r = max(water_radius, ox_water_radius)
-    water_distances = _compute_water_distances(volume, max_water_r) if max_water_r > 0 else None
-    exposure = _compute_exposure_mask(volume, world_bounds)
+    water_distances = compute_water_distances(volume, max_water_r) if max_water_r > 0 else None
+    exposure = compute_exposure_mask(volume, world_bounds)
 
     # 世界座標 3D 配列でゼロ平均 fBm 変調場 & 空間相関しきい値場を一括生成
     ys = (np.arange(check_size.y, dtype=np.float32) + float(check_min.y))[:, None, None]
@@ -389,19 +391,14 @@ def apply_weather(
                 water_factor = 0.0
                 if water_distances is not None and water_radius > 0:
                     dist = int(water_distances[vol_idx])
-                    if dist <= water_radius:
-                        water_factor = water_weight * max(0.0, 1.0 - dist / float(water_radius))
+                    water_factor = water_weight * compute_water_proximity_factor(dist, water_radius)
 
                 base_y = (
                     int(ground_height[(wx, wz)])
                     if isinstance(ground_height, Mapping)
                     else int(ground_height)
                 )
-                ground_factor = (
-                    ground_weight * max(0.0, 1.0 - max(0, wy - base_y) / float(ground_range))
-                    if ground_range > 0
-                    else 0.0
-                )
+                ground_factor = ground_weight * compute_ground_distance_factor(wy, base_y, ground_range)
 
                 # すべての強度式を age * amount * (...) の乗算ゲートとする
                 moss_base = min(
@@ -472,10 +469,9 @@ def apply_weather(
                             ox_water_f = 0.0
                             if water_distances is not None and ox_water_radius > 0:
                                 dist = int(water_distances[vol_idx])
-                                if dist <= ox_water_radius:
-                                    ox_water_f = ox_water_weight * max(
-                                        0.0, 1.0 - dist / float(ox_water_radius)
-                                    )
+                                ox_water_f = ox_water_weight * compute_water_proximity_factor(
+                                    dist, ox_water_radius
+                                )
                             ox_base = min(
                                 1.0,
                                 age

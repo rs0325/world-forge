@@ -209,11 +209,17 @@ class GradientDirectionSpec:
             raise ValueError(f"center は有限の 3 要素タプルである必要があります: {self.center!r}")
 
     @classmethod
-    def from_dict(cls, data: str | Mapping[str, Any] | GradientDirectionSpec) -> GradientDirectionSpec:
+    def from_dict(
+        cls,
+        data: str | list[float] | tuple[float, float, float] | Mapping[str, Any] | GradientDirectionSpec,
+    ) -> GradientDirectionSpec:
         if isinstance(data, GradientDirectionSpec):
             return data
         if isinstance(data, str):
             return cls(kind=data)  # type: ignore[arg-type]
+        if isinstance(data, (list, tuple)):
+            vec = _parse_vec3_tuple(data, "gradient_direction")
+            return cls(kind="vector", vector=vec)
         kind = str(data.get("kind", "vertical"))
         invert = bool(data.get("invert", False))
         vector = _parse_vec3_tuple(data.get("vector"), "gradient_direction.vector")

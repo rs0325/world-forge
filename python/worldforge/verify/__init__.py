@@ -48,6 +48,10 @@ from worldforge.verify.semantic import (
     detect_forbidden_blocks,
     detect_vanilla_survival_violations,
 )
+from worldforge.verify.texturing import (
+    TexturingQualityReport,
+    evaluate_texturing_quality,
+)
 from worldforge.verify.traversal import (
     MAX_STEP_DOWN_16,
     MAX_STEP_UP_16,
@@ -76,6 +80,7 @@ __all__ = [
     "PinholeCandidate",
     "STRUCTURAL_CORBEL_WEIGHT",
     "ShapeResolver",
+    "TexturingQualityReport",
     "TraversalAnalysis",
     "VERTICAL_SUPPORT_WEIGHT",
     "VerificationEngine",
@@ -96,6 +101,7 @@ __all__ = [
     "detect_traversal_unreachable",
     "detect_ungrounded_components",
     "detect_vanilla_survival_violations",
+    "evaluate_texturing_quality",
     "extract_non_air_cells",
     "face_contact_pixels",
     "has_canonical_support",

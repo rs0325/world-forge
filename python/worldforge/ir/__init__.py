@@ -144,12 +144,26 @@ from worldforge.ir.schema import (
     SecondaryMassSpec,
     load_parts_catalog,
 )
+from worldforge.ir.distance_fields import (
+    compute_boundary_distances,
+    compute_exposure_mask,
+    compute_gradient_potential,
+    compute_ground_distance_factor,
+    compute_l1_distance_field,
+    compute_opening_distances,
+    compute_pillar_distances,
+    compute_water_distances,
+    compute_water_proximity_factor,
+    hash_grid_3d_unit,
+    required_gradient_halo,
+)
 from worldforge.ir.shaders import (
     CopperOxidationRule,
     MaterialLayerRule,
     MaterialShader,
     ShaderApplyReport,
     apply_material_shader,
+    compute_rule_ratio_thresholds,
     derive_shape_variant_id,
     is_block_excluded,
     is_shape_and_property_compatible,

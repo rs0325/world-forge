@@ -144,7 +144,134 @@
         "required_family_shapes": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "texturing": { "$ref": "#/$defs/TexturingParams" },
+        "surfaceScale": { "$ref": "#/$defs/SurfaceScaleContext" },
+        "surface_scale": { "$ref": "#/$defs/SurfaceScaleContext" }
+      }
+    },
+    "SurfaceScaleContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shortSide": { "type": "number", "exclusiveMinimum": 0.0 },
+        "short_side": { "type": "number", "exclusiveMinimum": 0.0 },
+        "longSide": { "type": "number", "exclusiveMinimum": 0.0 },
+        "long_side": { "type": "number", "exclusiveMinimum": 0.0 },
+        "viewingDistance": { "type": "number", "exclusiveMinimum": 0.0, "default": 16.0 },
+        "viewing_distance": { "type": "number", "exclusiveMinimum": 0.0, "default": 16.0 }
+      }
+    },
+    "GradientDirectionSpec": {
+      "oneOf": [
+        {
+          "enum": [
+            "vertical",
+            "horizontal",
+            "radial",
+            "vector",
+            "ground_distance",
+            "water_distance",
+            "opening_distance",
+            "pillar_distance",
+            "boundary_distance"
+          ]
+        },
+        {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number" },
+            { "type": "number" },
+            { "type": "number" }
+          ],
+          "minItems": 3,
+          "maxItems": 3
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "vertical",
+                "horizontal",
+                "radial",
+                "vector",
+                "ground_distance",
+                "water_distance",
+                "opening_distance",
+                "pillar_distance",
+                "boundary_distance"
+              ]
+            },
+            "invert": { "type": "boolean", "default": false },
+            "vector": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "number" },
+                { "type": "number" },
+                { "type": "number" }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "center": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "number" },
+                { "type": "number" },
+                { "type": "number" }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
         }
+      ]
+    },
+    "AttributeTolerance": {
+      "oneOf": [
+        { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scalar"],
+          "properties": {
+            "scalar": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "maxLightnessDiff": { "type": "number", "exclusiveMinimum": 0.0 },
+            "max_lightness_diff": { "type": "number", "exclusiveMinimum": 0.0 },
+            "maxChromaDiff": { "type": "number", "exclusiveMinimum": 0.0 },
+            "max_chroma_diff": { "type": "number", "exclusiveMinimum": 0.0 },
+            "minMixingScore": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "min_mixing_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          }
+        }
+      ]
+    },
+    "TexturingParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mixIntensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "mix_intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "clusterStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
+        "cluster_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
+        "clusterSize": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
+        "cluster_size": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
+        "gradientStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "gradient_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "gradientLength": { "type": "number", "exclusiveMinimum": 0.0, "default": 6.0 },
+        "gradient_length": { "type": "number", "exclusiveMinimum": 0.0, "default": 6.0 },
+        "gradientDirection": { "$ref": "#/$defs/GradientDirectionSpec" },
+        "gradient_direction": { "$ref": "#/$defs/GradientDirectionSpec" },
+        "gradientWaveStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "gradient_wave_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "gradientWaveLength": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
+        "gradient_wave_length": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
+        "materialDiversity": { "type": "integer", "minimum": 1 },
+        "material_diversity": { "type": "integer", "minimum": 1 },
+        "attributeTolerance": { "$ref": "#/$defs/AttributeTolerance" },
+        "attribute_tolerance": { "$ref": "#/$defs/AttributeTolerance" }
       }
     },
     "Palette": {
@@ -164,7 +291,10 @@
         "max_variations": { "type": "integer", "minimum": 0, "default": 2 },
         "wavelength": { "type": "number", "minimum": 6.0, "maximum": 14.0, "default": 10.0 },
         "seedOffset": { "type": "integer", "default": 0 },
-        "seed_offset": { "type": "integer", "default": 0 }
+        "seed_offset": { "type": "integer", "default": 0 },
+        "texturing": { "$ref": "#/$defs/TexturingParams" },
+        "surfaceScale": { "$ref": "#/$defs/SurfaceScaleContext" },
+        "surface_scale": { "$ref": "#/$defs/SurfaceScaleContext" }
       }
     },
     "PartTemplateNode": {
