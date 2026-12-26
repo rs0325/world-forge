@@ -28,7 +28,6 @@ from worldforge.blockdata.classification import (
 )
 from worldforge.contracts.types import FACE_ORDER
 from worldforge.blockdata.index import (
-    MATERIAL_SIMILARITY,
     BlockIndex,
     BlockRecordV3,
     BlockSelectionQuery,
@@ -61,8 +60,9 @@ __all__ = [
     "MAX_CHROMA_DIFF",
     "MAX_LIGHTNESS_DIFF",
     "MIN_MATERIAL_PROXIMITY",
-    "WOOD_BARK_LIGHTNESS_ALLOWANCE",
+    "MIXING_MATERIAL_SIMILARITY",
     "CorrelatedFinishPenalty",
+    "DirectionalAccentAdjustment",
     "LayerGroupMixingReport",
     "MaterialPaletteResolver",
     "MixingCompatibilityResult",
@@ -72,12 +72,18 @@ __all__ = [
     "ResolvedPalette",
     "ResolvedSlot",
     "SlotIntent",
+    "VisualProfile",
     "classify_material_freedom_family",
     "compute_correlated_finish_penalty",
+    "compute_directional_accent_adjustment",
     "compute_effective_scale",
+    "compute_information_scalar",
     "compute_mixing_compatibility",
+    "oriented_directionality_diff",
+    "oriented_directionality_kind",
     "resolve_material_palette",
     "resolve_scale_adaptive_budget",
+    "resolve_visual_profile",
     "validate_layer_group_mixing",
 ]
 
@@ -88,10 +94,38 @@ class PaletteResolutionError(WorldForgeError, ValueError):
 
 # MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート基準閾値（加工度ハード上限は廃止）
 MAX_LIGHTNESS_DIFF: float = 0.18
-WOOD_BARK_LIGHTNESS_ALLOWANCE: float = 0.025
 MAX_CHROMA_DIFF: float = 0.035
 MIN_MATERIAL_PROXIMITY: float = 0.45
 DEFAULT_MIN_MIXING_SCORE: float = 0.45
+
+
+def _build_symmetric_mixing_similarity(
+    pairs: Sequence[tuple[str, str, float]],
+) -> Mapping[tuple[str, str], float]:
+    table: dict[tuple[str, str], float] = {}
+    for a, b, score in pairs:
+        val = float(score)
+        table[(a, b)] = val
+        table[(b, a)] = val
+    return MappingProxyType(table)
+
+
+# 同一面混色専用の材質互換表（BlockIndex.MATERIAL_SIMILARITY から分離し metal×石/コンクリート等を遮断）
+MIXING_MATERIAL_SIMILARITY: Mapping[tuple[str, str], float] = _build_symmetric_mixing_similarity(
+    (
+        ("concrete", "plaster", 0.85),
+        ("stone", "brick", 0.75),
+        ("terracotta", "plaster", 0.75),
+        ("stone", "mineral", 0.70),
+        ("concrete", "terracotta", 0.70),
+        ("soil", "sand", 0.65),
+        ("brick", "terracotta", 0.60),
+        ("mineral", "concrete", 0.55),
+        ("mineral", "plaster", 0.55),
+        ("stone", "concrete", 0.50),
+        ("stone", "plaster", 0.50),
+    )
+)
 
 # 7 材質系統の混色自由度・最大多様性プロファイル
 MATERIAL_FREEDOM_PROFILES: Mapping[str, MaterialFreedomProfile] = MappingProxyType(
@@ -106,8 +140,11 @@ MATERIAL_FREEDOM_PROFILES: Mapping[str, MaterialFreedomProfile] = MappingProxyTy
     }
 )
 
-_WOOD_SPECIES_RE = re.compile(r"^(?:stripped_)?([a-z_]+)_(?:planks|log|wood|stem|hyphae)$")
+_WOOD_SPECIES_RE = re.compile(r"^(?:stripped_)?([a-z_]+)_(?:planks|log|wood|stem|hyphae|mosaic|block)$")
 _BARK_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
+_BARK_WOOD_EXACT: frozenset[str] = frozenset({"bamboo_block"})
+_NON_ARCHITECTURAL_EXACT: frozenset[str] = frozenset({"reinforced_deepslate"})
+_STONE_MINERAL_MATS: frozenset[str] = frozenset({"stone", "mineral"})
 _FINISH_DECAY_WEIGHTS: tuple[float, ...] = (1.0, 0.35, 0.20, 0.10, 0.05)
 
 # 建築フルブロック選定時に全 6 面フル支持を要求し、小物・植物・棚等の非フルキューブ混入を防ぐ
@@ -140,7 +177,7 @@ _THEME_PREFERRED_PRIMARY: Mapping[tuple[str, str], str] = MappingProxyType(
 
 
 @dataclass(frozen=True, slots=True)
-class _VisualProfile:
+class VisualProfile:
     """混合適性・パレット評価で参照するブロック視覚プロファイル。"""
 
     block_id: str
@@ -164,8 +201,8 @@ class _VisualProfile:
     has_axis: bool = False
 
 
-def _profile_from_record(rec: BlockRecordV3) -> _VisualProfile:
-    return _VisualProfile(
+def _profile_from_record(rec: BlockRecordV3) -> VisualProfile:
+    return VisualProfile(
         block_id=rec.block_id,
         material=rec.material,
         sub_material=rec.sub_material,
@@ -188,14 +225,18 @@ def _profile_from_record(rec: BlockRecordV3) -> _VisualProfile:
     )
 
 
-def _resolve_visual_profile(block_id: str, index: BlockIndex) -> _VisualProfile | None:
+def resolve_visual_profile(
+    block_id: str,
+    index: BlockIndex | None = None,
+) -> VisualProfile | None:
     """BlockIndex 優先・同梱 26.4.1 数値テーブル補完で視覚プロファイルを取得する。"""
+    idx = default_block_index() if index is None else index
     norm_id = normalize_block_id(block_id)
-    rec = index.get(norm_id)
+    rec = idx.get(norm_id)
     if rec is not None:
         return _profile_from_record(rec)
 
-    _, bundled = load_bundled_visual_attributes(index.version)
+    _, bundled = load_bundled_visual_attributes(idx.version)
     entry = bundled.get(norm_id)
     if entry is None:
         return None
@@ -206,11 +247,11 @@ def _resolve_visual_profile(block_id: str, index: BlockIndex) -> _VisualProfile 
     sem = extract_semantic_attributes(
         norm_id,
         {"material": mat, "shape": shape},
-        minecraft_version=index.version,
+        minecraft_version=idx.version,
     )
     deg = sem.get("degradation", {})
     dir_raw = entry["directionality"]
-    return _VisualProfile(
+    return VisualProfile(
         block_id=norm_id,
         material=mat,
         sub_material=sem.get("subMaterial"),
@@ -229,17 +270,11 @@ def _resolve_visual_profile(block_id: str, index: BlockIndex) -> _VisualProfile 
         side_oklab=None,
         oxidation_waxed_chain=copper_oxidation_chain(norm_id, waxed=True),
         theme_affinity=MappingProxyType(dict(entry["themeAffinity"])),
-        has_axis=path.endswith(_BARK_WOOD_SUFFIXES),
+        has_axis=path.endswith(_BARK_WOOD_SUFFIXES) or path.endswith("bamboo_block"),
     )
 
 
-def _material_prox(mat_a: str, mat_b: str) -> float:
-    if mat_a == mat_b:
-        return 1.0
-    return float(MATERIAL_SIMILARITY.get((mat_a, mat_b), 0.10))
-
-
-def _resolve_wood_species(profile: _VisualProfile) -> str | None:
+def _resolve_wood_species(profile: VisualProfile) -> str | None:
     """木材ブロックの樹種を解決する（sub_material 欠損時は標準 ID 接頭辞から補完し、未解決は None）。"""
     if profile.material != "wood":
         return None
@@ -252,19 +287,70 @@ def _resolve_wood_species(profile: _VisualProfile) -> str | None:
     return match.group(1)
 
 
-def _is_same_wood_species(pa: _VisualProfile, pb: _VisualProfile) -> bool:
+def _effective_sub_material(profile: VisualProfile) -> str | None:
+    if profile.material == "wood":
+        return _resolve_wood_species(profile)
+    return profile.sub_material
+
+
+def _mixing_material_prox(pa: VisualProfile, pb: VisualProfile) -> float:
+    if pa.material == pb.material:
+        return 1.0
+    sub_a = _effective_sub_material(pa)
+    sub_b = _effective_sub_material(pb)
+    if sub_a is not None and sub_a == sub_b:
+        return 1.0
+    return float(MIXING_MATERIAL_SIMILARITY.get((pa.material, pb.material), 0.10))
+
+
+def _sub_material_penalty(pa: VisualProfile, pb: VisualProfile) -> float:
+    sub_a = _effective_sub_material(pa)
+    sub_b = _effective_sub_material(pb)
+    if pa.material in _STONE_MINERAL_MATS and pb.material in _STONE_MINERAL_MATS:
+        if sub_a is not None and sub_b is not None and sub_a != sub_b:
+            return 0.035
+        return 0.0
+    if pa.material == "wood" and pb.material == "wood":
+        if sub_a is not None and sub_b is not None and sub_a != sub_b:
+            return 0.040
+        return 0.0
+    return 0.0
+
+
+def _is_same_wood_species(pa: VisualProfile, pb: VisualProfile) -> bool:
     sa = _resolve_wood_species(pa)
     sb = _resolve_wood_species(pb)
     return sa is not None and sb is not None and sa == sb
 
 
 def _is_bark_wood(block_id: str) -> bool:
-    """樹皮付き木材（非 stripped_ の *_log/*_wood/*_stem/*_hyphae）かを判定する。"""
+    """外樹皮ドメイン（非 stripped_ の *_log/*_wood/*_stem/*_hyphae/bamboo_block）かを判定する。"""
     path = block_id.partition(":")[2]
-    return not path.startswith("stripped_") and path.endswith(_BARK_WOOD_SUFFIXES)
+    return not path.startswith("stripped_") and (
+        path.endswith(_BARK_WOOD_SUFFIXES) or path in _BARK_WOOD_EXACT
+    )
 
 
-def _oriented_directionality_kind(profile: _VisualProfile) -> str:
+def _is_non_architectural_mixing_block(
+    block_id: str,
+    profile: VisualProfile | None = None,
+) -> bool:
+    """建築面の混色候補から除外すべき非建築ブロックかを判定する。"""
+    path = normalize_block_id(block_id).partition(":")[2]
+    if path in _NON_ARCHITECTURAL_EXACT or path.endswith("_glazed_terracotta"):
+        return True
+    if profile is not None and profile.sub_material == "glazed_terracotta":
+        return True
+    return False
+
+
+def _has_facing_property(rec: BlockRecordV3 | None) -> bool:
+    if rec is None:
+        return False
+    return "facing" in rec.properties or "facing" in rec.default_properties
+
+
+def oriented_directionality_kind(profile: VisualProfile) -> str:
     """軸付き木材は水平接線軸へ 90 度回転後の実測方向性（vertical <-> horizontal）へ変換する。"""
     kind = profile.directionality_kind
     if profile.material == "wood" and profile.has_axis:
@@ -275,10 +361,10 @@ def _oriented_directionality_kind(profile: _VisualProfile) -> str:
     return kind
 
 
-def _oriented_directionality_diff(pa: _VisualProfile, pb: _VisualProfile) -> float:
+def oriented_directionality_diff(pa: VisualProfile, pb: VisualProfile) -> float:
     """回転後方向性に基づく方向性非類似度 d_dir_oriented ∈ [0, 1] を返す。"""
-    ka = _oriented_directionality_kind(pa)
-    kb = _oriented_directionality_kind(pb)
+    ka = oriented_directionality_kind(pa)
+    kb = oriented_directionality_kind(pb)
     sa, sb = pa.directionality_strength, pb.directionality_strength
     if ka == kb:
         return 0.0
@@ -287,8 +373,101 @@ def _oriented_directionality_diff(pa: _VisualProfile, pb: _VisualProfile) -> flo
     if kb == "isotropic":
         return 0.5 * sa
     if "grid" in (ka, kb):
-        return 0.375 * min(sa, sb)
+        return 0.55 * max(sa, sb)
     return max(sa, sb)
+
+
+def compute_information_scalar(profile: VisualProfile) -> float:
+    """視覚プロファイルから単一情報量スカラー I(b) を算出する。"""
+    return round(
+        0.40 * profile.visual_complexity
+        + 0.35 * profile.pattern_regularity
+        + 0.25 * profile.border_prominence,
+        6,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DirectionalAccentAdjustment:
+    """有向ベース→アクセント補正（Layer ① 候補順位校正）の内訳。"""
+
+    base_block: str
+    accent_block: str
+    base_information: float
+    accent_information: float
+    rest_bonus: float
+    salience_penalty: float
+    same_sub_bonus: float
+    total_adjustment: float
+
+
+def compute_directional_accent_adjustment(
+    base_block: str | VisualProfile,
+    accent_block: str | VisualProfile,
+    index: BlockIndex | None = None,
+) -> DirectionalAccentAdjustment:
+    """主材（base）に対する変化材（accent）の有向視覚補正を算出する。"""
+    idx = default_block_index() if index is None else index
+    p_base = (
+        base_block
+        if isinstance(base_block, VisualProfile)
+        else resolve_visual_profile(base_block, idx)
+    )
+    p_acc = (
+        accent_block
+        if isinstance(accent_block, VisualProfile)
+        else resolve_visual_profile(accent_block, idx)
+    )
+    base_id = p_base.block_id if p_base is not None else normalize_block_id(str(base_block))
+    acc_id = p_acc.block_id if p_acc is not None else normalize_block_id(str(accent_block))
+    if p_base is None or p_acc is None:
+        return DirectionalAccentAdjustment(
+            base_block=base_id,
+            accent_block=acc_id,
+            base_information=0.0,
+            accent_information=0.0,
+            rest_bonus=0.0,
+            salience_penalty=0.0,
+            same_sub_bonus=0.0,
+            total_adjustment=0.0,
+        )
+
+    i_base = compute_information_scalar(p_base)
+    i_acc = compute_information_scalar(p_acc)
+    di_neg = max(0.0, i_base - i_acc)
+    di_pos = max(0.0, i_acc - i_base)
+    db_pos = max(0.0, p_acc.border_prominence - p_base.border_prominence)
+
+    rest_bonus = 0.05 * min(di_neg, 0.30)
+    salience_penalty = 0.14 * di_pos + 0.20 * (0.45 + 0.55 * p_acc.processing_level) * db_pos
+
+    same_sub_bonus = 0.0
+    sub_base = _effective_sub_material(p_base)
+    sub_acc = _effective_sub_material(p_acc)
+    if sub_base is not None and sub_base == sub_acc:
+        if p_base.material in _STONE_MINERAL_MATS and p_acc.material in _STONE_MINERAL_MATS:
+            same_sub_bonus = 0.035
+        elif p_base.material == "wood" and p_acc.material == "wood":
+            same_sub_bonus = 0.045
+
+    total = round(rest_bonus + same_sub_bonus - salience_penalty, 6)
+    return DirectionalAccentAdjustment(
+        base_block=base_id,
+        accent_block=acc_id,
+        base_information=i_base,
+        accent_information=i_acc,
+        rest_bonus=round(rest_bonus, 6),
+        salience_penalty=round(salience_penalty, 6),
+        same_sub_bonus=round(same_sub_bonus, 6),
+        total_adjustment=total,
+    )
+
+
+# P2 移行までの非公開名互換エイリアス
+_VisualProfile = VisualProfile
+_resolve_visual_profile = resolve_visual_profile
+_oriented_directionality_kind = oriented_directionality_kind
+_oriented_directionality_diff = oriented_directionality_diff
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,8 +696,16 @@ def compute_mixing_compatibility(
             reasons=("excluded_block",),
         )
 
-    pa = _resolve_visual_profile(id_a, idx)
-    pb = _resolve_visual_profile(id_b, idx)
+    pa = resolve_visual_profile(id_a, idx)
+    pb = resolve_visual_profile(id_b, idx)
+    if _is_non_architectural_mixing_block(id_a, pa) or _is_non_architectural_mixing_block(id_b, pb):
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=("non_architectural_block",),
+        )
     if pa is None or pb is None:
         return MixingCompatibilityResult(
             block_a=id_a,
@@ -540,7 +727,7 @@ def compute_mixing_compatibility(
             correlation_discount=0.0,
         )
 
-    mat_prox = _material_prox(pa.material, pb.material)
+    mat_prox = _mixing_material_prox(pa, pb)
     proc_diff = round(abs(pa.processing_level - pb.processing_level), 6)
     if pa.side_oklab is None or pb.side_oklab is None:
         return MixingCompatibilityResult(
@@ -564,16 +751,13 @@ def compute_mixing_compatibility(
         max_lightness_diff=max_l,
         max_chroma_diff=max_c,
     )
-    bark_allowance = (
-        WOOD_BARK_LIGHTNESS_ALLOWANCE
-        if (_is_same_wood_species(pa, pb) and (_is_bark_wood(id_a) or _is_bark_wood(id_b)))
-        else 0.0
-    )
 
     hard_reasons: list[str] = []
     if mat_prox < MIN_MATERIAL_PROXIMITY:
         hard_reasons.append("material_mismatch")
-    if light_diff > max_l + bark_allowance:
+    if pa.material == "wood" and pb.material == "wood" and (_is_bark_wood(id_a) != _is_bark_wood(id_b)):
+        hard_reasons.append("wood_bark_mismatch")
+    if light_diff > max_l:
         hard_reasons.append("lightness_mismatch")
     if not weather_pair and chroma_diff > max_c:
         hard_reasons.append("chroma_mismatch")
@@ -589,16 +773,28 @@ def compute_mixing_compatibility(
             lightness_diff=light_diff,
         )
 
+    chroma_a = math.hypot(pa.side_oklab[1], pa.side_oklab[2])
+    chroma_b = math.hypot(pb.side_oklab[1], pb.side_oklab[2])
+    alpha_achrom = max(0.0, 1.0 - min(chroma_a, chroma_b) / 0.005)
+
     chroma_eff = 0.0 if weather_pair else chroma_diff
-    p_lightness = 0.18 * (light_diff / max_l)
-    p_chroma = 0.05 * (chroma_eff / max_c)
+    p_lightness = light_diff
+    p_chroma = (0.06 + 0.14 * alpha_achrom) * (chroma_eff / 0.035)
     p_color = p_lightness + p_chroma
 
     p_material = 0.12 * (1.0 - mat_prox)
+    p_sub_material = _sub_material_penalty(pa, pb)
     p_scale = 0.08 * abs(pa.pattern_scale - pb.pattern_scale)
-    p_macro = p_material + p_scale
+    p_macro = p_material + p_sub_material + p_scale
 
-    d_dir = _oriented_directionality_diff(pa, pb)
+    comp_a = pa.visual_complexity
+    comp_b = pb.visual_complexity
+    comp_diff = abs(comp_a - comp_b)
+    p_complexity = 0.04 * comp_diff + 2.00 * max(0.0, 1.0 - min(comp_a, comp_b) / 0.06) * max(
+        0.0, comp_diff - 0.05
+    )
+
+    d_dir = oriented_directionality_diff(pa, pb)
     finish = compute_correlated_finish_penalty(
         processing_diff=proc_diff,
         roughness_diff=abs(pa.surface_roughness - pb.surface_roughness),
@@ -611,7 +807,9 @@ def compute_mixing_compatibility(
         "lightness": round(p_lightness, 6),
         "chroma": round(p_chroma, 6),
         "material": round(p_material, 6),
+        "sub_material": round(p_sub_material, 6),
         "pattern_scale": round(p_scale, 6),
+        "complexity": round(p_complexity, 6),
         "finish_correlated": finish.total,
         "correlation_discount": finish.correlation_discount,
         "processing_level": finish.components["processing_level"],
@@ -621,7 +819,7 @@ def compute_mixing_compatibility(
         "directionality": finish.components["directionality"],
     }
 
-    score = round(max(0.0, min(1.0, 1.0 - (p_color + p_macro + finish.total))), 6)
+    score = round(max(0.0, min(1.0, 1.0 - (p_color + p_macro + p_complexity + finish.total))), 6)
     compatible = score >= eff_min_score
     reasons = () if compatible else ("low_mixing_score",)
 
@@ -1159,7 +1357,7 @@ _THEME_SLOT_DEFAULTS: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingPro
         ),
         "classical": MappingProxyType(
             {
-                "wall": {"material": "mineral", "target_color": "white", "processing_level": 0.90},
+                "wall": {"material": "mineral", "sub_material": "quartz", "target_color": "white", "processing_level": 0.90},
                 "roof": {"material": "brick", "texture": "brick", "processing_level": 0.78},
                 "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.80},
                 "floor": {"material": "stone", "texture": "brick", "processing_level": 0.78},
@@ -1177,7 +1375,7 @@ _THEME_SLOT_DEFAULTS: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingPro
         ),
         "japanese": MappingProxyType(
             {
-                "wall": {"material": "mineral", "target_color": "white", "processing_level": 0.85},
+                "wall": {"material": "stone", "sub_material": "calcite", "target_color": "white", "processing_level": 0.85},
                 "roof": {"material": "stone", "sub_material": "deepslate", "texture": "tile", "processing_level": 0.80},
                 "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.78},
                 "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
@@ -1421,7 +1619,13 @@ class MaterialPaletteResolver:
                 )
             raise PaletteResolutionError(f"部位 {slot!r} の主材質候補が見つかりません")
 
-        exact = [c for c in candidates if not self._missing_required_shapes(c.block_id, req_shapes)]
+        exact = [
+            c
+            for c in candidates
+            if not self._missing_required_shapes(c.block_id, req_shapes)
+            and not _is_non_architectural_mixing_block(c.block_id)
+            and not _has_facing_property(self._index.get(c.block_id))
+        ]
         if not exact:
             raise PaletteResolutionError(
                 f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
@@ -1559,7 +1763,11 @@ class MaterialPaletteResolver:
                         usage=slot,
                         target_oklab=side_oklab,
                         material=primary_rec.material,
-                        sub_material=primary_rec.sub_material if primary_rec.material == "wood" else None,
+                        sub_material=(
+                            primary_rec.sub_material
+                            if (primary_rec.material == "wood" or primary_rec.sub_material == "quartz")
+                            else None
+                        ),
                         theme=theme,
                         prefer_waxed=True,
                     ),
@@ -1567,6 +1775,26 @@ class MaterialPaletteResolver:
                 )
             )
         )
+        if primary_rec.sub_material == "quartz":
+            var_candidates.extend(
+                self._index.select(
+                    BlockSelectionQuery(
+                        hard=HardConstraints(
+                            shapes=("full",),
+                            required_provided_support=_FULL_CUBE_SUPPORT,
+                            allow_fantasy=intent.allow_fantasy,
+                        ),
+                        soft=SoftConstraints(
+                            usage=slot,
+                            target_oklab=side_oklab,
+                            sub_material="quartz",
+                            theme=theme,
+                            prefer_waxed=True,
+                        ),
+                        limit=20,
+                    )
+                )
+            )
         if intent.weathering > 0.0:
             for deg_kind in ("cracked", "mossy"):
                 var_candidates.extend(
@@ -1607,28 +1835,36 @@ class MaterialPaletteResolver:
             cand_rec = self._index.get(cand_id)
             path = cand_id.partition(":")[2]
             if (
-                is_functional_block(cand_id)
-                or (cand_rec and cand_rec.texture == "chiseled")
+                cand_rec is None
+                or is_functional_block(cand_id)
+                or _is_non_architectural_mixing_block(cand_id)
+                or cand_rec.sub_material == "glazed_terracotta"
+                or _has_facing_property(cand_rec)
+                or cand_rec.texture == "chiseled"
                 or "chiseled" in path
                 or path.endswith("_pillar")
             ):
                 continue
+            # 木材は *_wood/*_hyphae を独立変化材候補から除外（*_log/*_stem に一本化し K 枠浪費を防止）
+            if cand_rec.material == "wood" and path.endswith(("_wood", "_hyphae")):
+                continue
             if (
                 intent.weathering == 0.0
                 and primary_rec.degradation_kind == "none"
-                and cand_rec is not None
                 and cand_rec.degradation_kind != "none"
             ):
                 continue
-            if theme == "industrial" and cand_rec and cand_rec.material != primary_rec.material:
+            if theme == "industrial" and cand_rec.material != primary_rec.material:
                 continue
-            if theme == "rustic" and primary_rec.sub_material == "oak" and cand_rec and cand_rec.sub_material not in ("oak", "spruce"):
+            cand_prof = _profile_from_record(cand_rec)
+            # 自動壁面変化材において、木材（material == "wood"）は同樹種限定
+            if primary_rec.material == "wood" and not _is_same_wood_species(primary_prof, cand_prof):
                 continue
-            if theme in ("japanese", "desert", "red_sandstone") and cand_rec and cand_rec.sub_material != primary_rec.sub_material:
+            if theme in ("japanese", "desert", "red_sandstone") and cand_rec.sub_material != primary_rec.sub_material:
                 continue
             # axis 付きブロックは同樹種木材のみ許可（石柱・玄武岩・骨・俵・異樹種原木は除外）
-            if cand_rec and ("axis" in cand_rec.default_properties or "axis" in cand_rec.properties):
-                if not _is_same_wood_species(primary_prof, _profile_from_record(cand_rec)):
+            if "axis" in cand_rec.default_properties or "axis" in cand_rec.properties:
+                if not _is_same_wood_species(primary_prof, cand_prof):
                     continue
             mix = compute_mixing_compatibility(
                 primary,
@@ -1640,7 +1876,8 @@ class MaterialPaletteResolver:
             )
             if not mix.compatible:
                 continue
-            combined = 0.55 * mix.score + 0.45 * sel_score
+            adj = compute_directional_accent_adjustment(primary_prof, cand_prof, self._index)
+            combined = round(0.55 * mix.score + 0.45 * sel_score + adj.total_adjustment, 6)
             ranked_vars.append((combined, cand_id))
         ranked_vars.sort(key=lambda item: (-item[0], item[1]))
 
@@ -1688,7 +1925,14 @@ class MaterialPaletteResolver:
                 if c.block_id == primary or c.block_id in selected_damp:
                     continue
                 cand_rec = self._index.get(c.block_id)
-                if cand_rec is None or cand_rec.degradation_kind != "mossy" or is_functional_block(c.block_id) or "axis" in cand_rec.default_properties:
+                if (
+                    cand_rec is None
+                    or cand_rec.degradation_kind != "mossy"
+                    or is_functional_block(c.block_id)
+                    or _is_non_architectural_mixing_block(c.block_id)
+                    or _has_facing_property(cand_rec)
+                    or "axis" in cand_rec.default_properties
+                ):
                     continue
                 if theme in ("japanese", "desert", "red_sandstone") and cand_rec.sub_material != primary_rec.sub_material:
                     continue

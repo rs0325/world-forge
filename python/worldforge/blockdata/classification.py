@@ -144,6 +144,7 @@ _WOOD_SUB_SPECIES: tuple[str, ...] = (
     "crimson",
     "warped",
     "bamboo",
+    "poplar",
 )
 
 _COPPER_UNWAXED_CHAINS: tuple[tuple[str, str, str, str], ...] = (

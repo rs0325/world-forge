@@ -26,7 +26,7 @@ from worldforge.blockdata.classification import (
     copper_oxidation_stage,
 )
 from worldforge.blockdata.index import BlockIndex, default_block_index
-from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags
+from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags, _is_nether
 from worldforge.contracts.types import FACE_ORDER
 from worldforge.ir.distance_fields import (
     AIR_IDS as _AIR_IDS,
@@ -56,9 +56,8 @@ _DEFAULT_BUILDING_PRESETS_PATH = (
 )
 
 _FANTASY_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
-_END_GRAIN_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_stem")
-_SIX_SIDED_WOOD_SUFFIXES: tuple[str, ...] = ("_wood", "_hyphae")
-_AXIS_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
+_END_GRAIN_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_stem", "bamboo_block")
+_AXIS_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae", "bamboo_block")
 _STRUCTURAL_AXIS_ROLES: frozenset[str] = frozenset({"pillar", "beam", "trim"})
 _FBM_3D_SIGMA: float = 0.245
 
@@ -99,15 +98,21 @@ def resolve_block_tags(
 ) -> frozenset[str]:
     """BlockData v3 またはサイドカー分類器からブロックのコンテキストタグ集合を返す。"""
     full_id = normalize_block_id(block_id)
+    path = full_id.partition(":")[2]
     if block_data is not None:
         raw = block_data.get("blocks", {}).get(full_id)
         if isinstance(raw, Mapping) and "contextTags" in raw:
-            return frozenset(str(t) for t in raw["contextTags"])
+            tags = {str(t) for t in raw["contextTags"]}
+            if "NETHER" not in tags and _is_nether(path):
+                tags.add("NETHER")
+            return frozenset(tags)
     if block_index is not None:
         rec = block_index.get(full_id)
         if rec is not None:
-            return frozenset(rec.context_tags)
-    path = full_id.partition(":")[2]
+            tags = set(rec.context_tags)
+            if "NETHER" not in tags and _is_nether(path):
+                tags.add("NETHER")
+            return frozenset(tags)
     shape, _ = _shape_and_base(path)
     material = _material(path, set())
     return frozenset(_extract_context_tags(path, shape, material))
@@ -143,11 +148,15 @@ def is_shape_and_property_compatible(
 ) -> bool:
     """置換先が除外タグ非該当・形状クラス完全一致・全状態プロパティ保存を満たすか検証する。"""
     cand_id = normalize_block_id(candidate_id)
+    orig_id = normalize_block_id(original.id)
     if block_data is not None:
-        raw = block_data.get("blocks", {}).get(cand_id)
+        blocks = block_data.get("blocks", {})
+        raw = blocks.get(cand_id)
         if not isinstance(raw, Mapping):
             return False
         props_spec = raw.get("properties", {})
+        orig_raw = blocks.get(orig_id)
+        orig_props_spec = orig_raw.get("properties", {}) if isinstance(orig_raw, Mapping) else {}
     else:
         if block_index is None:
             block_index = default_block_index()
@@ -155,12 +164,18 @@ def is_shape_and_property_compatible(
         if rec is None:
             return False
         props_spec = rec.properties
+        orig_rec = block_index.get(orig_id)
+        orig_props_spec = orig_rec.properties if orig_rec is not None else {}
     if is_block_excluded(
         cand_id,
         block_index=block_index,
         block_data=block_data,
         allow_fantasy=allow_fantasy,
     ):
+        return False
+
+    orig_prop_keys = {key for key, _ in original.properties}
+    if "facing" in props_spec and "facing" not in orig_props_spec and "facing" not in orig_prop_keys:
         return False
 
     src_shape = resolve_block_shape(
@@ -448,6 +463,7 @@ def _resolve_texturing_cell_candidates(
         return original, {}, skipped, False
 
     primary_base_id = canonical_layers[0][0]
+    canonical_ids = {bid for bid, _ in canonical_layers}
     valid_layers_for_orient = [(derived_id, w) for _, derived_id, w in compat_triples]
     primary_state = original
     placeable_vars: dict[str, BlockState] = {}
@@ -471,8 +487,11 @@ def _resolve_texturing_cell_candidates(
         # 変化材が木口ガード・構造軸保護で元ブロックへ差し戻された場合は配置不可
         if resolved_st == original and derived_id != original.id:
             continue
-        # 木口ガードで 6 面同質材へ自動切替された場合は「解決後の実素材 ID」で登録する
-        actual_key = base_id if resolved_st.id == derived_id else resolved_st.id
+        # 木口ガード切替先が canonical_layers に独立指定されていなければ論理素材キー (base_id) を維持する
+        if resolved_st.id == derived_id or resolved_st.id not in canonical_ids:
+            actual_key = base_id
+        else:
+            actual_key = resolved_st.id
         if actual_key == primary_base_id:
             continue
         if actual_key not in placeable_vars:
@@ -984,15 +1003,20 @@ def inspect_shader_mixing(
 
 
 def _has_end_grain_wood(block_id: str) -> bool:
-    """木口（年輪断面）を持つ軸付き木材（*_log / *_stem）かを判定する。"""
+    """木口（年輪断面）を持つ軸付き木材（*_log / *_stem / *bamboo_block）かを判定する。"""
     path = normalize_block_id(block_id).partition(":")[2]
     return path.endswith(_END_GRAIN_WOOD_SUFFIXES)
 
 
-def _is_six_sided_axis_wood(block_id: str) -> bool:
-    """6 面同質の軸付き木材（*_wood / *_hyphae）かを判定する。"""
-    path = normalize_block_id(block_id).partition(":")[2]
-    return path.endswith(_SIX_SIDED_WOOD_SUFFIXES)
+def _derive_six_sided_wood_id(block_id: str) -> str | None:
+    """木口材 ID から同一剥皮状態・同一樹種の 6 面同質材 ID（*_log->*_wood, *_stem->*_hyphae）を導出する。"""
+    norm = normalize_block_id(block_id)
+    ns, _, path = norm.partition(":")
+    if path.endswith("_log"):
+        return f"{ns}:{path[:-4]}_wood"
+    if path.endswith("_stem"):
+        return f"{ns}:{path[:-5]}_hyphae"
+    return None
 
 
 def _rule_uses_axis_wood(rule: MaterialLayerRule) -> bool:
@@ -1248,23 +1272,17 @@ def resolve_oriented_replacement_state(
                 break
 
         if end_grain_exposed:
-            chosen_stripped = target_id.partition(":")[2].startswith("stripped_")
-            same_strip_fallback: str | None = None
-            any_six_sided_fallback: str | None = None
-            for cand_bid, _ in candidate_layers:
-                norm_cand = normalize_block_id(cand_bid)
-                if not _is_six_sided_axis_wood(norm_cand):
-                    continue
-                if any_six_sided_fallback is None:
-                    any_six_sided_fallback = norm_cand
-                cand_stripped = norm_cand.partition(":")[2].startswith("stripped_")
-                if cand_stripped == chosen_stripped:
-                    same_strip_fallback = norm_cand
-                    break
-            fallback_id = same_strip_fallback or any_six_sided_fallback
-            if fallback_id is None:
+            expected_six_sided = _derive_six_sided_wood_id(target_id)
+            if expected_six_sided is None:
                 return original
-            target_id = fallback_id
+            exists_in_store = (
+                expected_six_sided in block_data.get("blocks", {})
+                if block_data is not None
+                else (default_block_index() if block_index is None else block_index).get(expected_six_sided) is not None
+            )
+            if not exists_in_store:
+                return original
+            target_id = expected_six_sided
 
     merged_props = tuple(sorted({**orig_props, "axis": axis}.items()))
     return BlockState(target_id, merged_props)

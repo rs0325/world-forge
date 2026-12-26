@@ -49,7 +49,7 @@ def test_full_index_resolves_harmonious_themes(theme: str) -> None:
     ("theme", "wall", "roof", "pillar"),
     (
         ("medieval", "stone_bricks", "spruce_planks", "oak_log"),
-        ("classical", "quartz_block", "bricks", "polished_diorite"),
+        ("classical", "smooth_quartz", "bricks", "polished_diorite"),
         ("gothic", "deepslate_bricks", "deepslate_tiles", "polished_blackstone"),
         ("japanese", "calcite", "deepslate_tiles", "spruce_log"),
         ("desert", "smooth_sandstone", "smooth_sandstone", "sandstone"),

@@ -515,7 +515,7 @@ def test_monolithic_exact_ratio_guarantee_across_params(c_val: float, g_s: float
 
 
 def test_ratio_preserved_after_end_grain_guard_and_k1_diagnostic() -> None:
-    # 木口ガードで左右端 (x=0, x=19) が stripped_oak_log 配置不可でも全体比率 0.30 を厳密維持
+    # 1. 完全版 BlockIndex: 木口ガードで左右端 (x=0, x=19) は stripped_oak_wood へ直接昇格し木口非露出かつ全体比率 0.30 厳密維持
     vol = _make_wall(20, 10, block_id="minecraft:oak_planks", face="south")
     n = 200
     shader = MaterialShader(
@@ -543,12 +543,45 @@ def test_ratio_preserved_after_end_grain_guard_and_k1_diagnostic() -> None:
             st = vol.get(Vec3(x, y, 1))
             assert st is not None
             if x in (0, 19):
-                # 端面が空気露出するため木口材は配置されない
-                assert st.id == "minecraft:oak_planks"
+                # 端面が空気露出するため木口材 stripped_oak_log は配置されない（oak_planks または stripped_oak_wood）
+                assert st.id in ("minecraft:oak_planks", "minecraft:stripped_oak_wood")
             if st.id != "minecraft:oak_planks":
                 assert st.get("axis") == "x"
                 non_prim += 1
     assert abs(non_prim / float(n) - 0.30) <= 1.0 / (2.0 * n) + 1e-12
+
+    # 2. 6 面同質材不在の stripped_bamboo_block: 左右端は元板材を維持しつつ全体比率 0.30 を厳密維持
+    vol_bamboo = _make_wall(20, 10, block_id="minecraft:bamboo_planks", face="south")
+    shader_bamboo = MaterialShader(
+        name="bamboo_guard_ratio",
+        rules=(
+            MaterialLayerRule(
+                name="bamboo_wall",
+                target_blocks=("minecraft:bamboo_planks",),
+                base_layers=(
+                    ("minecraft:bamboo_planks", 0.70),
+                    ("minecraft:stripped_bamboo_block", 0.30),
+                ),
+                texturing=TexturingParams(
+                    mix_intensity=0.30,
+                    cluster_strength=0.7,
+                    cluster_size=6.0,
+                ),
+            ),
+        ),
+    )
+    apply_material_shader(vol_bamboo, shader_bamboo, seed=19)
+    non_prim_bamboo = 0
+    for y in range(10):
+        for x in range(20):
+            st = vol_bamboo.get(Vec3(x, y, 1))
+            assert st is not None
+            if x in (0, 19):
+                assert st.id == "minecraft:bamboo_planks"
+            if st.id != "minecraft:bamboo_planks":
+                assert st.get("axis") == "x"
+                non_prim_bamboo += 1
+    assert abs(non_prim_bamboo / float(n) - 0.30) <= 1.0 / (2.0 * n) + 1e-12
 
     # K == 1 かつ mix_intensity > 0 -> 変化材ゼロ＋診断通知 MIX_NO_VARIATIONS_AVAILABLE
     vol_k1 = _make_wall(10, 6)
