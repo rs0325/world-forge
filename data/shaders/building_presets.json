@@ -45,14 +45,11 @@
               "minecraft:andesite"
             ],
             "base_layers": [
-              ["minecraft:cobblestone", 0.42],
-              ["minecraft:andesite", 0.30],
-              ["minecraft:stone", 0.28]
+              ["minecraft:cobblestone", 1.0]
             ],
             "damp_layers": [
-              ["minecraft:mossy_cobblestone", 0.65],
-              ["minecraft:cobblestone", 0.25],
-              ["minecraft:stone", 0.10]
+              ["minecraft:mossy_cobblestone", 0.75],
+              ["minecraft:cobblestone", 0.25]
             ],
             "ground_damp_weight": 0.65,
             "ground_damp_height": 3,
@@ -132,9 +129,7 @@
             "name": "timber_foundation_rough",
             "target_blocks": ["minecraft:cobblestone", "minecraft:andesite", "minecraft:stone"],
             "base_layers": [
-              ["minecraft:cobblestone", 0.45],
-              ["minecraft:andesite", 0.30],
-              ["minecraft:stone", 0.25]
+              ["minecraft:cobblestone", 1.0]
             ],
             "damp_layers": [
               ["minecraft:mossy_cobblestone", 0.75],
@@ -245,8 +240,7 @@
             "name": "shikkui_plaster",
             "target_blocks": ["minecraft:white_concrete", "minecraft:white_terracotta"],
             "base_layers": [
-              ["minecraft:white_concrete", 0.70],
-              ["minecraft:white_terracotta", 0.30]
+              ["minecraft:white_concrete", 1.0]
             ],
             "ground_damp_weight": 0.30,
             "ground_damp_height": 2,
@@ -355,9 +349,7 @@
               "minecraft:andesite"
             ],
             "base_layers": [
-              ["minecraft:cobblestone", 0.44],
-              ["minecraft:andesite", 0.30],
-              ["minecraft:stone", 0.26]
+              ["minecraft:cobblestone", 1.0]
             ],
             "damp_layers": [
               ["minecraft:mossy_cobblestone", 0.75],

@@ -64,9 +64,8 @@ from worldforge.storage.volume import CellAttributes, RegionVolume
         ("minecraft:waxed_exposed_copper", "minecraft:waxed_weathered_copper", 0.80),
         ("minecraft:waxed_weathered_copper", "minecraft:waxed_oxidized_copper", 0.85),
         ("minecraft:waxed_copper_block", "minecraft:waxed_oxidized_copper", 0.75),
-        # 木材板材・漆喰
+        # 木材板材
         ("minecraft:oak_planks", "minecraft:spruce_planks", 0.65),
-        ("minecraft:white_concrete", "minecraft:white_terracotta", 0.75),
     ],
 )
 def test_mixing_compatibility_positive_pairs_pass_with_calibrated_scores(
@@ -97,6 +96,7 @@ def test_mixing_compatibility_positive_pairs_pass_with_calibrated_scores(
         ("minecraft:stone_bricks", "minecraft:deepslate_bricks", "lightness_mismatch"),
         ("minecraft:stone_bricks", "minecraft:oak_planks", "material_mismatch"),
         ("minecraft:white_concrete", "minecraft:cobblestone", "processing_level_mismatch"),
+        ("minecraft:white_concrete", "minecraft:white_terracotta", "chroma_mismatch"),
         ("minecraft:stone_bricks", "minecraft:infested_stone_bricks", "excluded_block"),
     ],
 )
