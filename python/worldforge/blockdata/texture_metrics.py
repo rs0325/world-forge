@@ -184,8 +184,19 @@ def extract_2d_texture_features(
     # --- 4. 2x2 構造テンソル異方性＋水平/垂直勾配比 (directionality) ---
     directionality = _compute_directionality(L, mask, var_L, seam_energy)
 
-    # --- 5. visualComplexity（量子化 OKLab エントロピー＋明度 IQR＋エッジ画素率） ---
-    visual_complexity = _compute_visual_complexity(L_vis, a_vis, b_vis, all_mag)
+    # --- 5. visualComplexity（表面粗さと直交する構造モチーフ複雑度） ---
+    visual_complexity = _compute_visual_complexity(
+        L,
+        mask,
+        L_vis,
+        a_vis,
+        b_vis,
+        var_L,
+        lap_std * lap_std,
+        all_mag,
+        grad_rms,
+        surface_roughness,
+    )
 
     # --- 6. 画像由来の光沢指標（ハイライト尖度・鏡面勾配） ---
     raw_gloss = _compute_raw_gloss(L_vis, L, mask)
@@ -400,35 +411,88 @@ def _compute_directionality(
     return {"kind": "isotropic", "strength": _clamp01(coherence * 0.5)}
 
 
+def _masked_pair_corr(
+    a_arr: np.ndarray,
+    a_mask: np.ndarray,
+    b_arr: np.ndarray,
+    b_mask: np.ndarray,
+) -> float:
+    pair = a_mask & b_mask
+    if int(np.count_nonzero(pair)) < 8:
+        return 0.0
+    va = a_arr[pair]
+    vb = b_arr[pair]
+    denom = math.sqrt(float(np.sum(va * va)) * float(np.sum(vb * vb)))
+    if denom <= 1e-12:
+        return 0.0
+    return float(np.sum(va * vb)) / denom
+
+
 def _compute_visual_complexity(
+    L: np.ndarray,
+    mask: np.ndarray,
     L_vis: np.ndarray,
     a_vis: np.ndarray,
     b_vis: np.ndarray,
+    var_L: float,
+    var_lap: float,
     all_mag: np.ndarray,
+    grad_rms: float,
+    surface_roughness: float,
 ) -> float:
     n = L_vis.size
     if n <= 1:
         return 0.0
 
-    # 量子化 OKLab 3D ヒストグラム（8 x 6 x 6）の正規化シャノンエントロピー
-    l_bin = np.clip((L_vis * 8.0).astype(np.int32), 0, 7)
-    a_bin = np.clip(((a_vis + 0.25) / 0.50 * 6.0).astype(np.int32), 0, 5)
-    b_bin = np.clip(((b_vis + 0.25) / 0.50 * 6.0).astype(np.int32), 0, 5)
-    flat_bins = (l_bin * 36) + (a_bin * 6) + b_bin
-    _, counts = np.unique(flat_bins, return_counts=True)
-    probs = counts.astype(np.float64) / float(n)
-    entropy = float(-np.sum(probs * np.log2(probs)))
-    max_entropy = math.log2(min(n, 48))
-    norm_entropy = _clamp01(entropy / max_entropy) if max_entropy > 0.0 else 0.0
+    # (a) 鏡映・180°回転・1pxシフト反転モチーフ対称度 M_sym
+    if var_L >= 1e-7:
+        mean_L = float(np.mean(L_vis))
+        L_c = np.where(mask, L - mean_L, 0.0)
+        flip_x = L_c[:, ::-1]
+        mask_fx = mask[:, ::-1]
+        flip_y = L_c[::-1, :]
+        mask_fy = mask[::-1, :]
+        rot_180 = L_c[::-1, ::-1]
+        mask_r180 = mask[::-1, ::-1]
 
-    # 明度 IQR
-    q25, q75 = np.quantile(L_vis, (0.25, 0.75))
-    iqr_norm = _clamp01(float(q75 - q25) / 0.22)
+        sym_corrs = (
+            _masked_pair_corr(L_c, mask, flip_x, mask_fx),
+            _masked_pair_corr(L_c, mask, flip_y, mask_fy),
+            _masked_pair_corr(L_c, mask, rot_180, mask_r180),
+            _masked_pair_corr(L_c, mask, np.roll(flip_x, 1, axis=1), np.roll(mask_fx, 1, axis=1)),
+            _masked_pair_corr(L_c, mask, np.roll(flip_x, -1, axis=1), np.roll(mask_fx, -1, axis=1)),
+            _masked_pair_corr(L_c, mask, np.roll(flip_y, 1, axis=0), np.roll(mask_fy, 1, axis=0)),
+            _masked_pair_corr(L_c, mask, np.roll(flip_y, -1, axis=0), np.roll(mask_fy, -1, axis=0)),
+        )
+        m_sym = _clamp01(max(0.0, *sym_corrs))
+    else:
+        m_sym = 0.0
 
-    # エッジ画素率
-    edge_ratio = float(np.mean(all_mag > 0.055)) if all_mag.size else 0.0
+    # (b) 対ラプラシアン空間コヒーレンス C_spatial
+    c_spatial = _clamp01(1.0 - min(1.0, var_lap / (16.0 * var_L + 1e-7)))
 
-    return _clamp01(0.45 * norm_entropy + 0.25 * iqr_norm + 0.30 * edge_ratio)
+    # (c) 勾配輪郭局在度 E_loc
+    if all_mag.size:
+        q45, q90 = np.quantile(all_mag, (0.45, 0.90))
+        e_loc = _clamp01(((float(q90 - q45)) / (grad_rms + 0.012)) / 1.55)
+    else:
+        e_loc = 0.0
+
+    # (d) 色度構成多様度 D_chroma
+    var_a = float(np.var(a_vis))
+    var_b = float(np.var(b_vis))
+    total_amp_var = var_L + 2.0 * (var_a + var_b)
+    if total_amp_var < 1e-12:
+        return 0.0
+    d_chroma = _clamp01(math.sqrt(var_a + var_b) / 0.042)
+
+    # (e) 振幅ゲート G_amp・非対称粒子減衰 G_grain
+    g_amp = _clamp01(math.sqrt(total_amp_var) / 0.045)
+    g_grain = 1.0 - 0.42 * surface_roughness * (1.0 - m_sym)
+
+    return _clamp01(
+        g_amp * g_grain * (0.36 * m_sym + 0.28 * c_spatial + 0.18 * e_loc + 0.18 * d_chroma)
+    )
 
 
 def _compute_raw_gloss(L_vis: np.ndarray, L: np.ndarray, mask: np.ndarray) -> float:
@@ -1060,21 +1124,21 @@ def estimate_visual_attributes(
         "other": ("isotropic", 0.10),
     }
     complexity_map = {
-        "cobbled": 0.68,
-        "organic": 0.58,
         "chiseled": 0.55,
-        "brick": 0.46,
-        "tile": 0.44,
-        "rough": 0.42,
-        "log": 0.48,
-        "planks": 0.36,
-        "cut": 0.34,
+        "brick": 0.54,
+        "cut": 0.52,
+        "planks": 0.52,
+        "metallic": 0.50,
+        "polished": 0.44,
+        "tile": 0.40,
+        "organic": 0.34,
         "fabric": 0.32,
-        "metallic": 0.30,
-        "polished": 0.24,
-        "glass": 0.22,
-        "matte": 0.12,
-        "other": 0.30,
+        "rough": 0.30,
+        "log": 0.30,
+        "cobbled": 0.24,
+        "matte": 0.10,
+        "glass": 0.08,
+        "other": 0.34,
     }
     border_map = {
         "polished": 0.48,
@@ -1100,7 +1164,7 @@ def estimate_visual_attributes(
         surface_roughness = _clamp01(surface_roughness + 0.08)
     pattern_scale = scale_map.get(texture, 0.30)
     dir_kind, dir_strength = dir_map.get(texture, ("isotropic", 0.10))
-    visual_complexity = complexity_map.get(texture, 0.30)
+    visual_complexity = complexity_map.get(texture, complexity_map["other"])
     border_prominence = border_map.get(texture, 0.15)
 
     gloss_prior = _material_gloss_prior(material, sub_material, texture, degradation_stage)
