@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -26,18 +26,23 @@ __all__ = [
     "AIR_IDS",
     "NEIGHBORS",
     "WATER_IDS",
+    "DistanceMetric",
     "compute_boundary_distances",
+    "compute_euclidean_distance_field",
     "compute_exposure_mask",
     "compute_gradient_potential",
     "compute_ground_distance_factor",
     "compute_l1_distance_field",
     "compute_opening_distances",
     "compute_pillar_distances",
+    "compute_squared_edt_3d",
     "compute_water_distances",
     "compute_water_proximity_factor",
     "hash_grid_3d_unit",
     "required_gradient_halo",
 ]
+
+DistanceMetric = Literal["l1", "euclidean"]
 
 AIR_IDS: frozenset[str] = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 WATER_IDS: frozenset[str] = frozenset({"minecraft:water", "minecraft:flowing_water"})
@@ -118,6 +123,132 @@ def compute_l1_distance_field(sources: np.ndarray, radius: int) -> np.ndarray | 
     return distances
 
 
+def _edt_1d_parabola_envelope(g: np.ndarray, sq_limit: int) -> np.ndarray:
+    """1 次元放物線下側包絡線（Meijster/Felzenszwalb 法、整数床除算・誤差 0）を列並列実行する。"""
+    length, cols = g.shape
+    if length <= 1:
+        return np.minimum(g, sq_limit)
+
+    v = np.empty((length, cols), dtype=np.int64)
+    t = np.empty((length, cols), dtype=np.int64)
+    k = np.full(cols, -1, dtype=np.int64)
+
+    for q in range(length):
+        gq = g[q]
+        cand = np.flatnonzero(gq < sq_limit)
+        if cand.size == 0:
+            continue
+
+        active = cand
+        while active.size > 0:
+            ka = k[active]
+            non_empty = ka >= 0
+            if not np.any(non_empty):
+                break
+            sub = active[non_empty]
+            ks = ka[non_empty]
+            p = v[ks, sub]
+            gp = g[p, sub]
+            sep = ((q * q - p * p) + (gq[sub] - gp)) // (2 * (q - p))
+            pop = sep < t[ks, sub]
+            if not np.any(pop):
+                break
+            pop_cols = sub[pop]
+            k[pop_cols] -= 1
+            active = pop_cols
+
+        kc = k[cand]
+        empty_mask = kc < 0
+        if np.any(empty_mask):
+            empty_cols = cand[empty_mask]
+            k[empty_cols] = 0
+            v[0, empty_cols] = q
+            t[0, empty_cols] = 0
+
+        if not np.all(empty_mask):
+            ne_cols = cand[~empty_mask]
+            kne = kc[~empty_mask]
+            p = v[kne, ne_cols]
+            gp = g[p, ne_cols]
+            w = ((q * q - p * p) + (gq[ne_cols] - gp)) // (2 * (q - p)) + 1
+            keep = w < length
+            if np.any(keep):
+                keep_cols = ne_cols[keep]
+                nk = kne[keep] + 1
+                k[keep_cols] = nk
+                v[nk, keep_cols] = q
+                t[nk, keep_cols] = w[keep]
+
+    out = np.full((length, cols), sq_limit, dtype=np.int64)
+    valid = np.flatnonzero(k >= 0)
+    if valid.size == 0:
+        return out
+    kv = k[valid]
+    for x in range(length - 1, -1, -1):
+        p = v[kv, valid]
+        dx = x - p
+        out[x, valid] = np.minimum(dx * dx + g[p, valid], sq_limit)
+        dec = (kv > 0) & (t[kv, valid] == x)
+        if np.any(dec):
+            kv[dec] -= 1
+    return out
+
+
+def compute_squared_edt_3d(sources: np.ndarray, radius: int) -> np.ndarray | None:
+    """3D ブールシード配列から 3 軸分離 O(N) 厳密二乗ユークリッド距離場を算出する。
+
+    Meijster/Felzenszwalb 放物線下側包絡線（整数床除算・誤差 0）を用い、
+    ``radius`` より遠いセルは ``sq_limit = (limit + 1) ** 2`` にクランプする。
+    ``radius <= 0`` またはシードが存在しない場合は ``None`` を返す。
+    """
+    if radius <= 0:
+        return None
+    if not np.any(sources):
+        return None
+    max_diag = math.isqrt(sum((n - 1) * (n - 1) for n in sources.shape)) + 1
+    limit = min(int(radius), max_diag)
+    sq_limit = (limit + 1) * (limit + 1)
+
+    # 軸 0: ブールシードの 1D 距離は前後線形走査で厳密かつ高速に得られる
+    d0 = np.full(sources.shape, limit + 1, dtype=np.int64)
+    d0[sources] = 0
+    for i in range(1, d0.shape[0]):
+        np.minimum(d0[i], d0[i - 1] + 1, out=d0[i])
+    for i in range(d0.shape[0] - 2, -1, -1):
+        np.minimum(d0[i], d0[i + 1] + 1, out=d0[i])
+    sq = np.minimum(d0 * d0, sq_limit)
+
+    # 軸 1・軸 2: 放物線下側包絡線
+    for axis in (1, 2):
+        moved = np.moveaxis(sq, axis, 0)
+        orig_shape = moved.shape
+        flat = np.ascontiguousarray(moved.reshape(orig_shape[0], -1))
+        solved = _edt_1d_parabola_envelope(flat, sq_limit).reshape(orig_shape)
+        sq = np.moveaxis(solved, 0, axis)
+    return sq
+
+
+def compute_euclidean_distance_field(sources: np.ndarray, radius: int) -> np.ndarray | None:
+    """3D ブールシード配列から有界ユークリッド距離場（float32）を算出する。"""
+    sq = compute_squared_edt_3d(sources, radius)
+    if sq is None:
+        return None
+    return np.sqrt(sq.astype(np.float64)).astype(np.float32)
+
+
+def _compute_distance_field(
+    sources: np.ndarray,
+    radius: int,
+    *,
+    metric: DistanceMetric = "l1",
+) -> np.ndarray | None:
+    if metric == "l1":
+        return compute_l1_distance_field(sources, radius)
+    if metric == "euclidean":
+        return compute_euclidean_distance_field(sources, radius)
+    raise ValueError(f"未対応の距離メトリックです: {metric!r}")
+
+
 def compute_exposure_mask(volume: RegionVolume, world_bounds: AABB) -> np.ndarray:
     """6 方向の空気露出ビットマスク（``NEIGHBORS`` 順）を算出する。"""
     blocks = volume._blocks
@@ -150,8 +281,13 @@ def compute_exposure_mask(volume: RegionVolume, world_bounds: AABB) -> np.ndarra
     return exposure
 
 
-def compute_water_distances(volume: RegionVolume, radius: int) -> np.ndarray | None:
-    """6 近傍 L1 水距離場を計算する（半径上限 ``radius``、``shaders.py``・``weather.py`` 共用）。"""
+def compute_water_distances(
+    volume: RegionVolume,
+    radius: int,
+    *,
+    metric: DistanceMetric = "l1",
+) -> np.ndarray | None:
+    """水距離場を計算する（半径上限 ``radius``、``shaders.py``・``weather.py`` 共用）。"""
     if radius <= 0:
         return None
     water_mask = np.array(
@@ -159,7 +295,7 @@ def compute_water_distances(volume: RegionVolume, radius: int) -> np.ndarray | N
         dtype=bool,
     )
     sources = water_mask[volume._blocks]
-    return compute_l1_distance_field(sources, radius)
+    return _compute_distance_field(sources, radius, metric=metric)
 
 
 def compute_ground_distance_factor(wy: int, base_y: int, height: int) -> float:
@@ -169,11 +305,11 @@ def compute_ground_distance_factor(wy: int, base_y: int, height: int) -> float:
     return max(0.0, 1.0 - max(0, wy - base_y) / float(height))
 
 
-def compute_water_proximity_factor(distance: int, radius: int) -> float:
+def compute_water_proximity_factor(distance: int | float, radius: int) -> float:
     """水距離 ``distance`` と半径 ``radius`` に基づく正規化近接係数 ``[0, 1]`` を返す（共用）。"""
-    if radius <= 0 or distance > radius:
+    if radius <= 0 or float(distance) > float(radius):
         return 0.0
-    return max(0.0, 1.0 - distance / float(radius))
+    return max(0.0, 1.0 - float(distance) / float(radius))
 
 
 def _is_opening_block_id(block_id: str) -> bool:
@@ -191,8 +327,9 @@ def compute_opening_distances(
     radius: int,
     *,
     clearances: Sequence[ClearanceReservation] = (),
+    metric: DistanceMetric = "l1",
 ) -> np.ndarray | None:
-    """開口部（``ClearanceReservation(kind="opening")``、フォールバックで扉・窓・ガラス）からの L1 距離場。"""
+    """開口部（``ClearanceReservation(kind="opening")``、フォールバックで扉・窓・ガラス）からの距離場。"""
     if radius <= 0:
         return None
     shape = volume._blocks.shape
@@ -227,11 +364,16 @@ def compute_opening_distances(
         )
         sources |= attr_opening[volume._attrs]
 
-    return compute_l1_distance_field(sources, radius)
+    return _compute_distance_field(sources, radius, metric=metric)
 
 
-def compute_pillar_distances(volume: RegionVolume, radius: int) -> np.ndarray | None:
-    """``attr.role == "pillar"`` または ``attr.element == "pillar"`` セルからの L1 距離場。"""
+def compute_pillar_distances(
+    volume: RegionVolume,
+    radius: int,
+    *,
+    metric: DistanceMetric = "l1",
+) -> np.ndarray | None:
+    """``attr.role == "pillar"`` または ``attr.element == "pillar"`` セルからの距離場。"""
     if radius <= 0:
         return None
     pillar_palette = np.array(
@@ -242,7 +384,7 @@ def compute_pillar_distances(volume: RegionVolume, radius: int) -> np.ndarray | 
         dtype=bool,
     )
     sources = pillar_palette[volume._attrs]
-    return compute_l1_distance_field(sources, radius)
+    return _compute_distance_field(sources, radius, metric=metric)
 
 
 def compute_boundary_distances(
@@ -251,6 +393,7 @@ def compute_boundary_distances(
     *,
     world_bounds: AABB,
     exposure: np.ndarray | None = None,
+    metric: DistanceMetric = "l1",
 ) -> np.ndarray | None:
     """露出面上で隣接異ロールまたは空気端部に接する外周境界セルからの L1 距離場。
 
@@ -334,7 +477,7 @@ def compute_boundary_distances(
         diff_role[t_cur] |= nbr_diff & valid_dir
 
     sources = exposed_solid & (air_edge | diff_role)
-    return compute_l1_distance_field(sources, radius)
+    return _compute_distance_field(sources, radius, metric=metric)
 
 
 def required_gradient_halo(params: TexturingParams) -> int:
@@ -469,22 +612,22 @@ def compute_gradient_potential(
 
     elif kind == "water_distance":
         full_d = water_distances
-        if full_d is None or int(full_d.max()) < radius:
-            full_d = compute_water_distances(volume, radius)
+        if full_d is None or float(full_d.max()) < float(radius):
+            full_d = compute_water_distances(volume, radius, metric="euclidean")
         if full_d is None:
             dist = np.full(shape, float(radius + 1), dtype=np.float32)
         else:
             dist = full_d[core_slice].astype(np.float32, copy=False)
 
     elif kind == "opening_distance":
-        full_d = compute_opening_distances(volume, radius, clearances=clearances)
+        full_d = compute_opening_distances(volume, radius, clearances=clearances, metric="euclidean")
         if full_d is None:
             dist = np.full(shape, float(radius + 1), dtype=np.float32)
         else:
             dist = full_d[core_slice].astype(np.float32, copy=False)
 
     elif kind == "pillar_distance":
-        full_d = compute_pillar_distances(volume, radius)
+        full_d = compute_pillar_distances(volume, radius, metric="euclidean")
         if full_d is None:
             dist = np.full(shape, float(radius + 1), dtype=np.float32)
         else:
@@ -496,6 +639,7 @@ def compute_gradient_potential(
             radius,
             world_bounds=world_bounds,
             exposure=exposure,
+            metric="euclidean",
         )
         if full_d is None:
             dist = np.full(shape, float(radius + 1), dtype=np.float32)

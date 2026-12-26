@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 __all__ = [
+    "CAUSAL_GRADIENT_KINDS",
     "GRADIENT_DIRECTION_KINDS",
     "AttributeTolerance",
     "GradientDirectionKind",
@@ -42,6 +43,16 @@ GRADIENT_DIRECTION_KINDS: tuple[GradientDirectionKind, ...] = (
     "opening_distance",
     "pillar_distance",
     "boundary_distance",
+)
+
+CAUSAL_GRADIENT_KINDS: frozenset[GradientDirectionKind] = frozenset(
+    {
+        "ground_distance",
+        "water_distance",
+        "opening_distance",
+        "pillar_distance",
+        "boundary_distance",
+    }
 )
 
 
@@ -257,6 +268,7 @@ class TexturingParams:
     gradient_wave_length: float = 8.0
     material_diversity: int | None = None
     attribute_tolerance: float | AttributeTolerance | None = None
+    confine_to_gradient: bool = False
 
     def __post_init__(self) -> None:
         if self.mix_intensity is not None and (
@@ -318,6 +330,7 @@ class TexturingParams:
         raw_gwl = _get_field(data, "gradient_wave_length", "gradientWaveLength", 8.0)
         raw_div = _get_field(data, "material_diversity", "materialDiversity")
         raw_tol = _get_field(data, "attribute_tolerance", "attributeTolerance")
+        raw_confine = _get_field(data, "confine_to_gradient", "confineToGradient", False)
 
         tol: float | AttributeTolerance | None = None
         if isinstance(raw_tol, AttributeTolerance):
@@ -342,6 +355,7 @@ class TexturingParams:
             gradient_wave_length=float(raw_gwl),
             material_diversity=int(raw_div) if raw_div is not None else None,
             attribute_tolerance=tol,
+            confine_to_gradient=bool(raw_confine),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -353,6 +367,7 @@ class TexturingParams:
             "gradientDirection": self.gradient_direction.to_dict(),
             "gradientWaveStrength": float(self.gradient_wave_strength),
             "gradientWaveLength": float(self.gradient_wave_length),
+            "confineToGradient": bool(self.confine_to_gradient),
         }
         if self.mix_intensity is not None:
             result["mixIntensity"] = float(self.mix_intensity)

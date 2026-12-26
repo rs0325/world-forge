@@ -325,6 +325,10 @@ def evaluate_texturing_quality(
     target_roles: Collection[str] | None = None,
     ground_height: int | Mapping[tuple[int, int], int] | None = None,
     clearances: Sequence[ClearanceReservation] = (),
+    seed: int = 0,
+    seed_offset: int = 0,
+    rule_index: int = 0,
+    water_distances: np.ndarray | None = None,
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
 ) -> TexturingQualityReport:
@@ -476,20 +480,70 @@ def evaluate_texturing_quality(
             lid = _logical_id(bid)
             logical_target_weights[lid] = logical_target_weights.get(lid, 0.0) + w
 
+    # 露出マスクおよび面方向別 2D 平面分解（L 字・3D 立体壁でも各面を保持）
+    exposure = compute_exposure_mask(volume, world_bounds)
+    planes = _extract_surface_planes(coords, pos_to_idx, volume, exposure)
+
+    # 勾配ポテンシャル G(x)（wave 位相・水距離場を shaders.py と一致させる）
+    g_vals: np.ndarray | None = None
+    if eff_tex is not None and eff_tex.gradient_strength > 0.0:
+        eff_rule_seed = int(seed) + int(seed_offset) + int(rule_index) * 97
+        g_field = compute_gradient_potential(
+            eff_tex.gradient_direction,
+            volume,
+            core,
+            world_bounds,
+            gradient_length=float(eff_tex.gradient_length),
+            wave_strength=float(eff_tex.gradient_wave_strength),
+            wave_length=float(eff_tex.gradient_wave_length),
+            seed=eff_rule_seed,
+            ground_height=ground_height,
+            clearances=clearances,
+            exposure=exposure,
+            water_distances=water_distances,
+        )
+        g_vals = np.array(
+            [
+                float(g_field[p.y - core.min.y, p.z - core.min.z, p.x - core.min.x])
+                for p in coords
+            ],
+            dtype=np.float64,
+        )
+
     m_star: float | None = None
     if eff_tex is not None and eff_tex.mix_intensity is not None:
         m_star = float(eff_tex.mix_intensity)
     elif logical_target_weights is not None:
         m_star = max(0.0, min(1.0, 1.0 - logical_target_weights.get(primary_logical_id, 0.0)))
 
+    # confine_to_gradient=True 時は実現可能目標比率 m_feasible* = min(m*, |{G > 0}| / N) で評価
+    effective_target_weights = logical_target_weights
+    if (
+        eff_tex is not None
+        and eff_tex.confine_to_gradient
+        and eff_tex.gradient_strength > 0.0
+        and g_vals is not None
+    ):
+        support_ratio = float(np.mean(g_vals > 0.0))
+        if m_star is not None and m_star > support_ratio:
+            m_orig = m_star
+            m_star = support_ratio
+            if logical_target_weights is not None and m_orig > 0.0:
+                scale = m_star / m_orig
+                rescaled: dict[str, float] = {primary_logical_id: 1.0 - m_star}
+                for lid, w in logical_target_weights.items():
+                    if lid != primary_logical_id:
+                        rescaled[lid] = w * scale
+                effective_target_weights = rescaled
+
     # ---- ① mixing_ratio_score ----
     ratio_tol = max(0.03, 2.0 / float(n))
     mixing_ratio_error = abs(m_hat - m_star) if m_star is not None else 0.0
     tv_distance: float | None = None
-    if logical_target_weights is not None:
-        all_lids = set(logical_counts.keys()) | set(logical_target_weights.keys())
+    if effective_target_weights is not None:
+        all_lids = set(logical_counts.keys()) | set(effective_target_weights.keys())
         tv_distance = 0.5 * sum(
-            abs(logical_counts.get(lid, 0) / float(n) - logical_target_weights.get(lid, 0.0))
+            abs(logical_counts.get(lid, 0) / float(n) - effective_target_weights.get(lid, 0.0))
             for lid in all_lids
         )
     eff_ratio_err = max(mixing_ratio_error, tv_distance if tv_distance is not None else 0.0)
@@ -497,10 +551,6 @@ def evaluate_texturing_quality(
         mixing_ratio_score = 1.0
     else:
         mixing_ratio_score = max(0.0, min(1.0, 1.0 - (eff_ratio_err - ratio_tol) / 0.25))
-
-    # 露出マスクおよび面方向別 2D 平面分解（L 字・3D 立体壁でも各面を保持）
-    exposure = compute_exposure_mask(volume, world_bounds)
-    planes = _extract_surface_planes(coords, pos_to_idx, volume, exposure)
 
     # 期待非主材率（セル単位）の解決:
     # gradient_strength > 0 かつ expected_non_primary_prob 未指定時は distance_fields から自動推定
@@ -516,32 +566,25 @@ def evaluate_texturing_quality(
             ly, lz, lx = pos.y - core.min.y, pos.z - core.min.z, pos.x - core.min.x
             if arr.ndim == 3 and 0 <= ly < arr.shape[0] and 0 <= lz < arr.shape[1] and 0 <= lx < arr.shape[2]:
                 exp_prob_per_cell[idx] = float(arr[ly, lz, lx])
-    elif eff_tex is not None and eff_tex.gradient_strength > 0.0:
-        g_field = compute_gradient_potential(
-            eff_tex.gradient_direction,
-            volume,
-            core,
-            world_bounds,
-            gradient_length=float(eff_tex.gradient_length),
-            wave_strength=float(eff_tex.gradient_wave_strength),
-            wave_length=float(eff_tex.gradient_wave_length),
-            seed=0,
-            ground_height=ground_height,
-            clearances=clearances,
-            exposure=exposure,
-        )
-        g_vals = np.array(
-            [
-                float(g_field[p.y - core.min.y, p.z - core.min.z, p.x - core.min.x])
-                for p in coords
-            ],
-            dtype=np.float64,
-        )
-        exp_prob_per_cell = _estimate_gradient_expected_prob(
-            g_vals,
-            gradient_strength=float(eff_tex.gradient_strength),
-            target_mix=m_star if m_star is not None else m_hat,
-        )
+    elif eff_tex is not None and eff_tex.gradient_strength > 0.0 and g_vals is not None:
+        target_mix_eff = m_star if m_star is not None else m_hat
+        if eff_tex.confine_to_gradient:
+            support_mask = g_vals > 0.0
+            n_sup = int(np.sum(support_mask))
+            exp_prob_per_cell = np.zeros(n, dtype=np.float64)
+            if n_sup > 0 and target_mix_eff > 0.0:
+                cond_target = min(1.0, (target_mix_eff * float(n)) / float(n_sup))
+                exp_prob_per_cell[support_mask] = _estimate_gradient_expected_prob(
+                    g_vals[support_mask],
+                    gradient_strength=float(eff_tex.gradient_strength),
+                    target_mix=cond_target,
+                )
+        else:
+            exp_prob_per_cell = _estimate_gradient_expected_prob(
+                g_vals,
+                gradient_strength=float(eff_tex.gradient_strength),
+                target_mix=target_mix_eff,
+            )
         has_local_exp_prob = True
 
     # ---- ② local_density_score ----
