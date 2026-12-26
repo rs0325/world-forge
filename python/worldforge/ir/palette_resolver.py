@@ -389,7 +389,7 @@ def compute_information_scalar(profile: VisualProfile) -> float:
 
 @dataclass(frozen=True, slots=True)
 class DirectionalAccentAdjustment:
-    """有向ベース→アクセント補正（Layer ① 候補順位校正）の内訳。"""
+    """有向ベース→アクセント補正（Layer ① 候補順位校正・非対称比率倍率）の内訳。"""
 
     base_block: str
     accent_block: str
@@ -399,6 +399,7 @@ class DirectionalAccentAdjustment:
     salience_penalty: float
     same_sub_bonus: float
     total_adjustment: float
+    weight_multiplier: float = 1.0
 
 
 def compute_directional_accent_adjustment(
@@ -406,7 +407,7 @@ def compute_directional_accent_adjustment(
     accent_block: str | VisualProfile,
     index: BlockIndex | None = None,
 ) -> DirectionalAccentAdjustment:
-    """主材（base）に対する変化材（accent）の有向視覚補正を算出する。"""
+    """主材（base）に対する変化材（accent）の有向視覚補正と比率倍率を算出する。"""
     idx = default_block_index() if index is None else index
     p_base = (
         base_block
@@ -430,6 +431,7 @@ def compute_directional_accent_adjustment(
             salience_penalty=0.0,
             same_sub_bonus=0.0,
             total_adjustment=0.0,
+            weight_multiplier=1.0,
         )
 
     i_base = compute_information_scalar(p_base)
@@ -440,6 +442,10 @@ def compute_directional_accent_adjustment(
 
     rest_bonus = 0.05 * min(di_neg, 0.30)
     salience_penalty = 0.14 * di_pos + 0.20 * (0.45 + 0.55 * p_acc.processing_level) * db_pos
+    weight_multiplier = max(
+        0.40,
+        min(1.15, 1.0 + 0.25 * min(di_neg, 0.30) - 0.85 * di_pos - 0.55 * db_pos),
+    )
 
     same_sub_bonus = 0.0
     sub_base = _effective_sub_material(p_base)
@@ -460,6 +466,7 @@ def compute_directional_accent_adjustment(
         salience_penalty=round(salience_penalty, 6),
         same_sub_bonus=round(same_sub_bonus, 6),
         total_adjustment=total,
+        weight_multiplier=round(weight_multiplier, 6),
     )
 
 
@@ -1287,14 +1294,29 @@ def _build_base_weights(
     primary: str,
     variations: tuple[str, ...],
     weathering: float,
+    *,
+    index: BlockIndex | None = None,
 ) -> tuple[tuple[str, float], ...]:
     if not variations:
         return ((primary, 1.0),)
-    var_total = min(0.48, 0.22 + 0.26 * weathering)
-    primary_w = round(1.0 - var_total, 4)
-    # 変化材質は優先順に緩やかな減衰重みを付与
-    raw_weights = [1.0 / (idx + 1.0) for idx in range(len(variations))]
+    idx = default_block_index() if index is None else index
+    primary_prof = resolve_visual_profile(primary, idx)
+    base_arg: str | VisualProfile = primary_prof if primary_prof is not None else primary
+
+    harmonic_weights = [1.0 / (k + 1.0) for k in range(len(variations))]
+    harmonic_sum = sum(harmonic_weights)
+    multipliers = [
+        compute_directional_accent_adjustment(base_arg, bid, idx).weight_multiplier
+        for bid in variations
+    ]
+    raw_weights = [mu * h for mu, h in zip(multipliers, harmonic_weights, strict=True)]
     raw_sum = sum(raw_weights)
+    mean_multiplier = raw_sum / harmonic_sum
+
+    v_base = min(0.48, 0.22 + 0.26 * weathering)
+    var_total = max(0.08, min(0.48, v_base * mean_multiplier))
+    primary_w = round(1.0 - var_total, 4)
+
     layers: list[tuple[str, float]] = [(primary, primary_w)]
     for bid, rw in zip(variations, raw_weights, strict=True):
         layers.append((bid, round(var_total * (rw / raw_sum), 4)))
