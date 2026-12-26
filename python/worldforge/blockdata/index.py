@@ -208,6 +208,25 @@ class BlockRecordV3:
     visual_attribute_minecraft_version: str = DEFAULT_MINECRAFT_VERSION
 
 
+_FUNCTIONAL_BLOCKS = frozenset({
+    "furnace", "smoker", "loom", "stonecutter", "grindstone", "anvil", "lectern", "jukebox",
+    "note_block", "beacon", "lodestone", "dispenser", "dropper", "observer", "piston",
+    "sticky_piston", "hopper", "barrel", "chest", "beehive", "bee_nest", "composter",
+    "cauldron", "brewing_stand", "crafter", "target", "decorated_pot", "trial_spawner",
+    "vault", "creaking_heart", "dried_ghast", "shulker_box", "bookshelf",
+})
+_FUNCTIONAL_SUFFIXES = (
+    "_chest", "_shelf", "_shulker_box", "_furnace", "_table", "_lamp", "_campfire",
+    "_spawner", "_bookshelf", "_anvil", "_bulb", "_grate",
+)
+
+
+def is_functional_block(block_id: str) -> bool:
+    """建築面の主材・変化材として不適切な機能ブロックかを判定する。"""
+    path = block_id.partition(":")[2] if ":" in block_id else block_id
+    return path in _FUNCTIONAL_BLOCKS or path.endswith(_FUNCTIONAL_SUFFIXES)
+
+
 @dataclass(frozen=True, slots=True)
 class HardConstraints:
     """候補を厳格に絞り込む必須条件（Hard Constraints）。"""
@@ -1180,6 +1199,9 @@ class BlockIndex:
         scored: list[tuple[float, str, ScoredBlockCandidate]] = []
         for idx in filtered_indices:
             rec = self._records[idx]
+            path = rec.block_id.partition(":")[2]
+            if is_functional_block(rec.block_id) and soft.usage in {"wall", "roof", "foundation"}:
+                continue
             breakdown: dict[str, float] = {}
             weighted_sum = 0.0
             raw_color_dist: float | None = None
@@ -1276,6 +1298,9 @@ class BlockIndex:
                 weighted_sum += weights.theme * s_theme
 
             score = (weighted_sum / total_weight) if total_weight > 0.0 else 1.0
+
+            if path.endswith(("_bulb", "_grate")) and soft.sub_material == "copper":
+                score *= 0.75
 
             # 大面積 wall / floor では過度な縁取り (borderProminence) を穏やかに抑制する
             if suppress_large_surface_border and rec.border_prominence > 0.55:

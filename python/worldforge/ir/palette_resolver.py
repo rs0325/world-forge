@@ -32,11 +32,9 @@ from worldforge.blockdata.index import (
     ScoredBlockCandidate,
     SoftConstraints,
     default_block_index,
+    is_functional_block,
 )
-from worldforge.blockdata.texture_metrics import (
-    THEME_NAMES,
-    load_bundled_visual_attributes,
-)
+from worldforge.blockdata.texture_metrics import load_bundled_visual_attributes
 from worldforge.ir.shaders import (
     CopperOxidationRule,
     MaterialLayerRule,
@@ -73,6 +71,7 @@ class PaletteResolutionError(WorldForgeError, ValueError):
 # MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート閾値
 MAX_PROCESSING_LEVEL_DIFF: float = 0.28
 MAX_LIGHTNESS_DIFF: float = 0.18
+MAX_CHROMA_DIFF: float = 0.035
 MIN_MATERIAL_PROXIMITY: float = 0.45
 DEFAULT_MIN_MIXING_SCORE: float = 0.45
 
@@ -88,6 +87,19 @@ _THEME_ALIASES: Mapping[str, str] = MappingProxyType(
         "grand_hall": "classical",
         "japanese_hall": "rustic",
         "irimoya_manor": "rustic",
+    }
+)
+
+_THEME_PREFERRED_PRIMARY: Mapping[tuple[str, str], str] = MappingProxyType(
+    {
+        ("medieval", "roof"): "minecraft:spruce_planks",
+        ("rustic", "wall"): "minecraft:oak_planks",
+        ("rustic", "roof"): "minecraft:spruce_planks",
+        ("classical", "roof"): "minecraft:bricks",
+        ("gothic", "roof"): "minecraft:deepslate_tiles",
+        ("japanese", "wall"): "minecraft:calcite",
+        ("japanese", "foundation"): "minecraft:stone_bricks",
+        ("industrial", "wall"): "minecraft:bricks",
     }
 )
 
@@ -261,9 +273,9 @@ def compute_mixing_compatibility(
 ) -> MixingCompatibilityResult:
     """2 ブロックを同一面内へ混色できるか（混合適性）を評価する。
 
-    異加工度（``|ΔprocessingLevel| > 0.28``）、極端な明度差（``|ΔL| > 0.165``）、
-    異材質（``material_proximity < 0.45``）、除外対象ブロックはハード遮断し、
-    それ以外は粗さ・模様サイズ・境界目立ち差・方向性差・規則性差を連続減点で評価する。
+    異加工度、明度差、色相・彩度差、異材質、除外対象ブロックを遮断する。
+    色相・彩度差は同一系列の苔・ひび割れと同一銅酸化連鎖を除外し、
+    その他の視覚特性は連続減点で評価する。
     """
     idx = default_block_index() if index is None else index
     id_a = normalize_block_id(block_a)
@@ -316,6 +328,14 @@ def compute_mixing_compatibility(
         )
 
     light_diff = round(abs(pa.side_oklab[0] - pb.side_oklab[0]), 6)
+    chroma_diff = math.hypot(pa.side_oklab[1] - pb.side_oklab[1], pa.side_oklab[2] - pb.side_oklab[2])
+    base_a = id_a.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
+    base_b = id_b.partition(":")[2].removeprefix("mossy_").removeprefix("cracked_")
+    weather_pair = (
+        base_a == base_b and any(p.degradation_kind in ("mossy", "cracked") for p in (pa, pb))
+    ) or (
+        pa.oxidation_waxed_chain is not None and pa.oxidation_waxed_chain == pb.oxidation_waxed_chain
+    )
 
     hard_reasons: list[str] = []
     if mat_prox < MIN_MATERIAL_PROXIMITY:
@@ -324,6 +344,8 @@ def compute_mixing_compatibility(
         hard_reasons.append("processing_level_mismatch")
     if light_diff > MAX_LIGHTNESS_DIFF:
         hard_reasons.append("lightness_mismatch")
+    if not weather_pair and chroma_diff > MAX_CHROMA_DIFF:
+        hard_reasons.append("chroma_mismatch")
 
     if hard_reasons:
         return MixingCompatibilityResult(
@@ -339,6 +361,7 @@ def compute_mixing_compatibility(
     penalties: dict[str, float] = {
         "processing_level": round((proc_diff / MAX_PROCESSING_LEVEL_DIFF) * 0.18, 6),
         "lightness": round((light_diff / MAX_LIGHTNESS_DIFF) * 0.18, 6),
+        "chroma": 0.0 if weather_pair else round(chroma_diff / MAX_CHROMA_DIFF * 0.05, 6),
         "roughness": round(abs(pa.surface_roughness - pb.surface_roughness) * 0.16, 6),
         "pattern_scale": round(abs(pa.pattern_scale - pb.pattern_scale) * 0.12, 6),
         "border_prominence": round(abs(pa.border_prominence - pb.border_prominence) * 0.14, 6),
@@ -851,6 +874,33 @@ _THEME_SLOT_DEFAULTS: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingPro
                 "decor": {"material": "metal", "processing_level": 0.75},
             }
         ),
+        "japanese": MappingProxyType(
+            {
+                "wall": {"material": "mineral", "target_color": "white", "processing_level": 0.85},
+                "roof": {"material": "stone", "sub_material": "deepslate", "texture": "tile", "processing_level": 0.80},
+                "foundation": {"material": "stone", "texture": "brick", "processing_level": 0.78},
+                "floor": {"material": "wood", "texture": "planks", "processing_level": 0.62},
+                "decor": {"material": "wood", "processing_level": 0.65},
+            }
+        ),
+        "desert": MappingProxyType(
+            {
+                "wall": {"material": "stone", "sub_material": "sandstone", "target_color": "yellow", "processing_level": 0.85},
+                "roof": {"material": "stone", "sub_material": "sandstone", "target_color": "yellow", "processing_level": 0.85},
+                "foundation": {"material": "stone", "sub_material": "sandstone", "target_color": "yellow"},
+                "floor": {"material": "stone", "sub_material": "sandstone", "target_color": "yellow"},
+                "decor": {"material": "stone", "sub_material": "sandstone", "target_color": "yellow"},
+            }
+        ),
+        "red_sandstone": MappingProxyType(
+            {
+                "wall": {"material": "stone", "sub_material": "sandstone", "target_color": "orange", "processing_level": 0.85},
+                "roof": {"material": "stone", "sub_material": "sandstone", "target_color": "orange", "processing_level": 0.85},
+                "foundation": {"material": "stone", "sub_material": "sandstone", "target_color": "orange"},
+                "floor": {"material": "stone", "sub_material": "sandstone", "target_color": "orange"},
+                "decor": {"material": "stone", "sub_material": "sandstone", "target_color": "orange"},
+            }
+        ),
         "organic": MappingProxyType(
             {
                 "wall": {"material": "stone", "texture": "cobbled", "processing_level": 0.20},
@@ -874,12 +924,13 @@ _THEME_SLOT_DEFAULTS: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingPro
 
 
 def _normalize_theme(raw_theme: str) -> str:
+    """建築テーマを正規化する。ファンタジー素材は別途 allow_fantasy で制御する。"""
     key = raw_theme.strip().lower().replace("-", "_").replace(" ", "_")
     key = _THEME_ALIASES.get(key, key)
-    if key in THEME_NAMES:
+    if key in _THEME_SLOT_DEFAULTS:
         return key
     raise WorldForgeError(
-        f"未対応のパレットテーマです: {raw_theme!r}（利用可能: {THEME_NAMES}）"
+        f"未対応のパレットテーマです: {raw_theme!r}（利用可能: {tuple(_THEME_SLOT_DEFAULTS)}）"
     )
 
 
@@ -1069,19 +1120,13 @@ class MaterialPaletteResolver:
                 )
             raise PaletteResolutionError(f"部位 {slot!r} の主材質候補が見つかりません")
 
-        if req_shapes:
-            exact = [
-                c
-                for c in candidates
-                if not self._missing_required_shapes(c.block_id, req_shapes)
-            ]
-            if not exact:
-                raise PaletteResolutionError(
-                    f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
-                )
-            return exact[0].block_id
-
-        return candidates[0].block_id
+        exact = [c for c in candidates if not self._missing_required_shapes(c.block_id, req_shapes)]
+        if not exact:
+            raise PaletteResolutionError(
+                f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
+            )
+        preferred = _THEME_PREFERRED_PRIMARY.get((theme, slot)) if slot_intent == SlotIntent() else None
+        return next((c.block_id for c in exact if c.block_id == preferred), exact[0].block_id)
 
     def _resolve_surface_slot(
         self,
@@ -1152,6 +1197,7 @@ class MaterialPaletteResolver:
                         allow_fantasy=intent.allow_fantasy,
                     ),
                     soft=SoftConstraints(
+                        usage=slot,
                         target_oklab=side_oklab,
                         material=primary_rec.material,
                         processing_level=primary_rec.processing_level,
@@ -1174,6 +1220,7 @@ class MaterialPaletteResolver:
                                 allow_fantasy=intent.allow_fantasy,
                             ),
                             soft=SoftConstraints(
+                                usage=slot,
                                 target_oklab=side_oklab,
                                 material=primary_rec.material,
                                 processing_level=primary_rec.processing_level,
@@ -1197,6 +1244,18 @@ class MaterialPaletteResolver:
         # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出
         ranked_vars: list[tuple[float, str]] = []
         for cand_id, sel_score in best_select_score.items():
+            cand_rec = self._index.get(cand_id)
+            path = cand_id.partition(":")[2]
+            if is_functional_block(cand_id) or (cand_rec and cand_rec.texture == "chiseled") or "chiseled" in path or path.endswith("_pillar"):
+                continue
+            if theme == "industrial" and cand_rec and cand_rec.material != primary_rec.material:
+                continue
+            if theme == "rustic" and primary_rec.sub_material == "oak" and cand_rec and cand_rec.sub_material not in ("oak", "spruce"):
+                continue
+            if theme in ("japanese", "desert", "red_sandstone") and cand_rec and cand_rec.sub_material != primary_rec.sub_material:
+                continue
+            if cand_rec and "axis" in cand_rec.default_properties:
+                continue
             mix = compute_mixing_compatibility(
                 primary,
                 cand_id,
@@ -1239,6 +1298,7 @@ class MaterialPaletteResolver:
                         allow_fantasy=intent.allow_fantasy,
                     ),
                     soft=SoftConstraints(
+                        usage=slot,
                         target_oklab=side_oklab,
                         material=primary_rec.material,
                         processing_level=primary_rec.processing_level,
@@ -1252,7 +1312,9 @@ class MaterialPaletteResolver:
                 if c.block_id == primary or c.block_id in selected_damp:
                     continue
                 cand_rec = self._index.get(c.block_id)
-                if cand_rec is None or cand_rec.degradation_kind != "mossy":
+                if cand_rec is None or cand_rec.degradation_kind != "mossy" or is_functional_block(c.block_id) or "axis" in cand_rec.default_properties:
+                    continue
+                if theme in ("japanese", "desert", "red_sandstone") and cand_rec.sub_material != primary_rec.sub_material:
                     continue
                 if all(
                     compute_mixing_compatibility(
@@ -1359,13 +1421,9 @@ class MaterialPaletteResolver:
                 return (-1.0, 0.0, 0.0, 0.0)
             lab = rec.face_oklab.get("side")
             dL = abs((lab[0] if lab is not None else 0.55) - wall_L)
-            # 明度対比: 0.15..0.38 が最適帯
-            if dL < 0.06:
-                contrast = dL / 0.06 * 0.25
-            elif dL <= 0.38:
-                contrast = 0.25 + 0.75 * min(1.0, (dL - 0.06) / 0.18)
-            else:
-                contrast = max(0.45, 1.0 - (dL - 0.38) * 0.8)
+            # 控えめな明度差を優先し、極端な対比を強く減点する。
+            contrast = max(0.0, 1.0 - abs(dL - 0.13) / 0.13)
+            excess_contrast = max(0.0, dL - 0.24) * 4.0
 
             # 加工度優位: 粗壁に対して切石・レンガ・磨石・板材トリムを優遇
             proc_adv = rec.processing_level - wall_rec.processing_level
@@ -1383,6 +1441,16 @@ class MaterialPaletteResolver:
             theme_score = float(rec.theme_affinity.get(theme, 0.25))
             shape_bonus = 0.18 if (require_shapes and all(s in rec.family_variants for s in require_shapes)) else 0.0
             same_penalty = -0.35 if cand.block_id == wall.primary else 0.0
+            color_distance = math.hypot(lab[1] - wall_lab[1], lab[2] - wall_lab[2]) if lab and wall_lab else 0.0
+            family_bonus = 0.05 if rec.sub_material == wall_rec.sub_material else 0.0
+            if theme in ("desert", "red_sandstone") and rec.sub_material == "sandstone":
+                family_bonus += 0.30
+            if theme == "industrial" and rec.sub_material == "deepslate":
+                family_bonus += 0.45
+            if theme == "japanese" and cand.block_id == "minecraft:oak_planks":
+                family_bonus += 0.25
+            if theme == "rustic" and cand.block_id == "minecraft:spruce_planks":
+                family_bonus += 0.25
 
             total = (
                 0.30 * contrast
@@ -1392,6 +1460,9 @@ class MaterialPaletteResolver:
                 + 0.14 * cand.score
                 + shape_bonus
                 + same_penalty
+                - excess_contrast
+                + family_bonus
+                - 1.5 * color_distance
             )
             return (total, dL, proc_adv, theme_score)
 
@@ -1426,7 +1497,13 @@ class MaterialPaletteResolver:
                 (_score_decor_candidate(c, require_shapes=trim_req_shapes), c.block_id)
                 for c in eligible_trims
             ]
-            scored_trims.sort(key=lambda item: (-item[0][0], item[1]))
+            # 明度差が上限内の候補を優先し、存在しなければ差が最小の候補を使う。
+            bounded_trims = [item for item in scored_trims if item[0][1] <= 0.25]
+            if bounded_trims:
+                scored_trims = bounded_trims
+                scored_trims.sort(key=lambda item: (-item[0][0], item[1]))
+            else:
+                scored_trims.sort(key=lambda item: (item[0][1], -item[0][0], item[1]))
             (best_total, best_dL, best_proc_adv, best_theme_score), trim_id = scored_trims[0]
             _ = best_total
 
@@ -1444,28 +1521,36 @@ class MaterialPaletteResolver:
         )
 
         # 柱・梁（log または構造性・加工度の高い軸材を優先）
-        pillar_candidates = self._index.select(
-            BlockSelectionQuery(
-                hard=HardConstraints(
-                    shapes=("full",),
-                    required_provided_support=_FULL_CUBE_SUPPORT,
-                    allow_fantasy=intent.allow_fantasy,
-                ),
-                soft=SoftConstraints(
-                    usage="trim",
-                    theme=theme,
-                    directionality="vertical",
-                    material="wood" if theme in ("medieval", "rustic", "organic") else None,
-                    prefer_waxed=True,
-                ),
-                limit=20,
-            )
-        )
         pillar_id = trim_id
-        for c in pillar_candidates:
-            if c.block_id != wall.primary:
-                pillar_id = c.block_id
-                break
+        preferred_pillar = {
+            "medieval": "minecraft:oak_log",
+            "rustic": "minecraft:oak_log",
+            "japanese": "minecraft:spruce_log",
+        }.get(theme)
+        if preferred_pillar and self._index.get(preferred_pillar) is not None:
+            pillar_id = preferred_pillar
+        elif theme not in ("classical", "gothic", "desert", "red_sandstone", "industrial"):
+            pillar_candidates = self._index.select(
+                BlockSelectionQuery(
+                    hard=HardConstraints(
+                        shapes=("full",),
+                        required_provided_support=_FULL_CUBE_SUPPORT,
+                        allow_fantasy=intent.allow_fantasy,
+                    ),
+                    soft=SoftConstraints(
+                        usage="trim",
+                        theme=theme,
+                        directionality="vertical",
+                        material="wood" if theme in ("medieval", "rustic", "organic") else None,
+                        prefer_waxed=True,
+                    ),
+                    limit=20,
+                )
+            )
+            for c in pillar_candidates:
+                if c.block_id != wall.primary:
+                    pillar_id = c.block_id
+                    break
         beam_id = pillar_id
 
         # 扉（shape="door" から明度対比とテーマ適合で選出）
@@ -1493,7 +1578,9 @@ class MaterialPaletteResolver:
         # 小面積アクセント（高彩度・高対比・高加工度を許容）
         accent_pool = self._index.select(
             BlockSelectionQuery(
-                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                hard=HardConstraints(
+                    shapes=("full",), required_provided_support=_FULL_CUBE_SUPPORT, allow_fantasy=intent.allow_fantasy
+                ),
                 soft=SoftConstraints(usage="decor", theme=theme, prefer_waxed=True),
                 limit=30,
             )
@@ -1504,6 +1591,7 @@ class MaterialPaletteResolver:
                 (_score_decor_candidate(c, prefer_high_chroma=True)[0], c.block_id)
                 for c in accent_pool
                 if c.block_id not in (wall.primary, foundation.primary)
+                and self._index.get(c.block_id).sub_material == trim_rec.sub_material
             ]
             if scored_accents:
                 scored_accents.sort(key=lambda item: (-item[0], item[1]))
