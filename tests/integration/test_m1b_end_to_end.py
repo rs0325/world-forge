@@ -225,6 +225,9 @@ def test_only_structural_parts_and_ground_supports_receive_credit() -> None:
 
 
 def test_cached_shapes_reach_compiler_and_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from worldforge.blockdata import store as blockdata_store
+    from worldforge.contracts.types import BlockPhysicalShape
+
     ir = _two_story_ir()
     ir["roles"]["floor"] = "minecraft:stone"
     before = compile_authoring_ir(ir, target_stage="structural_frame")
@@ -233,13 +236,43 @@ def test_cached_shapes_reach_compiler_and_service(tmp_path: Path, monkeypatch: p
     fence = Vec3(1, 0, 0)
     connected = compile_authoring_ir(fence_ir, target_stage="structural_frame")
     assert connected.volume.get(fence).get("south") == "true"
+
     version = physical.DEFAULT_MINECRAFT_VERSION
-    folder = tmp_path / version
-    folder.mkdir()
-    (folder / f"physical-shapes-{version}.jsonl").write_text(json.dumps({
-        "stateKey": "minecraft:stone", "sturdyFaces": [False] * 6, "collisionBoxes24": [],
-    }), encoding="utf-8")
-    monkeypatch.setattr(physical, "_extractor_cache_dir", lambda: tmp_path)
+    stone_block = {"minecraft:stone": {"properties": {}, "default": {}}}
+    custom_phys = blockdata_store.build_pooled_physical_shapes_payload(
+        version=version,
+        data_version=5141,
+        blocks=stone_block,
+        shapes_by_block={
+            "minecraft:stone": [
+                (
+                    {},
+                    BlockPhysicalShape(
+                        state_key="minecraft:stone",
+                        sturdy_faces=(False, False, False, False, False, False),
+                        collision_boxes24=(),
+                        support_tags=("passable",),
+                    ),
+                )
+            ]
+        },
+    )
+    cache_root = tmp_path / "blockdata_cache"
+    blockdata_store.save_blockdata_bundle(
+        cache_root / version,
+        version=version,
+        data_version=5141,
+        blockdata_v3={"blocks": stone_block},
+        visual_shapes_payload={"stateCount": 0, "uniqueShapeCount": 0, "pool": [], "blocks": {}},
+        physical_shapes_payload=custom_phys,
+    )
+    # パッケージ同梱優先を維持したまま、ローカルキャッシュ側の物理形状バンドルが全経路へ到達することを検証
+    monkeypatch.setattr(blockdata_store, "_resolve_package_bundle_file_bytes", lambda _v, _f: None)
+    monkeypatch.setattr(
+        blockdata_store,
+        "blockdata_cache_dir",
+        lambda ver=None: (cache_root / ver) if ver is not None else cache_root,
+    )
     physical.get_default_physical_shape_registry.cache_clear()
     try:
         after = compile_authoring_ir(ir, target_stage="structural_frame")

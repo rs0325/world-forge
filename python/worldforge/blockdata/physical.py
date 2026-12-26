@@ -12,19 +12,24 @@ Minecraft 26.4.1 以降の非難読化 server JAR から ``tools/shape-extractor
 from __future__ import annotations
 
 import hashlib
+import importlib.resources
 import json
 import os
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
 
 from worldforge.blockdata.geometry import _FACING_ROT_Y_FROM_EAST, _FACING_ROT_Y_FROM_NORTH, _rotate_box
 from worldforge.blockdata.jars import cache_dir, download_server_jar
+from worldforge.blockdata.store import (
+    PooledPhysicalShapeStore,
+    clear_blockdata_caches,
+    load_full_physical_shapes,
+)
 from worldforge.contracts.types import (
     FACE_INDEX,
     FACE_ORDER,
@@ -168,6 +173,21 @@ def _extractor_source_path() -> Path:
     )
 
 
+def _read_extractor_source_bytes() -> bytes:
+    """パッケージ同梱リソースを優先して ``ShapeExtractorMain.java`` を読み込む。"""
+    bundled = importlib.resources.files("worldforge.blockdata").joinpath(
+        "resources", "ShapeExtractorMain.java"
+    )
+    if bundled.is_file():
+        return bundled.read_bytes()
+    dev_path = _extractor_source_path()
+    if dev_path.is_file():
+        return dev_path.read_bytes()
+    raise WorldForgeError(
+        "ShapeExtractorMain.java がパッケージ同梱リソースおよび開発ツリーのいずれにも見つかりません"
+    )
+
+
 def _extractor_cache_dir() -> Path:
     return cache_dir().parent / "shape-extractor"
 
@@ -255,9 +275,7 @@ def extract_physical_shapes_from_server_jar(
     if output_format not in ("jsonl", "json"):
         raise WorldForgeError(f"未対応の output_format です: {output_format!r}")
 
-    source_java = _extractor_source_path()
-    if not source_java.is_file():
-        raise WorldForgeError(f"ShapeExtractorMain.java が見つかりません: {source_java}")
+    source_bytes = _read_extractor_source_bytes()
 
     resolved_jar = server_jar if server_jar is not None else download_server_jar(version)
     if not resolved_jar.is_file():
@@ -271,7 +289,7 @@ def extract_physical_shapes_from_server_jar(
     cp_str = os.pathsep.join(str(p) for p in classpath_jars)
 
     classes_dir = work_dir / "classes"
-    src_hash = hashlib.sha256(source_java.read_bytes()).hexdigest()
+    src_hash = hashlib.sha256(source_bytes).hexdigest()
     src_marker = classes_dir / ".src_sha256"
     compiled_class = classes_dir / "worldforge" / "shapeextractor" / "ShapeExtractorMain.class"
 
@@ -283,6 +301,15 @@ def extract_physical_shapes_from_server_jar(
         if classes_dir.exists():
             shutil.rmtree(classes_dir)
         classes_dir.mkdir(parents=True, exist_ok=True)
+        staged_source = (
+            work_dir
+            / "src"
+            / "worldforge"
+            / "shapeextractor"
+            / "ShapeExtractorMain.java"
+        )
+        staged_source.parent.mkdir(parents=True, exist_ok=True)
+        staged_source.write_bytes(source_bytes)
         compile_cmd = [
             str(javac_exe),
             "--release",
@@ -293,7 +320,7 @@ def extract_physical_shapes_from_server_jar(
             cp_str,
             "-d",
             str(classes_dir),
-            str(source_java),
+            str(staged_source),
         ]
         proc = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -356,6 +383,11 @@ def _parse_physical_shape_record(raw: Mapping[str, Any]) -> BlockPhysicalShape:
             **(
                 {"openCollisionBoxes24": raw["openCollisionBoxes24"]}
                 if "openCollisionBoxes24" in raw and raw["openCollisionBoxes24"] is not None
+                else {}
+            ),
+            **(
+                {"outlineBoxes24": raw["outlineBoxes24"]}
+                if "outlineBoxes24" in raw and raw["outlineBoxes24"] is not None
                 else {}
             ),
             "supportTags": raw.get("supportTags", ()),
@@ -587,32 +619,31 @@ def _stairs_collision_and_sturdy(
     return _q24_boxes(rotated), tuple(sturdy)  # type: ignore[return-value]
 
 
-@lru_cache(maxsize=1)
-def get_default_physical_shape_registry() -> Mapping[str, BlockPhysicalShape]:
-    """ローカルの基準版抽出表を優先し、未生成なら代表表を共有する。"""
-    version = DEFAULT_MINECRAFT_VERSION
-    for suffix in ("jsonl", "json"):
-        path = _extractor_cache_dir() / version / f"physical-shapes-{version}.{suffix}"
-        if path.is_file():
-            return load_physical_shapes(path)
+def get_default_physical_shape_registry(
+    version: str = DEFAULT_MINECRAFT_VERSION,
+    *,
+    require_full: bool = False,
+) -> Mapping[str, BlockPhysicalShape]:
+    """完全版事前抽出 PhysicalShape レジストリを ``store.py`` 共有キャッシュから返す。
+
+    読込優先順位:
+      1. パッケージ同梱 ``worldforge/blockdata/data/<version>/physical_shapes.json.gz``
+      2. ローカル永続キャッシュ ``blockdata/<version>/physical_shapes.json.gz``
+      3. 不在時は ``FullBlockDataMissingWarning``（``require_full=True`` 時は
+         ``FullBlockDataMissingError``）を発出し、CI・テスト用代表表へフォールバックする。
+    """
+    store = load_full_physical_shapes(version, require_full=require_full)
+    if store is not None:
+        return store
     return representative_physical_shapes()
 
 
-def physical_shape_for_state(
-    state: BlockState | str,
-    *,
-    runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None,
-) -> BlockPhysicalShape:
-    """単一ブロック状態の ``BlockPhysicalShape`` を返す。
+get_default_physical_shape_registry.cache_clear = clear_blockdata_caches  # type: ignore[attr-defined]
 
-    ``runtime_shapes`` が渡された場合は抽出済み実行時テーブルを優先参照し、
-    未登録時はオフライン代表ルールで決定論的に算出する。
-    """
-    parsed = BlockState.parse(state) if isinstance(state, str) else state
+
+def _representative_physical_shape_for_state(parsed: BlockState) -> BlockPhysicalShape:
+    """CI・ユニットテストおよびフォールバック用のオフライン代表 PhysicalShape 算出。"""
     key = parsed.to_string()
-    if runtime_shapes is not None and key in runtime_shapes:
-        return runtime_shapes[key]
-
     name = parsed.id.partition(":")[2]
     props = dict(parsed.properties)
 
@@ -805,8 +836,45 @@ def physical_shape_for_state(
     )
 
 
+def physical_shape_for_state(
+    state: BlockState | str,
+    *,
+    runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    version: str = DEFAULT_MINECRAFT_VERSION,
+    require_full: bool = False,
+) -> BlockPhysicalShape:
+    """単一ブロック状態の ``BlockPhysicalShape`` を完全版事前抽出テーブルから既定解決する。
+
+    ``runtime_shapes`` が明示された場合はそれを優先参照する。
+    未指定時は ``version`` の事前抽出済み完全版 PhysicalShape プールを参照し、
+    バンドル不在時は ``FullBlockDataMissingWarning``（``require_full=True`` 時は
+    ``FullBlockDataMissingError``）を発出したうえでオフライン代表ルールへフォールバックする。
+    """
+    parsed = BlockState.parse(state) if isinstance(state, str) else state
+    key = parsed.to_string()
+    if runtime_shapes is not None:
+        if isinstance(runtime_shapes, PooledPhysicalShapeStore):
+            resolved = runtime_shapes.resolve(parsed)
+            if resolved is not None:
+                return resolved
+        elif key in runtime_shapes:
+            return runtime_shapes[key]
+    else:
+        store = load_full_physical_shapes(version, require_full=require_full)
+        if store is not None:
+            resolved = store.resolve(parsed)
+            if resolved is not None:
+                return resolved
+
+    return _representative_physical_shape_for_state(parsed)
+
+
 def representative_physical_shapes() -> dict[str, BlockPhysicalShape]:
-    """オフライン CI 用の代表 PhysicalShape テーブルを返す。"""
+    """CI・ユニットテスト専用の代表 PhysicalShape テーブルを返す。
+
+    通常の生成・検証では完全版事前抽出テーブルを参照する
+    ``get_default_physical_shape_registry()`` / ``physical_shape_for_state()`` を使用すること。
+    """
     specs = (
         "minecraft:stone_bricks",
         "minecraft:oak_planks",
@@ -836,7 +904,9 @@ def representative_physical_shapes() -> dict[str, BlockPhysicalShape]:
         "minecraft:air",
     )
     return {
-        BlockState.parse(spec).to_string(): physical_shape_for_state(spec)
+        BlockState.parse(spec).to_string(): _representative_physical_shape_for_state(
+            BlockState.parse(spec)
+        )
         for spec in specs
     }
 

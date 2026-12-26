@@ -116,6 +116,30 @@ def has_canonical_support(state: BlockState, face: str, pixels: int) -> bool:
     return False
 
 
+_SURFACE_CLING_BLOCKS = frozenset({"vine", "glow_lichen", "sculk_vein", "resin_clump"})
+
+
+def _has_surface_cling_support(
+    state: BlockState,
+    face: str,
+    neighbor_state: BlockState,
+    neighbor_shape: BlockVisualShape,
+) -> bool:
+    """ツタ・ヒカリゴケ等の Z-fighting 回避 0.8px オフセット張り付きブロックの正規支持判定。"""
+    name = state.id.partition(":")[2]
+    if name not in _SURFACE_CLING_BLOCKS:
+        return False
+    opp = OPPOSITE_FACE[face]
+    if face in ("north", "south", "east", "west", "up", "down") and state.get(face) == "true":
+        return neighbor_shape.face_pixel_count(opp) > 0
+    if name == "vine" and face == "up":
+        nbr_name = neighbor_state.id.partition(":")[2]
+        if nbr_name == "vine":
+            return True
+        return neighbor_shape.face_pixel_count(opp) > 0
+    return False
+
+
 def is_valid_structural_contact(
     state_a: BlockState,
     shape_a: BlockVisualShape,
@@ -135,6 +159,10 @@ def is_valid_structural_contact(
         return True, px
     opp = OPPOSITE_FACE[face]
     if has_canonical_support(state_a, face, px) or has_canonical_support(state_b, opp, px):
+        return True, px
+    if _has_surface_cling_support(state_a, face, state_b, shape_b) or _has_surface_cling_support(
+        state_b, opp, state_a, shape_a
+    ):
         return True, px
     return False, px
 

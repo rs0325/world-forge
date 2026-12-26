@@ -518,6 +518,7 @@ class BlockPhysicalShape:
     collision_boxes24: tuple[tuple[int, int, int, int, int, int], ...]
     open_collision_boxes24: tuple[tuple[int, int, int, int, int, int], ...] | None = None
     support_tags: tuple[str, ...] = ()
+    outline_boxes24: tuple[tuple[int, int, int, int, int, int], ...] | None = None
 
     def __post_init__(self) -> None:
         if len(self.sturdy_faces) != 6:
@@ -533,6 +534,8 @@ class BlockPhysicalShape:
         }
         if self.open_collision_boxes24 is not None:
             result["openCollisionBoxes24"] = [list(box) for box in self.open_collision_boxes24]
+        if self.outline_boxes24 is not None:
+            result["outlineBoxes24"] = [list(box) for box in self.outline_boxes24]
         return result
 
     @classmethod
@@ -541,6 +544,7 @@ class BlockPhysicalShape:
         if len(sturdy_raw) != 6:
             raise WorldForgeError("sturdyFaces は長さ 6 の真偽値配列である必要があります")
         open_raw = data.get("openCollisionBoxes24")
+        outline_raw = data.get("outlineBoxes24")
         return cls(
             state_key=str(data["stateKey"]),
             sturdy_faces=tuple(bool(v) for v in sturdy_raw),  # type: ignore[arg-type]
@@ -554,4 +558,9 @@ class BlockPhysicalShape:
                 else None
             ),
             support_tags=tuple(str(tag) for tag in data.get("supportTags", ())),
+            outline_boxes24=(
+                tuple(tuple(int(v) for v in box) for box in outline_raw)  # type: ignore[misc]
+                if outline_raw is not None
+                else None
+            ),
         )

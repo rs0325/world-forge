@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from worldforge.blockdata.geometry import contact_pixels
-from worldforge.blockdata.index import BlockIndex, representative_block_index
+from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import (
     BlockPhysicalShape,
@@ -145,7 +145,7 @@ def extract_terrain_environment_profile(
     block_index: BlockIndex | None = None,
 ) -> TerrainEnvironmentProfile:
     """水底を除く表層3段で岩種を集計し、地表の上面色が得られる列から中央値を求める。"""
-    index = block_index if block_index is not None else representative_block_index()
+    index = block_index if block_index is not None else default_block_index()
     surface = surface_heightmap
     rocks: Counter[str] = Counter()
     colors = []

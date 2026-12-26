@@ -25,6 +25,7 @@ from worldforge.blockdata.generator import build_representative_blockdata_v3
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.physical import can_connect, physical_shape_for_state
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, extract_block_sidecar
+from worldforge.blockdata.store import load_full_blockdata_v3
 from worldforge.blockdata.texture_metrics import (
     DIRECTIONALITY_KINDS,
     estimate_visual_attributes,
@@ -219,6 +220,7 @@ class HardConstraints:
     forbid_replaceable: bool = True
     forbid_multiblock: bool = False
     required_properties: tuple[str, ...] | None = None
+    required_family_shapes: tuple[str, ...] | None = None
     allow_translucent: bool = False
     only_translucent: bool = False
     include_tags: tuple[str, ...] | None = None
@@ -613,8 +615,11 @@ class BlockIndex:
         version: str,
         records: Sequence[BlockRecordV3],
         physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+        *,
+        is_representative: bool = False,
     ) -> None:
         self.version = version
+        self.is_representative = bool(is_representative)
         ordered = tuple(sorted(records, key=lambda r: r.block_id))
         self._records = ordered
         self._by_id: dict[str, BlockRecordV3] = {r.block_id: r for r in ordered}
@@ -669,7 +674,12 @@ class BlockIndex:
         return out
 
     @classmethod
-    def from_blockdata_v3(cls, data: Mapping[str, Any]) -> BlockIndex:
+    def from_blockdata_v3(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        is_representative: bool = False,
+    ) -> BlockIndex:
         """BlockData v3 辞書から ``BlockIndex`` を構築する。"""
         version = str(data.get("minecraftVersion", DEFAULT_MINECRAFT_VERSION))
         families = data.get("families", {})
@@ -822,7 +832,12 @@ class BlockIndex:
         physical_shapes = {
             key: BlockPhysicalShape.from_dict(val) for key, val in phys_raw.items()
         }
-        return cls(version=version, records=records, physical_shapes=physical_shapes)
+        return cls(
+            version=version,
+            records=records,
+            physical_shapes=physical_shapes,
+            is_representative=is_representative,
+        )
 
     def __len__(self) -> int:
         return len(self._records)
@@ -834,10 +849,14 @@ class BlockIndex:
         return self._by_id.get(block_id)
 
     def visual_shape(self, state: BlockState | str) -> BlockVisualShape:
-        return visual_shape_for_state(state)
+        return visual_shape_for_state(state, version=self.version)
 
     def physical_shape(self, state: BlockState | str) -> BlockPhysicalShape:
-        return physical_shape_for_state(state, runtime_shapes=self._physical_shapes)
+        if self._physical_shapes:
+            return physical_shape_for_state(
+                state, runtime_shapes=self._physical_shapes, version=self.version
+            )
+        return physical_shape_for_state(state, version=self.version)
 
     def can_connect(
         self, source: BlockState | str, neighbor: BlockState | str, direction: str
@@ -1099,6 +1118,10 @@ class BlockIndex:
                 continue
             if hard.required_properties is not None and not all(
                 prop in rec.properties for prop in hard.required_properties
+            ):
+                continue
+            if hard.required_family_shapes is not None and not all(
+                shp in rec.family_variants for shp in hard.required_family_shapes
             ):
                 continue
             if hard.available_support != "any" and not self._matches_available_support(
@@ -1419,7 +1442,59 @@ class BlockIndex:
         )
 
 
+_FULL_BLOCK_INDEX_CACHE: dict[str, BlockIndex] = {}
+
+
+def clear_block_index_cache() -> None:
+    """完全版 ``BlockIndex`` キャッシュをクリアする。"""
+    _FULL_BLOCK_INDEX_CACHE.clear()
+
+
+def load_full_block_index(version: str = DEFAULT_MINECRAFT_VERSION) -> BlockIndex:
+    """指定バージョンの事前抽出済み完全版 ``BlockIndex`` を必ず読み込む。
+
+    完全版バンドルが存在しない場合は ``FullBlockDataMissingError`` を送出する。
+    """
+    cached = _FULL_BLOCK_INDEX_CACHE.get(version)
+    if cached is not None:
+        return cached
+    data = load_full_blockdata_v3(version, require_full=True)
+    assert data is not None
+    idx = BlockIndex.from_blockdata_v3(data, is_representative=False)
+    _FULL_BLOCK_INDEX_CACHE[version] = idx
+    return idx
+
+
+def default_block_index(
+    version: str = DEFAULT_MINECRAFT_VERSION,
+    *,
+    require_full: bool = False,
+) -> BlockIndex:
+    """通常の生成・検証で既定使用する ``BlockIndex`` を返す。
+
+    パッケージ同梱 → ローカル永続キャッシュの順で完全版 BlockData v3 を遅延ロードする。
+    完全版が存在しない場合、``require_full=True`` なら ``FullBlockDataMissingError`` を送出し、
+    ``require_full=False`` でも黙って切り替えず ``FullBlockDataMissingWarning`` および
+    ロガー警告を発出したうえで ``is_representative=True`` の代表インデックスを返す。
+    """
+    cached = _FULL_BLOCK_INDEX_CACHE.get(version)
+    if cached is not None:
+        return cached
+    data = load_full_blockdata_v3(version, require_full=require_full)
+    if data is None:
+        return representative_block_index(version=version)
+    idx = BlockIndex.from_blockdata_v3(data, is_representative=False)
+    _FULL_BLOCK_INDEX_CACHE[version] = idx
+    return idx
+
+
 @cache
 def representative_block_index(version: str = DEFAULT_MINECRAFT_VERSION) -> BlockIndex:
-    """オフライン代表 BlockData v3 からキャッシュ付き ``BlockIndex`` を返す。"""
-    return BlockIndex.from_blockdata_v3(build_representative_blockdata_v3(version=version))
+    """CI・ユニットテスト専用の代表 BlockData v3 ``BlockIndex`` を返す。
+
+    通常の生成・検証の暗黙既定には使用せず ``default_block_index()`` を使用すること。
+    """
+    return BlockIndex.from_blockdata_v3(
+        build_representative_blockdata_v3(version=version),
+        is_representative=True,
+    )

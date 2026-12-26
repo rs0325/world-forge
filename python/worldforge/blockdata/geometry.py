@@ -8,6 +8,7 @@ Minecraft の ``models/block`` ``elements``（0..16 AABB 群＋x/y 回転・継�
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -17,14 +18,17 @@ from typing import Any
 import numpy as np
 
 from worldforge.blockdata.jars import read_client_entries
+from worldforge.blockdata.store import load_full_visual_shapes
 from worldforge.contracts.types import (
     FACE_INDEX,
     OPPOSITE_FACE_INDEX,
+    BlockPhysicalShape,
     BlockVisualShape,
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import Transform
+from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 
 Box16 = tuple[float, float, float, float, float, float]
 
@@ -52,12 +56,22 @@ def _rotate_point_y(x: float, y: float, z: float, angle: int) -> tuple[float, fl
     return (dx + 8.0, y, dz + 8.0)
 
 
-def _rotate_box(box: Box16, rot_x: int = 0, rot_y: int = 0) -> Box16:
-    if rot_x % 90 != 0 or rot_y % 90 != 0:
-        raise WorldForgeError(f"ブロックモデル回転角は 90 度刻みである必要があります: x={rot_x}, y={rot_y}")
+def _rotate_point_z(x: float, y: float, z: float, angle: int) -> tuple[float, float, float]:
+    turns = (angle // 90) % 4
+    dx, dy = x - 8.0, y - 8.0
+    for _ in range(turns):
+        dx, dy = -dy, dx
+    return (dx + 8.0, dy + 8.0, z)
+
+
+def _rotate_box(box: Box16, rot_x: int = 0, rot_y: int = 0, rot_z: int = 0) -> Box16:
+    if rot_x % 90 != 0 or rot_y % 90 != 0 or rot_z % 90 != 0:
+        raise WorldForgeError(
+            f"ブロックモデル回転角は 90 度刻みである必要があります: x={rot_x}, y={rot_y}, z={rot_z}"
+        )
     x0, y0, z0, x1, y1, z1 = box
-    p0 = _rotate_point_y(*_rotate_point_x(x0, y0, z0, rot_x), rot_y)
-    p1 = _rotate_point_y(*_rotate_point_x(x1, y1, z1, rot_x), rot_y)
+    p0 = _rotate_point_z(*_rotate_point_y(*_rotate_point_x(x0, y0, z0, rot_x), rot_y), rot_z)
+    p1 = _rotate_point_z(*_rotate_point_y(*_rotate_point_x(x1, y1, z1, rot_x), rot_y), rot_z)
     return (
         min(p0[0], p1[0]),
         min(p0[1], p1[1]),
@@ -68,16 +82,115 @@ def _rotate_box(box: Box16, rot_x: int = 0, rot_y: int = 0) -> Box16:
     )
 
 
-def _clip_box16(box: Box16) -> Box16 | None:
-    x0 = max(0.0, min(16.0, box[0]))
-    y0 = max(0.0, min(16.0, box[1]))
-    z0 = max(0.0, min(16.0, box[2]))
-    x1 = max(0.0, min(16.0, box[3]))
-    y1 = max(0.0, min(16.0, box[4]))
-    z1 = max(0.0, min(16.0, box[5]))
-    if x1 - x0 <= _EPS or y1 - y0 <= _EPS or z1 - z0 <= _EPS:
-        return None
+def _rotate_point_around_axis(
+    dx: float, dy: float, dz: float, axis: str, angle_deg: float, rescale: bool = False
+) -> tuple[float, float, float]:
+    if abs(angle_deg) <= _EPS:
+        return (dx, dy, dz)
+    rad = math.radians(angle_deg)
+    c = math.cos(rad)
+    s = math.sin(rad)
+    scale = (1.0 / max(abs(c), abs(s))) if rescale else 1.0
+    if axis == "x":
+        return (dx, (dy * c - dz * s) * scale, (dy * s + dz * c) * scale)
+    if axis == "y":
+        return ((dx * c + dz * s) * scale, dy, (-dx * s + dz * c) * scale)
+    if axis == "z":
+        return ((dx * c - dy * s) * scale, (dx * s + dy * c) * scale, dz)
+    return (dx, dy, dz)
+
+
+def _apply_element_rotation(box: Box16, rotation: Mapping[str, Any] | None) -> Box16:
+    """モデル要素内の任意角度回転（axis/angle または x/y/z オイラー角）の外接 AABB を返す。"""
+    if not isinstance(rotation, Mapping):
+        return box
+    origin_raw = rotation.get("origin", (8.0, 8.0, 8.0))
+    ox, oy, oz = float(origin_raw[0]), float(origin_raw[1]), float(origin_raw[2])
+    rescale = bool(rotation.get("rescale", False))
+    x0, y0, z0, x1, y1, z1 = box
+    corners = [
+        (cx - ox, cy - oy, cz - oz)
+        for cx in (x0, x1)
+        for cy in (y0, y1)
+        for cz in (z0, z1)
+    ]
+
+    if "axis" in rotation and "angle" in rotation:
+        axis = str(rotation["axis"])
+        angle = float(rotation["angle"])
+        rotated = [
+            _rotate_point_around_axis(dx, dy, dz, axis, angle, rescale=rescale)
+            for dx, dy, dz in corners
+        ]
+    else:
+        rx = float(rotation.get("x", 0.0))
+        ry = float(rotation.get("y", 0.0))
+        rz = float(rotation.get("z", 0.0))
+        rotated = []
+        for dx, dy, dz in corners:
+            dx, dy, dz = _rotate_point_around_axis(dx, dy, dz, "x", rx, rescale=rescale)
+            dx, dy, dz = _rotate_point_around_axis(dx, dy, dz, "y", ry, rescale=rescale)
+            dx, dy, dz = _rotate_point_around_axis(dx, dy, dz, "z", rz, rescale=rescale)
+            rotated.append((dx, dy, dz))
+
+    xs = [p[0] + ox for p in rotated]
+    ys = [p[1] + oy for p in rotated]
+    zs = [p[2] + oz for p in rotated]
+    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+
+
+def _expand_zero_thickness_quad(box: Box16) -> Box16:
+    """2D 平面クワッド（1 軸のみ厚さ 0）に最小 1px 厚みを与え、外皮ラスタライズと面接触を整合させる。"""
+    x0, y0, z0, x1, y1, z1 = box
+    if x1 - x0 <= _EPS:
+        if x0 <= _EPS:
+            x0, x1 = 0.0, 1.0
+        elif x0 >= 16.0 - _EPS:
+            x0, x1 = 15.0, 16.0
+        else:
+            x0, x1 = max(0.0, x0 - 0.5), min(16.0, x0 + 0.5)
+    elif y1 - y0 <= _EPS:
+        if y0 <= _EPS:
+            y0, y1 = 0.0, 1.0
+        elif y0 >= 16.0 - _EPS:
+            y0, y1 = 15.0, 16.0
+        else:
+            y0, y1 = max(0.0, y0 - 0.5), min(16.0, y0 + 0.5)
+    elif z1 - z0 <= _EPS:
+        if z0 <= _EPS:
+            z0, z1 = 0.0, 1.0
+        elif z0 >= 16.0 - _EPS:
+            z0, z1 = 15.0, 16.0
+        else:
+            z0, z1 = max(0.0, z0 - 0.5), min(16.0, z0 + 0.5)
     return (x0, y0, z0, x1, y1, z1)
+
+
+def _clip_box16(box: Box16) -> Box16 | None:
+    ox0, oy0, oz0, ox1, oy1, oz1 = box
+    if ox1 < -_EPS or ox0 > 16.0 + _EPS:
+        return None
+    if oy1 < -_EPS or oy0 > 16.0 + _EPS:
+        return None
+    if oz1 < -_EPS or oz0 > 16.0 + _EPS:
+        return None
+    x0 = max(0.0, min(16.0, ox0))
+    y0 = max(0.0, min(16.0, oy0))
+    z0 = max(0.0, min(16.0, oz0))
+    x1 = max(0.0, min(16.0, ox1))
+    y1 = max(0.0, min(16.0, oy1))
+    z1 = max(0.0, min(16.0, oz1))
+    if (
+        (ox1 - ox0 > _EPS and x1 - x0 <= _EPS)
+        or (oy1 - oy0 > _EPS and y1 - y0 <= _EPS)
+        or (oz1 - oz0 > _EPS and z1 - z0 <= _EPS)
+    ):
+        return None
+    # 3D ボックスだけでなく 2D 平面クワッド（鉄格子・キノコブロック・レール等）も保持する
+    positive_axes = int(x1 - x0 > _EPS) + int(y1 - y0 > _EPS) + int(z1 - z0 > _EPS)
+    if positive_axes < 2:
+        return None
+    return _expand_zero_thickness_quad((x0, y0, z0, x1, y1, z1))
 
 
 def _fill_rect(mask_words: np.ndarray, u0: float, u1: float, v0: float, v1: float) -> None:
@@ -208,8 +321,9 @@ def extract_visual_shape_from_elements(
     *,
     rot_x: int = 0,
     rot_y: int = 0,
+    rot_z: int = 0,
 ) -> BlockVisualShape:
-    """Minecraft ``models/block`` の ``elements`` 群と x/y 回転から ``BlockVisualShape`` を生成する。"""
+    """Minecraft ``models/block`` の ``elements`` 群と要素内・x/y/z 回転から ``BlockVisualShape`` を生成する。"""
     boxes: list[Box16] = []
     for elem in elements:
         lo = elem["from"]
@@ -222,8 +336,15 @@ def extract_visual_shape_from_elements(
             float(hi[1]),
             float(hi[2]),
         )
-        boxes.append(_rotate_box(box, rot_x=rot_x, rot_y=rot_y))
+        box = _apply_element_rotation(box, elem.get("rotation"))
+        boxes.append(_rotate_box(box, rot_x=rot_x, rot_y=rot_y, rot_z=rot_z))
     return _shape_from_boxes(state_key, boxes)
+
+
+def _stringify_when_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
 def _match_when_clause(props: Mapping[str, str], when: Mapping[str, Any]) -> bool:
@@ -235,7 +356,7 @@ def _match_when_clause(props: Mapping[str, str], when: Mapping[str, Any]) -> boo
         actual = props.get(key)
         if actual is None:
             return False
-        allowed = str(expected).split("|")
+        allowed = _stringify_when_value(expected).split("|")
         if actual not in allowed:
             return False
     return True
@@ -257,10 +378,39 @@ def _match_variant_key(props: Mapping[str, str], variant_key: str) -> bool:
     return True
 
 
+def _boxes_for_model_ref(
+    ref: Mapping[str, Any],
+    models_by_id: Mapping[str, Mapping[str, Any]],
+    ref_cache: dict[tuple[str, int, int, int], tuple[Box16, ...]] | None = None,
+) -> tuple[Box16, ...]:
+    model_id = str(ref["model"])
+    rx = int(ref.get("x", 0))
+    ry = int(ref.get("y", 0))
+    rz = int(ref.get("z", 0))
+    cache_key = (model_id, rx, ry, rz)
+    if ref_cache is not None and cache_key in ref_cache:
+        return ref_cache[cache_key]
+    elems = resolve_model_elements(model_id, models_by_id)
+    out: list[Box16] = []
+    for elem in elems:
+        lo, hi = elem["from"], elem["to"]
+        box = _apply_element_rotation(
+            (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2])),
+            elem.get("rotation"),
+        )
+        out.append(_rotate_box(box, rot_x=rx, rot_y=ry, rot_z=rz))
+    result = tuple(out)
+    if ref_cache is not None:
+        ref_cache[cache_key] = result
+    return result
+
+
 def extract_visual_shape_from_blockstate(
     state: BlockState | str,
     blockstate_json: Mapping[str, Any],
     models_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    _ref_cache: dict[tuple[str, int, int, int], tuple[Box16, ...]] | None = None,
 ) -> BlockVisualShape:
     """Minecraft ``blockstates`` JSON とモデル辞書から ``BlockVisualShape`` を算出する。"""
     parsed = BlockState.parse(state) if isinstance(state, str) else state
@@ -275,38 +425,109 @@ def extract_visual_shape_from_blockstate(
                 matched = _pick_model_ref(raw_ref)
                 break
         if matched is not None:
-            elems = resolve_model_elements(str(matched["model"]), models_by_id)
-            rx = int(matched.get("x", 0))
-            ry = int(matched.get("y", 0))
-            for elem in elems:
-                lo, hi = elem["from"], elem["to"]
-                boxes.append(
-                    _rotate_box(
-                        (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2])),
-                        rot_x=rx,
-                        rot_y=ry,
-                    )
-                )
+            boxes.extend(_boxes_for_model_ref(matched, models_by_id, _ref_cache))
     elif "multipart" in blockstate_json:
         for part in blockstate_json["multipart"]:
             when = part.get("when")
             if when is not None and not _match_when_clause(props, when):
                 continue
             ref = _pick_model_ref(part["apply"])
-            elems = resolve_model_elements(str(ref["model"]), models_by_id)
-            rx = int(ref.get("x", 0))
-            ry = int(ref.get("y", 0))
-            for elem in elems:
-                lo, hi = elem["from"], elem["to"]
-                boxes.append(
-                    _rotate_box(
-                        (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2])),
-                        rot_x=rx,
-                        rot_y=ry,
-                    )
-                )
+            boxes.extend(_boxes_for_model_ref(ref, models_by_id, _ref_cache))
 
     return _shape_from_boxes(parsed.to_string(), boxes)
+
+
+_INTENTIONALLY_EMPTY_VISUAL_BLOCKS: frozenset[str] = frozenset(
+    {
+        "air",
+        "cave_air",
+        "void_air",
+        "water",
+        "lava",
+        "bubble_column",
+        "barrier",
+        "light",
+        "structure_void",
+        "moving_piston",
+    }
+)
+
+
+def extract_all_visual_shapes_from_client_jar(
+    client_jar: Path,
+    blocks: Mapping[str, Mapping[str, Any]],
+    *,
+    physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+) -> dict[str, list[tuple[dict[str, str], BlockVisualShape]]]:
+    """Mojang client JAR と全ブロック状態定義から全 BlockState の ``BlockVisualShape`` を一括抽出する。
+
+    エンティティ専用描画ブロック（チェスト・ベッド・シュルカーボックス等）でモデル ``elements`` が
+    空の場合は、``physical_shapes`` の非空衝突箱（0..16 クリップ）で視覚形状を補完する。
+    """
+    bs_raw = read_client_entries(client_jar, "assets/minecraft/blockstates/")
+    model_raw = read_client_entries(client_jar, "assets/minecraft/models/block/")
+
+    models_by_id: dict[str, dict[str, Any]] = {}
+    for path, raw in model_raw.items():
+        if not path.endswith(".json"):
+            continue
+        model_id = path.removeprefix("assets/minecraft/models/block/").removesuffix(".json")
+        models_by_id[model_id] = json.loads(raw.decode("utf-8"))
+
+    blockstates_by_name: dict[str, dict[str, Any]] = {}
+    for path, raw in bs_raw.items():
+        if not path.endswith(".json"):
+            continue
+        name = path.removeprefix("assets/minecraft/blockstates/").removesuffix(".json")
+        blockstates_by_name[name] = json.loads(raw.decode("utf-8"))
+
+    ref_cache: dict[tuple[str, int, int, int], tuple[Box16, ...]] = {}
+    out: dict[str, list[tuple[dict[str, str], BlockVisualShape]]] = {}
+
+    for block_id in sorted(blocks.keys()):
+        info = blocks[block_id]
+        props_spec: Mapping[str, Sequence[str]] = info.get("properties", {})
+        block_name = block_id.partition(":")[2]
+        bs_json = blockstates_by_name.get(block_name)
+        is_intentionally_empty = block_name in _INTENTIONALLY_EMPTY_VISUAL_BLOCKS
+
+        prop_names = sorted(props_spec.keys())
+        if prop_names:
+            value_lists = [list(props_spec[name]) for name in prop_names]
+            combos = [dict(zip(prop_names, vals, strict=True)) for vals in itertools.product(*value_lists)]
+        else:
+            combos = [{}]
+
+        entries: list[tuple[dict[str, str], BlockVisualShape]] = []
+        for props in combos:
+            state = BlockState(block_id, tuple(sorted(props.items())))
+            state_key = state.to_string()
+            if is_intentionally_empty or bs_json is None:
+                shape = _shape_from_boxes(state_key, ())
+            else:
+                shape = extract_visual_shape_from_blockstate(
+                    state, bs_json, models_by_id, _ref_cache=ref_cache
+                )
+            if not shape.vis_boxes16 and not is_intentionally_empty and physical_shapes is not None:
+                phys = physical_shapes.get(state_key)
+                if phys is not None:
+                    fallback_src = phys.collision_boxes24 or phys.outline_boxes24 or ()
+                    if fallback_src:
+                        fallback_boxes: list[Box16] = [
+                            (
+                                float(x0),
+                                float(y0),
+                                float(z0),
+                                float(x1),
+                                float(y1),
+                                float(z1),
+                            )
+                            for x0, y0, z0, x1, y1, z1 in fallback_src
+                        ]
+                        shape = _shape_from_boxes(state_key, fallback_boxes)
+            entries.append((props, shape))
+        out[block_id] = entries
+    return out
 
 
 def load_visual_shapes_from_client_jar(
@@ -510,9 +731,8 @@ def _lantern_boxes(hanging: bool) -> list[Box16]:
     return [(5, 0, 5, 11, 7, 11), (6, 7, 6, 10, 9, 10)]
 
 
-def visual_shape_for_state(state: BlockState | str) -> BlockVisualShape:
-    """代表建築ブロック状態の ``BlockVisualShape`` を決定論的に算出する。"""
-    parsed = BlockState.parse(state) if isinstance(state, str) else state
+def _representative_visual_shape_for_state(parsed: BlockState) -> BlockVisualShape:
+    """CI・ユニットテストおよびフォールバック用の代表 VisualShape 算出。"""
     name = parsed.id.partition(":")[2]
     props = dict(parsed.properties)
     key = parsed.to_string()
@@ -564,8 +784,32 @@ def visual_shape_for_state(state: BlockState | str) -> BlockVisualShape:
     raise WorldForgeError(f"代表 VisualShape 定義に未登録のブロック状態です: {key}")
 
 
+def visual_shape_for_state(
+    state: BlockState | str,
+    *,
+    version: str = DEFAULT_MINECRAFT_VERSION,
+    require_full: bool = False,
+) -> BlockVisualShape:
+    """ブロック状態の ``BlockVisualShape`` を事前抽出済み完全版テーブルから既定解決する。
+
+    指定バージョンの完全版バンドルが存在しない場合は ``FullBlockDataMissingWarning``
+    （``require_full=True`` 時は ``FullBlockDataMissingError``）を発出したうえで、
+    代表建築ブロック定義へフォールバックする。
+    """
+    parsed = BlockState.parse(state) if isinstance(state, str) else state
+    store = load_full_visual_shapes(version, require_full=require_full)
+    if store is not None:
+        resolved = store.resolve(parsed)
+        if resolved is not None:
+            return resolved
+    return _representative_visual_shape_for_state(parsed)
+
+
 def representative_visual_shapes() -> dict[str, BlockVisualShape]:
-    """基準版 26.4.1 準拠の代表 30 種以上の建築ブロック状態 ``VisualShape`` テーブルを返す。"""
+    """CI・ユニットテスト専用の代表建築ブロック状態 ``VisualShape`` テーブルを返す。
+
+    通常の生成・検証では完全版事前抽出テーブルを参照する ``visual_shape_for_state()`` を使用すること。
+    """
     specs: list[str] = [
         # フルブロック群
         "minecraft:stone_bricks",
@@ -637,6 +881,8 @@ def representative_visual_shapes() -> dict[str, BlockVisualShape]:
         "minecraft:air",
     ]
     return {
-        BlockState.parse(spec).to_string(): visual_shape_for_state(spec)
+        BlockState.parse(spec).to_string(): _representative_visual_shape_for_state(
+            BlockState.parse(spec)
+        )
         for spec in specs
     }

@@ -22,6 +22,7 @@ from worldforge.blockdata.classification import (
     copper_oxidation_chain,
     extract_semantic_attributes,
 )
+from worldforge.contracts.types import FACE_ORDER
 from worldforge.blockdata.index import (
     MATERIAL_SIMILARITY,
     BlockIndex,
@@ -30,7 +31,7 @@ from worldforge.blockdata.index import (
     HardConstraints,
     ScoredBlockCandidate,
     SoftConstraints,
-    representative_block_index,
+    default_block_index,
 )
 from worldforge.blockdata.texture_metrics import (
     THEME_NAMES,
@@ -71,9 +72,12 @@ class PaletteResolutionError(WorldForgeError, ValueError):
 
 # MC 26.4.1 実測数値テーブルに基づく混合適性ハードゲート閾値
 MAX_PROCESSING_LEVEL_DIFF: float = 0.28
-MAX_LIGHTNESS_DIFF: float = 0.165
+MAX_LIGHTNESS_DIFF: float = 0.18
 MIN_MATERIAL_PROXIMITY: float = 0.45
 DEFAULT_MIN_MIXING_SCORE: float = 0.45
+
+# 建築フルブロック選定時に全 6 面フル支持を要求し、小物・植物・棚等の非フルキューブ混入を防ぐ
+_FULL_CUBE_SUPPORT: Mapping[str, str] = MappingProxyType({face: "full" for face in FACE_ORDER})
 
 # 建築スタイル名から BlockData 9 属性の正規テーマ名への対応
 _THEME_ALIASES: Mapping[str, str] = MappingProxyType(
@@ -261,7 +265,7 @@ def compute_mixing_compatibility(
     異材質（``material_proximity < 0.45``）、除外対象ブロックはハード遮断し、
     それ以外は粗さ・模様サイズ・境界目立ち差・方向性差・規則性差を連続減点で評価する。
     """
-    idx = representative_block_index() if index is None else index
+    idx = default_block_index() if index is None else index
     id_a = normalize_block_id(block_a)
     id_b = normalize_block_id(block_b)
 
@@ -367,7 +371,7 @@ def validate_layer_group_mixing(
     allow_fantasy: bool = False,
 ) -> LayerGroupMixingReport:
     """通常層・変化層・湿潤層・上面層など採用候補同士の全ペアを混合適性検査する。"""
-    idx = representative_block_index() if index is None else index
+    idx = default_block_index() if index is None else index
     unique_ids: list[str] = []
     seen: set[str] = set()
     for raw_id in block_ids:
@@ -909,7 +913,7 @@ class MaterialPaletteResolver:
         *,
         min_mixing_score: float = DEFAULT_MIN_MIXING_SCORE,
     ) -> None:
-        self._index = representative_block_index() if index is None else index
+        self._index = default_block_index() if index is None else index
         self._min_mixing_score = float(min_mixing_score)
 
     @property
@@ -1050,6 +1054,8 @@ class MaterialPaletteResolver:
             BlockSelectionQuery(
                 hard=HardConstraints(
                     shapes=("full",),
+                    required_provided_support=_FULL_CUBE_SUPPORT,
+                    required_family_shapes=req_shapes if req_shapes else None,
                     allow_fantasy=intent.allow_fantasy,
                 ),
                 soft=SoftConstraints(**soft_kwargs),
@@ -1057,6 +1063,10 @@ class MaterialPaletteResolver:
             )
         )
         if not candidates:
+            if req_shapes:
+                raise PaletteResolutionError(
+                    f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
+                )
             raise PaletteResolutionError(f"部位 {slot!r} の主材質候補が見つかりません")
 
         if req_shapes:
@@ -1138,6 +1148,7 @@ class MaterialPaletteResolver:
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
+                        required_provided_support=_FULL_CUBE_SUPPORT,
                         allow_fantasy=intent.allow_fantasy,
                     ),
                     soft=SoftConstraints(
@@ -1159,6 +1170,7 @@ class MaterialPaletteResolver:
                         BlockSelectionQuery(
                             hard=HardConstraints(
                                 shapes=("full",),
+                                required_provided_support=_FULL_CUBE_SUPPORT,
                                 allow_fantasy=intent.allow_fantasy,
                             ),
                             soft=SoftConstraints(
@@ -1223,6 +1235,7 @@ class MaterialPaletteResolver:
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
+                        required_provided_support=_FULL_CUBE_SUPPORT,
                         allow_fantasy=intent.allow_fantasy,
                     ),
                     soft=SoftConstraints(
@@ -1316,9 +1329,20 @@ class MaterialPaletteResolver:
             soft_kwargs["processing_level"] = decor_intent.processing_level
         _apply_color_arg(soft_kwargs, decor_intent)
 
+        # トリム主材（必須派生形状を厳格保証: 既定は stairs / slab）
+        trim_req_shapes = (
+            ("stairs", "slab")
+            if decor_intent.required_family_shapes is None
+            else decor_intent.required_family_shapes
+        )
         trim_pool = self._index.select(
             BlockSelectionQuery(
-                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                hard=HardConstraints(
+                    shapes=("full",),
+                    required_provided_support=_FULL_CUBE_SUPPORT,
+                    required_family_shapes=trim_req_shapes if trim_req_shapes else None,
+                    allow_fantasy=intent.allow_fantasy,
+                ),
                 soft=SoftConstraints(**soft_kwargs),
                 limit=40,
             )
@@ -1371,12 +1395,6 @@ class MaterialPaletteResolver:
             )
             return (total, dL, proc_adv, theme_score)
 
-        # トリム主材（必須派生形状を厳格保証: 既定は stairs / slab）
-        trim_req_shapes = (
-            ("stairs", "slab")
-            if decor_intent.required_family_shapes is None
-            else decor_intent.required_family_shapes
-        )
         if decor_intent.fixed_block is not None:
             trim_id = normalize_block_id(decor_intent.fixed_block)
             if self._index.get(trim_id) is None or is_block_excluded(
@@ -1428,7 +1446,11 @@ class MaterialPaletteResolver:
         # 柱・梁（log または構造性・加工度の高い軸材を優先）
         pillar_candidates = self._index.select(
             BlockSelectionQuery(
-                hard=HardConstraints(shapes=("full",), allow_fantasy=intent.allow_fantasy),
+                hard=HardConstraints(
+                    shapes=("full",),
+                    required_provided_support=_FULL_CUBE_SUPPORT,
+                    allow_fantasy=intent.allow_fantasy,
+                ),
                 soft=SoftConstraints(
                     usage="trim",
                     theme=theme,

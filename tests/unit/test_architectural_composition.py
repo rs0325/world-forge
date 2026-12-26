@@ -455,45 +455,45 @@ def test_b3_material_contrast_detects_same_tone_and_passes_contrasting_palette()
     spec = CompositionSpec(enabled=True, min_delta_l=0.08, min_delta_e=0.10)
 
     low_contrast_building = NormalizedBuilding(
-        id="oak_box",
-        source_id="oak_box",
+        id="spruce_box",
+        source_id="spruce_box",
         origin=(0, 0),
         base_y=0,
         size=(9, 7),
         facing="south",
         entry_anchor=Vec3(4, 1, 6),
         roles={
-            "wall": "minecraft:oak_planks",
-            "trim_stairs": "minecraft:oak_stairs",
-            "door": "minecraft:oak_door",
-            "pillar": "minecraft:oak_log",
-            "gable_wall": "minecraft:oak_planks",
-            "roof_stairs": "minecraft:oak_stairs",
+            "wall": "minecraft:spruce_planks",
+            "trim_stairs": "minecraft:spruce_stairs",
+            "door": "minecraft:spruce_door",
+            "pillar": "minecraft:spruce_log",
+            "gable_wall": "minecraft:spruce_planks",
+            "roof_stairs": "minecraft:spruce_stairs",
         },
         stories=(
-            NormalizedStory(id="s1", source_id="oak_box.s1", base_y=0, height=4, roles={}),
+            NormalizedStory(id="s1", source_id="spruce_box.s1", base_y=0, height=4, roles={}),
         ),
         roof=NormalizedRoof(
-            source_id="oak_box.roof",
+            source_id="spruce_box.roof",
             roof_type="gable",
             axis="x",
             overhang=1,
             backing=True,
             base_y=4,
-            roles={"gable_wall": "minecraft:oak_planks", "roof_stairs": "minecraft:oak_stairs"},
+            roles={"gable_wall": "minecraft:spruce_planks", "roof_stairs": "minecraft:spruce_stairs"},
         ),
     )
 
     low_notices = check_material_contrast(low_contrast_building, spec)
     low_sources = {n.source_id for n in low_notices}
     assert all(n.code == "LOW_MATERIAL_CONTRAST" for n in low_notices)
-    assert "oak_box.roles.door" in low_sources
-    assert "oak_box.roles.trim_stairs" in low_sources
-    assert "oak_box.roles.roof_stairs" in low_sources
+    assert "spruce_box.roles.door" in low_sources
+    assert "spruce_box.roles.trim_stairs" in low_sources
+    assert "spruce_box.roles.roof_stairs" in low_sources
     # 同形状対比候補が提案テキストに含まれること
-    door_notice = next(n for n in low_notices if n.source_id == "oak_box.roles.door")
+    door_notice = next(n for n in low_notices if n.source_id == "spruce_box.roles.door")
     assert "_door" in door_notice.message
-    trim_notice = next(n for n in low_notices if n.source_id == "oak_box.roles.trim_stairs")
+    trim_notice = next(n for n in low_notices if n.source_id == "spruce_box.roles.trim_stairs")
     assert "_stairs" in trim_notice.message
 
     # 石壁 × トウヒ枠/扉/柱/屋根 の高コントラスト構成は 0 件

@@ -356,7 +356,7 @@ def test_dense_band_supports_band_and_inlay_without_incompatible_mixing() -> Non
         # 壁材を含めた全ペアで混合適性を満たすことを必須検証
         assert validate_layer_group_mixing((wall_id, *pair)).compatible is True
 
-    # 異加工度候補や未登録ブロックしか無い場合は無理に配置せず None を返して省略する
+    # 異加工度・異素材・極端な明度差など不適合候補しか無い場合は無理に配置せず None を返して省略する
     assert (
         _select_safe_surface_pattern_blocks(
             "minecraft:stone_bricks",
@@ -364,7 +364,7 @@ def test_dense_band_supports_band_and_inlay_without_incompatible_mixing() -> Non
                 "wall": "minecraft:stone_bricks",
                 "accent": "minecraft:cobblestone",
                 "secondary": "minecraft:oak_planks",
-                "trim": "minecraft:chiseled_stone_bricks",
+                "trim": "minecraft:polished_blackstone_bricks",
             },
         )
         is None
