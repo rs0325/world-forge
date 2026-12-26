@@ -271,7 +271,9 @@
         "materialDiversity": { "type": "integer", "minimum": 1 },
         "material_diversity": { "type": "integer", "minimum": 1 },
         "attributeTolerance": { "$ref": "#/$defs/AttributeTolerance" },
-        "attribute_tolerance": { "$ref": "#/$defs/AttributeTolerance" }
+        "attribute_tolerance": { "$ref": "#/$defs/AttributeTolerance" },
+        "confineToGradient": { "type": "boolean", "default": false },
+        "confine_to_gradient": { "type": "boolean", "default": false }
       }
     },
     "Palette": {

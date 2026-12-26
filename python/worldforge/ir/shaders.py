@@ -41,7 +41,11 @@ from worldforge.ir.distance_fields import (
     required_gradient_halo,
 )
 from worldforge.ir.terrain import fbm_3d
-from worldforge.ir.texturing_types import TexturingParams
+from worldforge.ir.texturing_types import (
+    AttributeTolerance,
+    CAUSAL_GRADIENT_KINDS,
+    TexturingParams,
+)
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
@@ -280,8 +284,9 @@ def _compute_texturing_potential_field(
     clearances: Sequence[ClearanceReservation],
     exposure: np.ndarray | None,
     water_distances: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """2 段階割当て用の第 1 潜在場 ``(phi_tie, u_tie_1)`` と第 2 場 ``(upsilon_tie, u_tie_2)`` を返す。"""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """2 段階割当て用の第 1 潜在場 ``(phi_tie, u_tie_1)``、第 2 場 ``(upsilon_tie, u_tie_2)``、
+    および正規化勾配場 ``g_field``（無勾配時は ``None``）を返す。"""
     core_size = core.size
     wy_i = (np.arange(core_size.y, dtype=np.int64) + int(core.min.y))[:, None, None]
     wz_i = (np.arange(core_size.z, dtype=np.int64) + int(core.min.z))[None, :, None]
@@ -354,6 +359,7 @@ def _compute_texturing_potential_field(
     psi = np.clip(psi, 0.0, np.nextafter(1.0, 0.0))
 
     g_s = float(tex.gradient_strength)
+    g_field: np.ndarray | None = None
     if g_s > 0.0:
         g_field = compute_gradient_potential(
             tex.gradient_direction,
@@ -372,6 +378,9 @@ def _compute_texturing_potential_field(
         phi = (1.0 - g_s) * u_noise + g_s * g_field
         g_s2 = g_s * g_s
         upsilon = (1.0 - g_s2) * psi + g_s2 * g_field
+        if tex.gradient_direction.kind in CAUSAL_GRADIENT_KINDS:
+            causal_support = (g_field > 0.0).astype(np.float64)
+            upsilon = upsilon * ((1.0 - g_s) + g_s * causal_support)
     else:
         phi = u_noise
         upsilon = psi
@@ -381,7 +390,7 @@ def _compute_texturing_potential_field(
     phi_tie = (1.0 - 1e-6) * phi + 1e-6 * u_tie_1
     u_tie_2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x82FCB5).astype(np.float64)
     upsilon_tie = (1.0 - 1e-6) * upsilon + 1e-6 * u_tie_2
-    return phi_tie, u_tie_1, upsilon_tie, u_tie_2
+    return phi_tie, u_tie_1, upsilon_tie, u_tie_2, g_field
 
 
 _OrderKey = tuple[float, float, int, int, int]
@@ -394,6 +403,10 @@ class _TwoStageRuleCutoffs:
 
     non_primary_min_phi_key: _OrderKey
     var_psi_cutoffs: _RuleMaterialCutoffs
+    capped_by_causal_support: bool = False
+    requested_non_primary: int = 0
+    support_cells: int = 0
+    total_cells: int = 0
 
 
 _DEG_TIER_BY_KIND: Mapping[str, float] = {
@@ -519,20 +532,129 @@ def _canonicalize_active_layers(
     return list(merged.items())
 
 
+def _extract_non_primary_env_layers(
+    layers: Sequence[tuple[str, float]],
+    primary_id: str,
+) -> tuple[tuple[str, float], ...]:
+    """環境層から主材を除外して重複排除した非主材候補列を返す。"""
+    merged: dict[str, float] = {}
+    for bid, w in layers:
+        norm = normalize_block_id(bid)
+        if norm == primary_id:
+            continue
+        merged[norm] = merged.get(norm, 0.0) + float(w)
+    return tuple(merged.items())
+
+
+def _resolve_rule_texturing_layers(
+    rule: MaterialLayerRule,
+    tex: TexturingParams,
+) -> tuple[
+    list[tuple[str, float]],
+    list[tuple[str, float]],
+    tuple[tuple[str, float], ...],
+    tuple[tuple[str, float], ...],
+]:
+    """TexturingParams 経路用の ``(base_layers, resolution_layers, damp_cands, top_cands)`` を構築する。
+
+    ``base_layers`` は ``rule.base_layers`` 由来のみを保持し、環境層専用の候補を混入させない。
+    """
+    base_layers = _canonicalize_active_layers(rule, tex)
+    primary_id = base_layers[0][0]
+    damp_active = (
+        (rule.ground_damp_weight > 0.0 and rule.ground_damp_height > 0)
+        or (rule.water_weight > 0.0 and rule.water_radius > 0)
+    )
+    top_active = rule.top_exposure_weight > 0.0
+    damp_cands = (
+        _extract_non_primary_env_layers(rule.damp_layers, primary_id) if damp_active else ()
+    )
+    top_cands = (
+        _extract_non_primary_env_layers(rule.top_layers, primary_id) if top_active else ()
+    )
+
+    if not damp_cands and not top_cands:
+        return base_layers, base_layers, (), ()
+
+    resolution_layers = list(base_layers)
+    seen = {bid for bid, _ in resolution_layers}
+    for group in (damp_cands, top_cands):
+        for bid, w in group:
+            if bid not in seen:
+                seen.add(bid)
+                resolution_layers.append((bid, w))
+
+    return base_layers, resolution_layers, damp_cands, top_cands
+
+
+def _compute_cell_env_strengths(
+    pos: Vec3,
+    vol_idx: tuple[int, int, int],
+    rule: MaterialLayerRule,
+    *,
+    default_base_y: int | Mapping[tuple[int, int], int],
+    fallback_y: int,
+    water_distances: np.ndarray | None,
+    exposure_bits: int,
+    has_damp: bool,
+    has_top: bool,
+) -> tuple[float, float]:
+    """1 セルの湿潤環境強度 ``damp_env`` と上面露出環境強度 ``top_env`` を算出する。"""
+    damp_env = 0.0
+    if has_damp:
+        gf = 0.0
+        if rule.ground_damp_weight > 0.0 and rule.ground_damp_height > 0:
+            base_y = (
+                int(default_base_y.get((pos.x, pos.z), fallback_y))
+                if isinstance(default_base_y, Mapping)
+                else int(default_base_y)
+            )
+            gf = compute_ground_distance_factor(pos.y, base_y, rule.ground_damp_height)
+        wf = (
+            compute_water_proximity_factor(float(water_distances[vol_idx]), rule.water_radius)
+            if water_distances is not None and rule.water_weight > 0.0 and rule.water_radius > 0
+            else 0.0
+        )
+        damp_env = max(rule.ground_damp_weight * gf, rule.water_weight * wf)
+    top_env = (
+        rule.top_exposure_weight
+        if (has_top and bool(exposure_bits & (1 << 2)))
+        else 0.0
+    )
+    return damp_env, top_env
+
+
 def _prepare_shader_spatial_fields(
     volume: RegionVolume,
     shader: MaterialShader,
     world_bounds: AABB,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """``compute_rule_ratio_thresholds`` と ``apply_material_shader`` で共用する距離場・露出マスク準備。"""
-    max_water_radius = max(
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """``compute_rule_ratio_thresholds`` と ``apply_material_shader`` で共用する距離場・露出マスク準備。
+
+    旧経路・銅酸化用 L1 水距離場と、``TexturingParams`` 新経路用ユークリッド水距離場を分離して算出する。
+    """
+    max_water_radius_l1 = max(
         (
             max(
-                r.water_radius,
+                r.water_radius if not _uses_texturing_pipeline(r) else 0,
                 r.copper_oxidation.water_radius if r.copper_oxidation is not None else 0,
+            )
+            for r in shader.rules
+        ),
+        default=0,
+    )
+    max_water_radius_euclid = max(
+        (
+            max(
+                (
+                    r.water_radius
+                    if (_uses_texturing_pipeline(r) and r.damp_layers and r.water_weight > 0.0)
+                    else 0
+                ),
                 (
                     required_gradient_halo(r.texturing)
-                    if r.texturing is not None
+                    if _uses_texturing_pipeline(r)
+                    and r.texturing is not None
                     and r.texturing.gradient_strength > 0.0
                     and r.texturing.gradient_direction.kind == "water_distance"
                     else 0
@@ -542,7 +664,10 @@ def _prepare_shader_spatial_fields(
         ),
         default=0,
     )
-    water_distances = _compute_water_distances(volume, max_water_radius)
+    water_distances_l1 = _compute_water_distances(volume, max_water_radius_l1, metric="l1")
+    water_distances_euclid = _compute_water_distances(
+        volume, max_water_radius_euclid, metric="euclidean"
+    )
     needs_exposure = any(
         r.top_exposure_weight > 0.0
         or bool(r.top_layers)
@@ -556,7 +681,7 @@ def _prepare_shader_spatial_fields(
         for r in shader.rules
     )
     exposure = _compute_exposure_mask(volume, world_bounds) if needs_exposure else None
-    return water_distances, exposure
+    return water_distances_l1, water_distances_euclid, exposure
 
 
 def _resolve_texturing_cell_candidates(
@@ -667,6 +792,75 @@ class _TexturingCellRecord:
     psi_key: _OrderKey
     primary_state: BlockState
     placeable_vars: dict[str, BlockState]
+    in_gradient_support: bool = True
+    damp_env: float = 0.0
+    top_env: float = 0.0
+
+
+def _cell_can_place_non_primary(
+    cell: _TexturingCellRecord,
+    base_variation_ids: Sequence[str],
+    damp_cands: Sequence[tuple[str, float]],
+    top_cands: Sequence[tuple[str, float]],
+) -> bool:
+    """セルに通常変化材または環境強度 > 0 に対応する環境材を配置可能かを判定する。"""
+    if not cell.placeable_vars:
+        return False
+    if base_variation_ids and any(bid in cell.placeable_vars for bid in base_variation_ids):
+        return True
+    if damp_cands and cell.damp_env > 0.0 and any(bid in cell.placeable_vars for bid, _ in damp_cands):
+        return True
+    if top_cands and cell.top_env > 0.0 and any(bid in cell.placeable_vars for bid, _ in top_cands):
+        return True
+    return False
+
+
+def _select_env_variation_for_cell(
+    cell: _TexturingCellRecord,
+    damp_cands: Sequence[tuple[str, float]],
+    top_cands: Sequence[tuple[str, float]],
+    *,
+    allow_env_fallback: bool = False,
+) -> BlockState | None:
+    """既存の空間相関場 ``psi_key[0]`` と環境強度 ``damp_env`` / ``top_env`` から環境層を優先選択する。
+
+    ``damp_env == 0`` / ``top_env == 0`` のセルへ環境材は絶対に割り当てない。
+    """
+    u_env = cell.psi_key[0]
+    avail_damp = (
+        [(bid, w) for bid, w in damp_cands if bid in cell.placeable_vars]
+        if (damp_cands and cell.damp_env > 0.0)
+        else []
+    )
+    avail_top = (
+        [(bid, w) for bid, w in top_cands if bid in cell.placeable_vars]
+        if (top_cands and cell.top_env > 0.0)
+        else []
+    )
+    if avail_damp and u_env < cell.damp_env:
+        chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_env / cell.damp_env))
+        return cell.placeable_vars[chosen_bid]
+    if avail_top and u_env < cell.top_env:
+        chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_env / cell.top_env))
+        return cell.placeable_vars[chosen_bid]
+    if allow_env_fallback:
+        if avail_damp and (not avail_top or cell.damp_env >= cell.top_env):
+            chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_env))
+            return cell.placeable_vars[chosen_bid]
+        if avail_top:
+            chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_env))
+            return cell.placeable_vars[chosen_bid]
+    return None
+
+
+def _compute_env_only_mix_ratio(rule: MaterialLayerRule, tex: TexturingParams) -> float:
+    """主材単独 ``base_layers`` ＋環境層のみ構成時の目標非主材比率を算出する。"""
+    if tex.mix_intensity is not None:
+        return max(0.0, min(1.0, float(tex.mix_intensity)))
+    return min(
+        0.45,
+        max(rule.ground_damp_weight, rule.water_weight, rule.top_exposure_weight) * 0.5,
+    )
 
 
 def _assign_texturing_monolithic_and_cutoffs(
@@ -674,29 +868,61 @@ def _assign_texturing_monolithic_and_cutoffs(
     canonical_layers: Sequence[tuple[str, float]],
     tex: TexturingParams,
     *,
+    rule: MaterialLayerRule | None = None,
     block_index: BlockIndex | None = None,
+    damp_cands: Sequence[tuple[str, float]] = (),
+    top_cands: Sequence[tuple[str, float]] = (),
 ) -> tuple[list[BlockState], _TwoStageRuleCutoffs]:
-    """2 段階割当て（Stage 1: 非主材マスク確定 → Stage 2: 第 2 場による変化材配分）を実行する。
+    """2 段階割当て（Stage 1: 非主材マスク確定 → Stage 2: 第 2 場による変化材・環境層配分）を実行する。
 
     返却する ``_TwoStageRuleCutoffs`` を ``RegionTile`` 分割時に再生することで、
-    制約多素材・不足再配分・木口ガード・構造軸保護・同値潜在場を含む全ケースで
+    制約多素材・不足再配分・木口ガード・構造軸保護・環境層・因果限定・同値潜在場を含む全ケースで
     一括適用と 100% ビット完全一致および厳密比率保証を両立する。
     """
     n = len(cells)
     primary_id = canonical_layers[0][0]
     variation_ids = [bid for bid, _ in canonical_layers[1:]]
-    weights, exact_counts = _compute_target_weights_and_counts(canonical_layers, tex, n)
-    m_raw = sum(exact_counts[1:])
+    has_env = bool(damp_cands or top_cands)
 
-    # Stage 1: 配置可能セル集合 E から phi_key 降順上位 M セルを非主材集合 S_np として厳密確定
-    eligible_indices = [i for i, c in enumerate(cells) if c.placeable_vars]
+    if variation_ids:
+        weights, exact_counts = _compute_target_weights_and_counts(canonical_layers, tex, n)
+        m_raw = sum(exact_counts[1:])
+    elif has_env:
+        m_eff = (
+            _compute_env_only_mix_ratio(rule, tex)
+            if rule is not None
+            else (float(tex.mix_intensity) if tex.mix_intensity is not None else 0.25)
+        )
+        weights = [1.0 - m_eff]
+        m_raw = int(math.floor(m_eff * n + 0.5))
+    else:
+        weights = [1.0]
+        m_raw = 0
+
+    # Stage 1: 配置可能セル集合 E（環境専用ルールは env > 0 限定、confine_to_gradient 時は G > 0 限定）
+    support_cells = sum(1 for c in cells if c.in_gradient_support)
+    eligible_before_causal = [
+        i
+        for i, c in enumerate(cells)
+        if _cell_can_place_non_primary(c, variation_ids, damp_cands, top_cands)
+    ]
+    eligible_indices = [i for i in eligible_before_causal if cells[i].in_gradient_support]
     m_target = min(len(eligible_indices), m_raw)
-    if m_target <= 0 or not variation_ids:
+    capped_by_causal = bool(
+        tex.confine_to_gradient
+        and float(tex.gradient_strength) > 0.0
+        and len(eligible_indices) < min(m_raw, len(eligible_before_causal))
+    )
+    if m_target <= 0 or (not variation_ids and not has_env):
         return (
             [c.primary_state for c in cells],
             _TwoStageRuleCutoffs(
                 non_primary_min_phi_key=(math.inf, math.inf, 0, 0, 0),
                 var_psi_cutoffs=(),
+                capped_by_causal_support=capped_by_causal,
+                requested_non_primary=m_raw,
+                support_cells=support_cells,
+                total_cells=n,
             ),
         )
 
@@ -708,11 +934,44 @@ def _assign_texturing_monolithic_and_cutoffs(
     s_np = eligible_desc[:m_target]
     non_primary_min_phi_key = cells[s_np[-1]].phi_key
 
-    # Stage 2: S_np 内変化材割当て（制約強素材最優先・同条件は severity 降順で psi_key 降順走査）
-    var_counts = _largest_remainder_counts(weights[1:], m_target)
+    # Stage 2 前段: 環境近傍セルを damp_layers / top_layers へ優先割当て（世界座標決定論・追加 fBm なし）
+    env_assigned: dict[int, BlockState] = {}
+    s_np_base: list[int] = []
+    if has_env:
+        env_only = not variation_ids
+        for idx in s_np:
+            env_st = _select_env_variation_for_cell(
+                cells[idx], damp_cands, top_cands, allow_env_fallback=env_only
+            )
+            if env_st is not None:
+                env_assigned[idx] = env_st
+            elif variation_ids:
+                s_np_base.append(idx)
+    else:
+        s_np_base = list(s_np)
+
+    if not s_np_base or not variation_ids:
+        assigned_states = [
+            env_assigned[i] if i in env_assigned else cells[i].primary_state
+            for i in range(n)
+        ]
+        return (
+            assigned_states,
+            _TwoStageRuleCutoffs(
+                non_primary_min_phi_key=non_primary_min_phi_key,
+                var_psi_cutoffs=(),
+                capped_by_causal_support=capped_by_causal,
+                requested_non_primary=m_raw,
+                support_cells=support_cells,
+                total_cells=n,
+            ),
+        )
+
+    # Stage 2: 残余 S_np 内変化材割当て（制約強素材最優先・同条件は severity 降順で psi_key 降順走査）
+    var_counts = _largest_remainder_counts(weights[1:], len(s_np_base))
     raw_targets = {bid: var_counts[i] for i, bid in enumerate(variation_ids)}
     eligible_in_np = {
-        bid: sum(1 for idx in s_np if bid in cells[idx].placeable_vars)
+        bid: sum(1 for idx in s_np_base if bid in cells[idx].placeable_vars)
         for bid in variation_ids
     }
     gradient_enabled = float(tex.gradient_strength) > 0.0
@@ -729,14 +988,14 @@ def _assign_texturing_monolithic_and_cutoffs(
     stage2_order = sorted(
         variation_ids,
         key=lambda bid: (
-            0 if eligible_in_np[bid] < m_target else 1,
-            eligible_in_np[bid] if eligible_in_np[bid] < m_target else 0,
+            0 if eligible_in_np[bid] < len(s_np_base) else 1,
+            eligible_in_np[bid] if eligible_in_np[bid] < len(s_np_base) else 0,
             priority_keys[bid],
         ),
     )
 
     np_psi_desc = sorted(
-        s_np,
+        s_np_base,
         key=lambda idx: cells[idx].psi_key,
         reverse=True,
     )
@@ -744,7 +1003,7 @@ def _assign_texturing_monolithic_and_cutoffs(
     def _simulate_stage2(
         targets: Mapping[str, int],
     ) -> tuple[dict[int, str | None], dict[str, int], dict[str, _OrderKey]]:
-        assigned_in_np: dict[int, str | None] = {idx: None for idx in s_np}
+        assigned_in_np: dict[int, str | None] = {idx: None for idx in s_np_base}
         actual_given: dict[str, int] = {bid: 0 for bid in stage2_order}
         cutoffs: dict[str, _OrderKey] = {}
         for bid in stage2_order:
@@ -803,15 +1062,23 @@ def _assign_texturing_monolithic_and_cutoffs(
 
     assigned_states = [
         (
-            cells[i].placeable_vars[assigned_in_np[i]]
-            if assigned_in_np.get(i) is not None
-            else cells[i].primary_state
+            env_assigned[i]
+            if i in env_assigned
+            else (
+                cells[i].placeable_vars[assigned_in_np[i]]
+                if assigned_in_np.get(i) is not None
+                else cells[i].primary_state
+            )
         )
         for i in range(n)
     ]
     cutoff_spec = _TwoStageRuleCutoffs(
         non_primary_min_phi_key=non_primary_min_phi_key,
         var_psi_cutoffs=tuple((bid, cutoffs[bid]) for bid in stage2_order),
+        capped_by_causal_support=capped_by_causal,
+        requested_non_primary=m_raw,
+        support_cells=support_cells,
+        total_cells=n,
     )
     return assigned_states, cutoff_spec
 
@@ -823,15 +1090,30 @@ def _select_texturing_state_from_thresholds(
     rule_thresholds: Any | None,
     *,
     streaming_severity_asc: Sequence[tuple[str, float]] | None = None,
+    damp_cands: Sequence[tuple[str, float]] = (),
+    top_cands: Sequence[tuple[str, float]] = (),
 ) -> BlockState:
     """共有しきい値または単一パスストリーミング条件付き区間から 1 セルの割当て状態を選択する。"""
     variation_ids = [bid for bid, _ in canonical_layers[1:]]
-    if not variation_ids or not cell.placeable_vars:
+    has_env = bool(damp_cands or top_cands)
+    if (
+        (not variation_ids and not has_env)
+        or not cell.in_gradient_support
+        or not _cell_can_place_non_primary(cell, variation_ids, damp_cands, top_cands)
+    ):
         return cell.primary_state
 
     # 形式 A: 2 段階共有しきい値（一括適用と 100% ビット完全一致）
     if isinstance(rule_thresholds, _TwoStageRuleCutoffs):
         if cell.phi_key < rule_thresholds.non_primary_min_phi_key:
+            return cell.primary_state
+        if has_env:
+            env_st = _select_env_variation_for_cell(
+                cell, damp_cands, top_cands, allow_env_fallback=(not variation_ids)
+            )
+            if env_st is not None:
+                return env_st
+        if not variation_ids:
             return cell.primary_state
         for bid, min_psi_key in rule_thresholds.var_psi_cutoffs:
             if bid in cell.placeable_vars and cell.psi_key >= min_psi_key:
@@ -865,9 +1147,18 @@ def _select_texturing_state_from_thresholds(
                 return cell.placeable_vars[alt_bid]
         return cell.primary_state
 
-    # 形式 D: 単一パスストリーミング（Stage 1: phi_key[0] >= 1 - m_eff / Stage 2: psi_key[0] 累積区間）
+    # 形式 D: 単一パスストリーミング（Stage 1: phi_key[0] >= 1 - m_eff / Stage 2: 環境層優先 + psi_key[0] 累積区間）
     m_eff = max(0.0, min(1.0, 1.0 - float(weights[0])))
     if m_eff <= 0.0 or cell.phi_key[0] < 1.0 - m_eff:
+        return cell.primary_state
+
+    if has_env:
+        env_st = _select_env_variation_for_cell(
+            cell, damp_cands, top_cands, allow_env_fallback=(not variation_ids)
+        )
+        if env_st is not None:
+            return env_st
+    if not variation_ids:
         return cell.primary_state
 
     ordered_vars = (
@@ -997,6 +1288,117 @@ class MaterialLayerRule:
     match_family_shapes: bool = True
     copper_oxidation: CopperOxidationRule | None = None
     texturing: TexturingParams | None = None
+    mixing_tolerance: AttributeTolerance | None = None
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        default_name: str = "rule_0",
+    ) -> MaterialLayerRule:
+        ox_raw = data.get("copper_oxidation")
+        ox_rule: CopperOxidationRule | None = None
+        if isinstance(ox_raw, CopperOxidationRule):
+            ox_rule = ox_raw
+        elif isinstance(ox_raw, Mapping):
+            ox_rule = CopperOxidationRule(
+                intensity=float(ox_raw.get("intensity", 0.6)),
+                waxed=bool(ox_raw.get("waxed", True)),
+                top_exposure_boost=float(ox_raw.get("top_exposure_boost", 0.25)),
+                water_boost=float(ox_raw.get("water_boost", 0.30)),
+                water_radius=int(ox_raw.get("water_radius", 4)),
+                height_boost=float(ox_raw.get("height_boost", 0.10)),
+                noise_weight=float(ox_raw.get("noise_weight", 0.45)),
+                stage_thresholds=tuple(
+                    float(v) for v in ox_raw.get("stage_thresholds", (0.25, 0.55, 0.80))
+                ),  # type: ignore[arg-type]
+            )
+        tex_raw = data.get("texturing")
+        tex_params: TexturingParams | None = None
+        if isinstance(tex_raw, TexturingParams):
+            tex_params = tex_raw
+        elif isinstance(tex_raw, Mapping):
+            tex_params = TexturingParams.from_dict(tex_raw)
+        tol_raw = data.get("mixing_tolerance", data.get("mixingTolerance"))
+        mix_tol: AttributeTolerance | None = None
+        if isinstance(tol_raw, AttributeTolerance):
+            mix_tol = tol_raw
+        elif isinstance(tol_raw, Mapping):
+            mix_tol = AttributeTolerance.from_dict(tol_raw)
+        elif tol_raw is not None:
+            mix_tol = AttributeTolerance.from_scalar(float(tol_raw))
+        return cls(
+            name=str(data.get("name", default_name)),
+            target_blocks=tuple(normalize_block_id(b) for b in data.get("target_blocks", ())),
+            target_roles=tuple(str(r) for r in data.get("target_roles", ())),
+            base_layers=tuple(
+                (normalize_block_id(str(item[0])), float(item[1]))
+                for item in data.get("base_layers", ())
+            ),
+            damp_layers=tuple(
+                (normalize_block_id(str(item[0])), float(item[1]))
+                for item in data.get("damp_layers", ())
+            ),
+            top_layers=tuple(
+                (normalize_block_id(str(item[0])), float(item[1]))
+                for item in data.get("top_layers", ())
+            ),
+            ground_damp_weight=float(data.get("ground_damp_weight", 0.0)),
+            ground_damp_height=int(data.get("ground_damp_height", 0)),
+            water_weight=float(data.get("water_weight", 0.0)),
+            water_radius=int(data.get("water_radius", 0)),
+            top_exposure_weight=float(data.get("top_exposure_weight", 0.0)),
+            height_gradient_weight=float(data.get("height_gradient_weight", 0.0)),
+            height_min=(
+                int(data["height_min"]) if data.get("height_min") is not None else None
+            ),
+            height_max=(
+                int(data["height_max"]) if data.get("height_max") is not None else None
+            ),
+            match_family_shapes=bool(data.get("match_family_shapes", True)),
+            copper_oxidation=ox_rule,
+            texturing=tex_params,
+            mixing_tolerance=mix_tol,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "name": self.name,
+            "target_blocks": list(self.target_blocks),
+            "target_roles": list(self.target_roles),
+            "base_layers": [[bid, float(w)] for bid, w in self.base_layers],
+            "damp_layers": [[bid, float(w)] for bid, w in self.damp_layers],
+            "top_layers": [[bid, float(w)] for bid, w in self.top_layers],
+            "ground_damp_weight": float(self.ground_damp_weight),
+            "ground_damp_height": int(self.ground_damp_height),
+            "water_weight": float(self.water_weight),
+            "water_radius": int(self.water_radius),
+            "top_exposure_weight": float(self.top_exposure_weight),
+            "height_gradient_weight": float(self.height_gradient_weight),
+            "match_family_shapes": bool(self.match_family_shapes),
+        }
+        if self.height_min is not None:
+            result["height_min"] = int(self.height_min)
+        if self.height_max is not None:
+            result["height_max"] = int(self.height_max)
+        if self.copper_oxidation is not None:
+            ox = self.copper_oxidation
+            result["copper_oxidation"] = {
+                "intensity": float(ox.intensity),
+                "waxed": bool(ox.waxed),
+                "top_exposure_boost": float(ox.top_exposure_boost),
+                "water_boost": float(ox.water_boost),
+                "water_radius": int(ox.water_radius),
+                "height_boost": float(ox.height_boost),
+                "noise_weight": float(ox.noise_weight),
+                "stage_thresholds": list(ox.stage_thresholds),
+            }
+        if self.texturing is not None:
+            result["texturing"] = self.texturing.to_dict()
+        if self.mixing_tolerance is not None:
+            result["mixing_tolerance"] = self.mixing_tolerance.to_dict()
+        return result
 
     def __post_init__(self) -> None:
         if self.ground_damp_height < 0 or self.water_radius < 0:
@@ -1073,63 +1475,10 @@ class MaterialShader:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MaterialShader:
         noise = data.get("noise", {})
-        rules: list[MaterialLayerRule] = []
-        for idx, raw_rule in enumerate(data.get("rules", ())):
-            ox_raw = raw_rule.get("copper_oxidation")
-            ox_rule: CopperOxidationRule | None = None
-            if isinstance(ox_raw, Mapping):
-                ox_rule = CopperOxidationRule(
-                    intensity=float(ox_raw.get("intensity", 0.6)),
-                    waxed=bool(ox_raw.get("waxed", True)),
-                    top_exposure_boost=float(ox_raw.get("top_exposure_boost", 0.25)),
-                    water_boost=float(ox_raw.get("water_boost", 0.30)),
-                    water_radius=int(ox_raw.get("water_radius", 4)),
-                    height_boost=float(ox_raw.get("height_boost", 0.10)),
-                    noise_weight=float(ox_raw.get("noise_weight", 0.45)),
-                    stage_thresholds=tuple(
-                        float(v) for v in ox_raw.get("stage_thresholds", (0.25, 0.55, 0.80))
-                    ),  # type: ignore[arg-type]
-                )
-            tex_raw = raw_rule.get("texturing")
-            tex_params: TexturingParams | None = None
-            if isinstance(tex_raw, TexturingParams):
-                tex_params = tex_raw
-            elif isinstance(tex_raw, Mapping):
-                tex_params = TexturingParams.from_dict(tex_raw)
-            rules.append(
-                MaterialLayerRule(
-                    name=str(raw_rule.get("name", f"rule_{idx}")),
-                    target_blocks=tuple(normalize_block_id(b) for b in raw_rule.get("target_blocks", ())),
-                    target_roles=tuple(str(r) for r in raw_rule.get("target_roles", ())),
-                    base_layers=tuple(
-                        (normalize_block_id(str(item[0])), float(item[1]))
-                        for item in raw_rule.get("base_layers", ())
-                    ),
-                    damp_layers=tuple(
-                        (normalize_block_id(str(item[0])), float(item[1]))
-                        for item in raw_rule.get("damp_layers", ())
-                    ),
-                    top_layers=tuple(
-                        (normalize_block_id(str(item[0])), float(item[1]))
-                        for item in raw_rule.get("top_layers", ())
-                    ),
-                    ground_damp_weight=float(raw_rule.get("ground_damp_weight", 0.0)),
-                    ground_damp_height=int(raw_rule.get("ground_damp_height", 0)),
-                    water_weight=float(raw_rule.get("water_weight", 0.0)),
-                    water_radius=int(raw_rule.get("water_radius", 0)),
-                    top_exposure_weight=float(raw_rule.get("top_exposure_weight", 0.0)),
-                    height_gradient_weight=float(raw_rule.get("height_gradient_weight", 0.0)),
-                    height_min=(
-                        int(raw_rule["height_min"]) if raw_rule.get("height_min") is not None else None
-                    ),
-                    height_max=(
-                        int(raw_rule["height_max"]) if raw_rule.get("height_max") is not None else None
-                    ),
-                    match_family_shapes=bool(raw_rule.get("match_family_shapes", True)),
-                    copper_oxidation=ox_rule,
-                    texturing=tex_params,
-                )
-            )
+        rules = [
+            MaterialLayerRule.from_dict(raw_rule, default_name=f"rule_{idx}")
+            for idx, raw_rule in enumerate(data.get("rules", ()))
+        ]
         return cls(
             name=str(data.get("name", "custom_shader")),
             rules=tuple(rules),
@@ -1188,6 +1537,9 @@ def inspect_shader_mixing(
     index = default_block_index() if block_index is None else block_index
     notices: list[MixingNotice] = []
     for rule in shader.rules:
+        eff_tolerance = rule.mixing_tolerance
+        if eff_tolerance is None and rule.texturing is not None:
+            eff_tolerance = rule.texturing.resolved_tolerance()
         layer_ids: list[str] = []
         for group in (rule.base_layers, rule.damp_layers, rule.top_layers):
             for bid, _ in group:
@@ -1196,6 +1548,7 @@ def inspect_shader_mixing(
             report = validate_layer_group_mixing(
                 layer_ids,
                 index,
+                tolerance=eff_tolerance,
                 allow_fantasy=shader.allow_fantasy,
             )
             for pair in report.incompatible_pairs:
@@ -1224,6 +1577,7 @@ def inspect_shader_mixing(
                 ox_report = validate_layer_group_mixing(
                     chain,
                     index,
+                    tolerance=eff_tolerance,
                     allow_fantasy=shader.allow_fantasy,
                 )
                 for pair in ox_report.incompatible_pairs:
@@ -1691,7 +2045,9 @@ def compute_rule_ratio_thresholds(
     world_bounds = tile.world_bounds or bounds
     default_base_y = world_bounds.min.y if ground_height is None else ground_height
 
-    water_distances, exposure = _prepare_shader_spatial_fields(volume, shader, world_bounds)
+    _, water_distances_euclid, exposure = _prepare_shader_spatial_fields(
+        volume, shader, world_bounds
+    )
 
     core_lo = core.min - bounds.min
     core_size = core.size
@@ -1702,8 +2058,18 @@ def compute_rule_ratio_thresholds(
     ]
     nz_y, nz_z, nz_x = np.nonzero(core_blocks)
 
-    potential_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    canonical_cache: dict[int, list[tuple[str, float]]] = {}
+    potential_cache: dict[
+        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+    ] = {}
+    layers_cache: dict[
+        int,
+        tuple[
+            list[tuple[str, float]],
+            list[tuple[str, float]],
+            tuple[tuple[str, float], ...],
+            tuple[tuple[str, float], ...],
+        ],
+    ] = {}
     compat_cache: dict[tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]] = {}
     cells_by_rule: dict[int, list[_TexturingCellRecord]] = {}
 
@@ -1738,16 +2104,16 @@ def compute_rule_ratio_thresholds(
                 ground_height=default_base_y,
                 clearances=clearances,
                 exposure=exposure,
-                water_distances=water_distances,
+                water_distances=water_distances_euclid,
             )
-            canonical_cache[matched_idx] = _canonicalize_active_layers(rule, tex)
+            layers_cache[matched_idx] = _resolve_rule_texturing_layers(rule, tex)
 
-        canonical_layers = canonical_cache[matched_idx]
+        _, resolution_layers, damp_cands, top_cands = layers_cache[matched_idx]
         vol_idx = volume._offset(pos)
         exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
         primary_st, placeable_vars, _, has_compat = _resolve_texturing_cell_candidates(
             original,
-            canonical_layers,
+            resolution_layers,
             rule=rule,
             pos=pos,
             volume=volume,
@@ -1763,7 +2129,21 @@ def compute_rule_ratio_thresholds(
         if not has_compat:
             continue
 
-        phi_arr, tie1_arr, upsilon_arr, tie2_arr = potential_cache[matched_idx]
+        phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr = potential_cache[matched_idx]
+        in_support = True
+        if tex.confine_to_gradient and g_arr is not None:
+            in_support = float(g_arr[ly_i, lz_i, lx_i]) > 0.0
+        damp_env, top_env = _compute_cell_env_strengths(
+            pos,
+            vol_idx,
+            rule,
+            default_base_y=default_base_y,
+            fallback_y=world_bounds.min.y,
+            water_distances=water_distances_euclid,
+            exposure_bits=exposure_bits,
+            has_damp=bool(damp_cands),
+            has_top=bool(top_cands),
+        )
         phi_key: _OrderKey = (
             float(phi_arr[ly_i, lz_i, lx_i]),
             float(tie1_arr[ly_i, lz_i, lx_i]),
@@ -1788,6 +2168,9 @@ def compute_rule_ratio_thresholds(
                 psi_key=psi_key,
                 primary_state=primary_st,
                 placeable_vars=placeable_vars,
+                in_gradient_support=in_support,
+                damp_env=damp_env,
+                top_env=top_env,
             )
         )
 
@@ -1796,11 +2179,17 @@ def compute_rule_ratio_thresholds(
         rule = shader.rules[r_idx]
         tex = rule.texturing
         assert tex is not None
-        canonical_layers = canonical_cache[r_idx]
-        if len(canonical_layers) <= 1 or not cells:
+        base_layers, _, damp_cands, top_cands = layers_cache[r_idx]
+        if (len(base_layers) <= 1 and not damp_cands and not top_cands) or not cells:
             continue
         _, cutoff_spec = _assign_texturing_monolithic_and_cutoffs(
-            cells, canonical_layers, tex, block_index=index
+            cells,
+            base_layers,
+            tex,
+            rule=rule,
+            block_index=index,
+            damp_cands=damp_cands,
+            top_cands=top_cands,
         )
         thresholds_out[rule.name] = cutoff_spec
     return thresholds_out
@@ -1852,7 +2241,9 @@ def apply_material_shader(
     world_bounds = tile.world_bounds or bounds
     is_monolithic = core == world_bounds
 
-    water_distances, exposure = _prepare_shader_spatial_fields(volume, shader, world_bounds)
+    water_distances_l1, water_distances_euclid, exposure = _prepare_shader_spatial_fields(
+        volume, shader, world_bounds
+    )
 
     # core 範囲の世界座標 3D 配列で 2オクターブ低周波 fBm を一括評価（従来経路・銅酸化ルール用）
     core_lo = core.min - bounds.min
@@ -1888,8 +2279,18 @@ def apply_material_shader(
     default_base_y = world_bounds.min.y if ground_height is None else ground_height
 
     # TexturingParams 付きルールの潜在場・正規化層・セル収集キャッシュ
-    texturing_potential_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    texturing_canonical_cache: dict[int, list[tuple[str, float]]] = {}
+    texturing_potential_cache: dict[
+        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+    ] = {}
+    texturing_layers_cache: dict[
+        int,
+        tuple[
+            list[tuple[str, float]],
+            list[tuple[str, float]],
+            tuple[tuple[str, float], ...],
+            tuple[tuple[str, float], ...],
+        ],
+    ] = {}
     texturing_compat_cache: dict[
         tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]
     ] = {}
@@ -1949,15 +2350,15 @@ def apply_material_shader(
                     ground_height=default_base_y,
                     clearances=clearances,
                     exposure=exposure,
-                    water_distances=water_distances,
+                    water_distances=water_distances_euclid,
                 )
-                texturing_canonical_cache[matched_idx] = _canonicalize_active_layers(rule, tex)
+                texturing_layers_cache[matched_idx] = _resolve_rule_texturing_layers(rule, tex)
 
-            canonical_layers = texturing_canonical_cache[matched_idx]
+            _, resolution_layers, damp_cands, top_cands = texturing_layers_cache[matched_idx]
             exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
             primary_st, placeable_vars, sk, has_compat = _resolve_texturing_cell_candidates(
                 original,
-                canonical_layers,
+                resolution_layers,
                 rule=rule,
                 pos=pos,
                 volume=volume,
@@ -1982,7 +2383,21 @@ def apply_material_shader(
                 )
                 continue
 
-            phi_arr, tie1_arr, upsilon_arr, tie2_arr = texturing_potential_cache[matched_idx]
+            phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr = texturing_potential_cache[matched_idx]
+            in_support = True
+            if tex.confine_to_gradient and g_arr is not None:
+                in_support = float(g_arr[ly_i, lz_i, lx_i]) > 0.0
+            damp_env, top_env = _compute_cell_env_strengths(
+                pos,
+                vol_idx,
+                rule,
+                default_base_y=default_base_y,
+                fallback_y=world_bounds.min.y,
+                water_distances=water_distances_euclid,
+                exposure_bits=exposure_bits,
+                has_damp=bool(damp_cands),
+                has_top=bool(top_cands),
+            )
             phi_key: _OrderKey = (
                 float(phi_arr[ly_i, lz_i, lx_i]),
                 float(tie1_arr[ly_i, lz_i, lx_i]),
@@ -2007,6 +2422,9 @@ def apply_material_shader(
                     psi_key=psi_key,
                     primary_state=primary_st,
                     placeable_vars=placeable_vars,
+                    in_gradient_support=in_support,
+                    damp_env=damp_env,
+                    top_env=top_env,
                 )
             )
             continue
@@ -2018,7 +2436,7 @@ def apply_material_shader(
 
         # 環境勾配の算出（distance_fields 共通ヘルパーを利用）
         base_y = (
-            default_base_y[(wx, wz)]
+            int(default_base_y.get((wx, wz), world_bounds.min.y))
             if isinstance(default_base_y, Mapping)
             else int(default_base_y)
         )
@@ -2029,8 +2447,8 @@ def apply_material_shader(
             rule.water_radius,
             rule.copper_oxidation.water_radius if rule.copper_oxidation is not None else 0,
         )
-        if water_distances is not None and rule_water_radius > 0:
-            dist = int(water_distances[vol_idx])
+        if water_distances_l1 is not None and rule_water_radius > 0:
+            dist = int(water_distances_l1[vol_idx])
             water_factor = compute_water_proximity_factor(dist, rule_water_radius)
 
         top_exposed = False
@@ -2130,8 +2548,9 @@ def apply_material_shader(
         rule = shader.rules[r_idx]
         tex = rule.texturing
         assert tex is not None
-        canonical_layers = texturing_canonical_cache[r_idx]
-        if len(canonical_layers) <= 1:
+        canonical_layers, _, damp_cands, top_cands = texturing_layers_cache[r_idx]
+        has_env = bool(damp_cands or top_cands)
+        if len(canonical_layers) <= 1 and not has_env:
             if tex.mix_intensity is not None and tex.mix_intensity > 0.0:
                 diagnostics.append(
                     {
@@ -2153,44 +2572,96 @@ def apply_material_shader(
             ratio_thresholds.get(rule.name) if ratio_thresholds is not None else None
         )
         if rule_thresholds is not None:
-            weights, _ = _compute_target_weights_and_counts(canonical_layers, tex, len(cells))
+            if (
+                isinstance(rule_thresholds, _TwoStageRuleCutoffs)
+                and rule_thresholds.capped_by_causal_support
+            ):
+                diagnostics.append(
+                    {
+                        "code": "MIX_CAPPED_BY_CAUSAL_SUPPORT",
+                        "rule": rule.name,
+                        "requested_non_primary": rule_thresholds.requested_non_primary,
+                        "support_cells": rule_thresholds.support_cells,
+                        "total_cells": rule_thresholds.total_cells,
+                        "message": (
+                            f"ルール {rule.name!r} は confine_to_gradient=True により "
+                            f"G>0 サポート数 ({rule_thresholds.support_cells}/{rule_thresholds.total_cells}) へ上限クリップされました"
+                        ),
+                    }
+                )
+            weights = (
+                _compute_target_weights_and_counts(canonical_layers, tex, len(cells))[0]
+                if len(canonical_layers) > 1
+                else [1.0 - _compute_env_only_mix_ratio(rule, tex)]
+            )
             for cell in cells:
                 chosen_st = _select_texturing_state_from_thresholds(
-                    cell, canonical_layers, weights, rule_thresholds
+                    cell,
+                    canonical_layers,
+                    weights,
+                    rule_thresholds,
+                    damp_cands=damp_cands,
+                    top_cands=top_cands,
                 )
                 if chosen_st != cell.original:
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))
         elif is_monolithic:
-            assigned_states, _ = _assign_texturing_monolithic_and_cutoffs(
-                cells, canonical_layers, tex, block_index=index
+            assigned_states, cutoff_spec = _assign_texturing_monolithic_and_cutoffs(
+                cells,
+                canonical_layers,
+                tex,
+                rule=rule,
+                block_index=index,
+                damp_cands=damp_cands,
+                top_cands=top_cands,
             )
+            if cutoff_spec.capped_by_causal_support:
+                diagnostics.append(
+                    {
+                        "code": "MIX_CAPPED_BY_CAUSAL_SUPPORT",
+                        "rule": rule.name,
+                        "requested_non_primary": cutoff_spec.requested_non_primary,
+                        "support_cells": cutoff_spec.support_cells,
+                        "total_cells": cutoff_spec.total_cells,
+                        "message": (
+                            f"ルール {rule.name!r} は confine_to_gradient=True により "
+                            f"G>0 サポート数 ({cutoff_spec.support_cells}/{cutoff_spec.total_cells}) へ上限クリップされました"
+                        ),
+                    }
+                )
             for cell, chosen_st in zip(cells, assigned_states, strict=True):
                 if chosen_st != cell.original:
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))
         else:
-            weights, _ = _compute_target_weights_and_counts(canonical_layers, tex, len(cells))
-            primary_id = canonical_layers[0][0]
-            gradient_enabled = float(tex.gradient_strength) > 0.0
-            var_pairs = [
-                (
-                    bid,
-                    w,
-                    _stage2_priority_key(
-                        primary_id,
+            if len(canonical_layers) > 1:
+                weights, _ = _compute_target_weights_and_counts(canonical_layers, tex, len(cells))
+                primary_id = canonical_layers[0][0]
+                gradient_enabled = float(tex.gradient_strength) > 0.0
+                var_pairs = [
+                    (
                         bid,
-                        idx_v,
-                        gradient_enabled=gradient_enabled,
-                        block_index=index,
-                    ),
-                )
-                for idx_v, (bid, w) in enumerate(
-                    zip((b for b, _ in canonical_layers[1:]), weights[1:], strict=True)
-                )
-            ]
-            # 一括・共有しきい値と同一の共通ソートキーで高優先→低優先へ並べ、反転して
-            # psi_key[0] が大きいほど高優先（シード近傍）へ対応させる
-            var_pairs.sort(key=lambda item: item[2])
-            streaming_asc = [(bid, w) for bid, w, _ in reversed(var_pairs)]
+                        w,
+                        _stage2_priority_key(
+                            primary_id,
+                            bid,
+                            idx_v,
+                            gradient_enabled=gradient_enabled,
+                            block_index=index,
+                        ),
+                    )
+                    for idx_v, (bid, w) in enumerate(
+                        zip((b for b, _ in canonical_layers[1:]), weights[1:], strict=True)
+                    )
+                ]
+                # 一括・共有しきい値と同一の共通ソートキーで高優先→低優先へ並べ、反転して
+                # psi_key[0] が大きいほど高優先（シード近傍）へ対応させる
+                var_pairs.sort(key=lambda item: item[2])
+                streaming_asc: list[tuple[str, float]] | None = [
+                    (bid, w) for bid, w, _ in reversed(var_pairs)
+                ]
+            else:
+                weights = [1.0 - _compute_env_only_mix_ratio(rule, tex)]
+                streaming_asc = None
             for cell in cells:
                 chosen_st = _select_texturing_state_from_thresholds(
                     cell,
@@ -2198,6 +2669,8 @@ def apply_material_shader(
                     weights,
                     None,
                     streaming_severity_asc=streaming_asc,
+                    damp_cands=damp_cands,
+                    top_cands=top_cands,
                 )
                 if chosen_st != cell.original:
                     updates.append((cell.pos, chosen_st, cell.attr, cell.source_id))

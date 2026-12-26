@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -72,30 +72,9 @@ from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.storage.volume import BlockVolume, Volume
-from worldforge.verify.clearance import detect_clearance_intrusions
-from worldforge.verify.connectivity import detect_ungrounded_components
-from worldforge.verify.contact import (
-    DEFAULT_CONTACT_PIXEL_THRESHOLD,
-    VisualShapeCache,
-    analyze_contacts,
-    detect_edge_or_point_only_contacts,
-    extract_non_air_cells,
-)
-from worldforge.verify.district_verify import (
-    detect_building_overlap_and_setback,
-    detect_district_hierarchy,
-    detect_environment_disharmony,
-)
-from worldforge.verify.engine import (
-    _default_visual_shape_resolver,
-    suggest_camera_for_violation,
-)
-from worldforge.verify.grading_verify import verify_grading
-from worldforge.verify.semantic import (
-    detect_forbidden_blocks,
-    detect_vanilla_survival_violations,
-)
-from worldforge.verify.traversal import verify_traversal
+
+if TYPE_CHECKING:
+    from worldforge.verify.contact import VisualShapeCache
 
 _AIR_NAMES = frozenset({"air", "cave_air", "void_air"})
 
@@ -792,6 +771,8 @@ def _detect_fusion_road_unreachable(
     if not ordered_targets:
         return []
 
+    from worldforge.verify.traversal import verify_traversal
+
     raw = verify_traversal(
         result.volume,
         entry_anchor=result.road_origin,
@@ -902,6 +883,8 @@ def _detect_fusion_road_clearance_intrusions(
     """道路頭上クリアランス予約箱への障害物侵入を検出する。"""
     if not result.road_clearances:
         return []
+    from worldforge.verify.clearance import detect_clearance_intrusions
+
     raw = detect_clearance_intrusions(
         result.volume,
         [(c.owner_id, c.kind, c.bounds) for c in result.road_clearances],
@@ -929,13 +912,39 @@ def verify_terrain_district_fusion(
     max_natural_step: int = 2,
     allow_vertical_movement: bool = True,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
-    min_contact_pixels: int = DEFAULT_CONTACT_PIXEL_THRESHOLD,
+    min_contact_pixels: int | None = None,
     revision: int = 1,
     minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
 ) -> ViolationReport:
     """街区×大型地形融合結果 ``SiteFusionResult`` を総合検証し ``ViolationReport`` を返す。"""
+    from worldforge.verify.clearance import detect_clearance_intrusions
+    from worldforge.verify.connectivity import detect_ungrounded_components
+    from worldforge.verify.contact import (
+        DEFAULT_CONTACT_PIXEL_THRESHOLD,
+        VisualShapeCache,
+        analyze_contacts,
+        detect_edge_or_point_only_contacts,
+        extract_non_air_cells,
+    )
+    from worldforge.verify.district_verify import (
+        detect_building_overlap_and_setback,
+        detect_district_hierarchy,
+        detect_environment_disharmony,
+    )
+    from worldforge.verify.engine import (
+        _default_visual_shape_resolver,
+        suggest_camera_for_violation,
+    )
+    from worldforge.verify.grading_verify import verify_grading
+    from worldforge.verify.semantic import (
+        detect_forbidden_blocks,
+        detect_vanilla_survival_violations,
+    )
+
     if physical_shapes is None:
         physical_shapes = get_default_physical_shape_registry()
+    if min_contact_pixels is None:
+        min_contact_pixels = DEFAULT_CONTACT_PIXEL_THRESHOLD
 
     vol = fusion_result.volume
     shape_cache = VisualShapeCache(

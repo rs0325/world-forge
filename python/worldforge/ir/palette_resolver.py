@@ -1103,6 +1103,7 @@ class ResolvedSlot:
     mixing_report: LayerGroupMixingReport
     copper_oxidation_enabled: bool = False
     texturing: TexturingParams | None = None
+    resolved_tolerance: AttributeTolerance | None = None
 
     @property
     def all_layer_blocks(self) -> tuple[str, ...]:
@@ -1124,6 +1125,8 @@ class ResolvedSlot:
         }
         if self.texturing is not None:
             result["texturing"] = self.texturing.to_dict()
+        if self.resolved_tolerance is not None:
+            result["resolvedTolerance"] = self.resolved_tolerance.to_dict()
         return result
 
 
@@ -1219,6 +1222,7 @@ class ResolvedPalette:
                             height_boost=0.10,
                             noise_weight=0.40,
                         ),
+                        mixing_tolerance=resolved_slot.resolved_tolerance,
                     )
                 )
                 continue
@@ -1266,6 +1270,7 @@ class ResolvedPalette:
                     height_gradient_weight=height_w,
                     match_family_shapes=True,
                     texturing=resolved_slot.texturing,
+                    mixing_tolerance=resolved_slot.resolved_tolerance,
                 )
             )
 
@@ -1729,6 +1734,7 @@ class MaterialPaletteResolver:
                     mixing_report=ox_report,
                     copper_oxidation_enabled=True,
                     texturing=eff_texturing,
+                    resolved_tolerance=eff_tolerance,
                 )
             single_report = validate_layer_group_mixing(
                 (primary,),
@@ -1747,6 +1753,7 @@ class MaterialPaletteResolver:
                 mixing_report=single_report,
                 copper_oxidation_enabled=False,
                 texturing=eff_texturing,
+                resolved_tolerance=eff_tolerance,
             )
 
         # 1. 変化材質候補を BlockIndex.select() から収集（加工度横断の同系統候補も含める）
@@ -2001,6 +2008,7 @@ class MaterialPaletteResolver:
             family_variants=MappingProxyType(family_variants),
             mixing_report=mixing_report,
             texturing=eff_texturing,
+            resolved_tolerance=eff_tolerance,
         )
 
     def _resolve_decor(
