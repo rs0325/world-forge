@@ -695,8 +695,13 @@
       "type": "object",
       "required": ["type"],
       "additionalProperties": false,
+      "if": { "properties": { "type": { "const": "none" } } },
+      "then": { "maxProperties": 1 },
       "properties": {
-        "type": { "enum": ["gable", "hip", "gable_multi", "irimoya"] },
+        "type": {
+          "enum": ["gable", "hip", "gable_multi", "irimoya", "none"],
+          "description": "none は屋根の自動生成を無効にする。屋根の省略時はスタイル既定値を使う。"
+        },
         "axis": { "enum": ["x", "z"], "default": "x" },
         "overhang": { "type": "integer", "minimum": 0, "default": 1 },
         "backing": { "type": "boolean", "default": true },
@@ -801,6 +806,11 @@
       "additionalProperties": false,
       "properties": {
         "id": { "$ref": "#/$defs/Identifier" },
+        "envelope": {
+          "enum": ["box", "none"],
+          "default": "box",
+          "description": "none は矩形の基礎・構造フレーム・外壁・床の自動生成を無効にする。"
+        },
         "size": {
           "type": "array",
           "prefixItems": [

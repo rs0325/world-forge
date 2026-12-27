@@ -666,7 +666,7 @@ def compile_authoring_ir(
     existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
 ) -> CompileResult:
     """Authoring IR または正規化 IR をコンパイルし、不変 sourceId 付き BlockVolume 等を返す。"""
-    from worldforge.verify.traversal import story_targets
+    from worldforge.verify.traversal import first_traversal_entry, story_targets
 
     if physical_shapes is None:
         physical_shapes = get_default_physical_shape_registry()
@@ -713,7 +713,7 @@ def compile_authoring_ir(
             )
 
     for building in normalized.buildings:
-        outline = _building_outline(building)
+        outline = _building_outline(building) if building.envelope == "box" else {}
         comp = building.composition
         resolved_decor = resolved_decor_by_building.get(building.id)
         promote_compound = (
@@ -751,14 +751,15 @@ def compile_authoring_ir(
             building.plinth is not None or building.secondary_masses or building.chimneys
         )
         if _should_stage_run("structural_frame", resolved_stage):
-            _build_structural_frame(volume, building, outline)
+            if building.envelope == "box":
+                _build_structural_frame(volume, building, outline)
             if has_masses_or_chimneys:
                 c, n = compile_building_masses_and_chimneys(
                     volume, building, stage_filter="structural_frame"
                 )
                 clearances.extend(c)
                 notices.extend(n)
-            if comp is not None and comp.enabled and comp.depth_layering:
+            if outline and comp is not None and comp.enabled and comp.depth_layering:
                 extra_structural_ids.update(
                     build_layered_exterior_frame(volume, building, outline, comp)
                 )
@@ -791,7 +792,8 @@ def compile_authoring_ir(
             notices.extend(n)
 
         if _should_stage_run("envelope_roof", resolved_stage):
-            _build_walls(volume, building, outline)
+            if building.envelope == "box":
+                _build_walls(volume, building, outline)
             for idx, story in enumerate(building.stories):
                 c, n = _compile_story_parts(
                     volume,
@@ -918,7 +920,7 @@ def compile_authoring_ir(
     final_locked_stairs = filter_locked_stair_positions(volume, locked_stairs)
     _apply_auto_connections(volume, physical_shapes, locked_positions=final_locked_stairs)
 
-    primary_entry = normalized.buildings[0].entry_anchor if normalized.buildings else None
+    primary_entry = first_traversal_entry(normalized)
     structural_source_ids = _collect_structural_source_ids(normalized, resolved_stage) | frozenset(
         extra_structural_ids
     )
@@ -1106,26 +1108,12 @@ def patch_part(
             )
 
         new_buildings.append(
-            NormalizedBuilding(
-                id=building.id,
-                source_id=building.source_id,
-                origin=building.origin,
-                base_y=building.base_y,
-                size=building.size,
-                facing=building.facing,
-                entry_anchor=building.entry_anchor,
+            replace(
+                building,
                 roles=dict(building.roles),
                 stories=tuple(new_stories),
                 roof=new_roof,
-                composition=building.composition,
-                plinth=building.plinth,
-                secondary_masses=building.secondary_masses,
-                chimneys=building.chimneys,
-                decoration_density=building.decoration_density,
                 defs=copy.deepcopy(building.defs),
-                ops=building.ops,
-                palette=building.palette,
-                auto_axis_roles=building.auto_axis_roles,
             )
         )
 

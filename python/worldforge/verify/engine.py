@@ -241,6 +241,11 @@ class VerificationEngine:
         if stage is not None and stage not in STAGE_INDEX:
             raise WorldForgeError(f"未対応の stage です: {stage!r}")
 
+        if ground_y is None and normalized_ir is not None and any(
+            building.envelope == "none" for building in normalized_ir.buildings
+        ):
+            ground_y = min(building.base_y for building in normalized_ir.buildings)
+
         if physical_shapes is None:
             physical_shapes = get_default_physical_shape_registry(version=self._minecraft_version)
         stage_idx: int | None = STAGE_INDEX[stage] if stage is not None else None
@@ -366,6 +371,7 @@ class VerificationEngine:
                     cells=cells,
                     normalized_ir=normalized_ir,
                     stage=stage,
+                    clearances=clearances,
                 )
             )
 

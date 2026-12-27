@@ -27,7 +27,9 @@ from worldforge.ir.schema import (
     SecondaryMassSpec,
     basic_shape_args,
     basic_shape_spec,
+    building_envelope,
     load_parts_catalog,
+    roof_is_disabled,
     validate_basic_shape_coordinates,
 )
 from worldforge.ir.symmetry_ops import (
@@ -1242,6 +1244,7 @@ def normalize_authoring_ir(
     seen_building_ids: set[str] = set()
     for raw_b in raw_buildings:
         b_id = str(raw_b["id"])
+        envelope = building_envelope(raw_b)
         if b_id in seen_building_ids:
             raise WorldForgeError(f"建物 id が重複しています: {b_id!r}")
         seen_building_ids.add(b_id)
@@ -1360,12 +1363,14 @@ def normalize_authoring_ir(
             )
             cursor_y += height
 
-        raw_roof = raw_b.get("roof")
-        if raw_roof is None:
-            raw_roof = dict(style_preset.get("defaultRoof", {}))
+        if "roof" in raw_b:
+            raw_roof = raw_b["roof"]
+        else:
+            default_roof = style_preset.get("defaultRoof")
+            raw_roof = {"type": "gable", **default_roof} if default_roof else {"type": "none"}
         roof: NormalizedRoof | None = None
-        if raw_roof:
-            roof_type = str(raw_roof.get("type", "gable"))
+        if not roof_is_disabled(raw_roof):
+            roof_type = str(raw_roof["type"])
             if roof_type not in SUPPORTED_ROOF_TYPES:
                 raise WorldForgeError(f"未対応の屋根タイプです: {roof_type!r}")
             axis = str(raw_roof.get("axis", "x"))
@@ -1763,6 +1768,14 @@ def normalize_authoring_ir(
                 roles=b_roles,
                 stories=stories_tuple,
                 roof=roof,
+                envelope=envelope,
+                entry_anchor_authored=envelope == "none" and (
+                    entry_raw is not None or any(
+                        part.part_type in ("opening.framed_door", "opening.portico_entry")
+                        and part.host in CARDINAL_HOSTS
+                        for part in stories_tuple[0].parts
+                    )
+                ),
                 composition=composition,
                 plinth=plinth,
                 secondary_masses=tuple(secondary_masses_list),

@@ -645,6 +645,25 @@ class NormalizedRoof:
         )
 
 
+def building_envelope(data: Mapping[str, Any]) -> Literal["box", "none"]:
+    envelope = data.get("envelope", "box")
+    if envelope not in ("box", "none"):
+        raise WorldForgeError(f"建物 envelope は 'box' または 'none' が必要です: {envelope!r}")
+    return envelope
+
+
+def roof_is_disabled(roof: Any) -> bool:
+    if not isinstance(roof, Mapping):
+        raise WorldForgeError("建物 roof はオブジェクトで指定してください")
+    if "type" not in roof:
+        raise WorldForgeError("建物 roof を指定する場合は roof.type が必要です")
+    if roof.get("type") != "none":
+        return False
+    if roof.keys() != {"type"}:
+        raise WorldForgeError("roof.type が 'none' のときは type のみ指定できます")
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class NormalizedBuilding:
     """正規化済みの建物ノード。"""
@@ -668,6 +687,13 @@ class NormalizedBuilding:
     ops: tuple[dict[str, Any], ...] = ()
     palette: PaletteIntent | None = None
     auto_axis_roles: frozenset[str] = frozenset()
+    envelope: Literal["box", "none"] = "box"
+    entry_anchor_authored: bool = False
+
+    @property
+    def traversal_entry_anchor(self) -> Vec3 | None:
+        """自動外皮の玄関位置、または明示された玄関位置を返す。"""
+        return self.entry_anchor if self.envelope == "box" or self.entry_anchor_authored else None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -680,8 +706,12 @@ class NormalizedBuilding:
             "entryAnchor": self.entry_anchor.to_list(),
             "roles": dict(self.roles),
             "stories": [s.to_dict() for s in self.stories],
-            "roof": self.roof.to_dict() if self.roof is not None else None,
+            "roof": self.roof.to_dict() if self.roof is not None else {"type": "none"},
         }
+        if self.envelope != "box":
+            result["envelope"] = self.envelope
+            if self.entry_anchor_authored:
+                result["entryAnchorAuthored"] = True
         if self.auto_axis_roles:
             result["autoAxisRoles"] = sorted(self.auto_axis_roles)
         if self.composition is not None:
@@ -704,7 +734,9 @@ class NormalizedBuilding:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedBuilding:
-        roof_raw = data.get("roof")
+        envelope = building_envelope(data)
+        roof_raw = data.get("roof", {"type": "none"})
+        no_roof = roof_is_disabled(roof_raw)
         comp_raw = data.get("composition")
         plinth_raw = data.get("plinth")
         masses_raw = data.get("secondaryMasses", data.get("secondary_masses", ()))
@@ -734,7 +766,9 @@ class NormalizedBuilding:
             entry_anchor=Vec3.from_seq(data["entryAnchor"]),
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             stories=tuple(NormalizedStory.from_dict(s) for s in data["stories"]),
-            roof=NormalizedRoof.from_dict(roof_raw) if roof_raw is not None else None,
+            roof=None if no_roof else NormalizedRoof.from_dict(roof_raw),
+            envelope=envelope,
+            entry_anchor_authored=data.get("entryAnchorAuthored", False),
             composition=(
                 comp_raw
                 if isinstance(comp_raw, CompositionSpec)

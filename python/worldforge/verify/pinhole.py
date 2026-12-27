@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -20,11 +21,13 @@ from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import Volume
+from worldforge.verify.clearance import ClearanceInput, _normalize_clearance
 from worldforge.verify.contact import VisualShapeCache, extract_non_air_cells
 
 _EPS = 1e-6
 _STRUCT_6 = generate_binary_structure(3, 1)
 _FULL_WORD = np.uint64(0xFFFFFFFFFFFFFFFF)
+_AXES = (DIRECTIONS["east"], DIRECTIONS["up"], DIRECTIONS["south"])
 
 # 6 近傍の直交軸ペア（12 通りの 18 近傍エッジ対角）
 _EDGE_AXIS_PAIRS: tuple[tuple[Vec3, Vec3, Vec3], ...] = (
@@ -139,6 +142,7 @@ def _verify_partial_block_subvoxel(
     interior_air: np.ndarray,
     states: dict[Vec3, BlockState],
     shapes: dict[Vec3, BlockVisualShape],
+    seals: set[Vec3],
 ) -> bool:
     """二次判定（局所 3×3×3 = 48³ サブボクセル展開）で部分ブロック貫通を精査する。"""
     solid = np.zeros((48, 48, 48), dtype=np.bool_)
@@ -153,7 +157,9 @@ def _verify_partial_block_subvoxel(
                 pos = center + Vec3(dx, dy, dz)
                 oy, oz, ox = (dy + 1) * 16, (dz + 1) * 16, (dx + 1) * 16
                 state = states.get(pos)
-                if state is not None:
+                if pos in seals:
+                    solid[oy : oy + 16, oz : oz + 16, ox : ox + 16] = True
+                elif state is not None:
                     if _is_opening_plug(state):
                         solid[oy : oy + 16, oz : oz + 16, ox : ox + 16] = True
                     else:
@@ -289,17 +295,17 @@ def _group_connected_cells(cells: set[Vec3]) -> list[tuple[Vec3, ...]]:
     return groups
 
 
-def _is_exterior_cell(pos: Vec3, origin: Vec3, exterior_air: np.ndarray) -> bool:
-    sy, sz, sx = exterior_air.shape
+def _is_air_cell(pos: Vec3, origin: Vec3, mask: np.ndarray, *, outside_bounds: bool = True) -> bool:
+    sy, sz, sx = mask.shape
     gy, gz, gx = pos.y - origin.y, pos.z - origin.z, pos.x - origin.x
     if 0 <= gy < sy and 0 <= gz < sz and 0 <= gx < sx:
-        return bool(exterior_air[gy, gz, gx])
-    return True
+        return bool(mask[gy, gz, gx])
+    return outside_bounds
 
 
 def _detect_building_envelope_breaches(
     volume: Volume,
-    states: dict[Vec3, BlockState],
+    solids: set[Vec3],
     origin: Vec3,
     exterior_air: np.ndarray,
     building: NormalizedBuilding,
@@ -316,11 +322,11 @@ def _detect_building_envelope_breaches(
             for x in range(x_min + 1, x_max):
                 for z in range(z_min + 1, z_max):
                     pos = Vec3(x, y, z)
-                    if pos not in states:
+                    if pos not in solids:
                         intended_interior.add(pos)
 
     flooded_interior = {
-        pos for pos in intended_interior if _is_exterior_cell(pos, origin, exterior_air)
+        pos for pos in intended_interior if _is_air_cell(pos, origin, exterior_air)
     }
     if not flooded_interior:
         return []
@@ -333,14 +339,14 @@ def _detect_building_envelope_breaches(
             for x in range(x_min, x_max + 1):
                 for z in (z_min, z_max):
                     pos = Vec3(x, y, z)
-                    if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                    if pos in solids or not _is_air_cell(pos, origin, exterior_air):
                         continue
                     if any((pos + d) in flooded_interior for d in DIRECTIONS.values()):
                         breach_cells.add(pos)
             for z in range(z_min + 1, z_max):
                 for x in (x_min, x_max):
                     pos = Vec3(x, y, z)
-                    if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                    if pos in solids or not _is_air_cell(pos, origin, exterior_air):
                         continue
                     if any((pos + d) in flooded_interior for d in DIRECTIONS.values()):
                         breach_cells.add(pos)
@@ -348,29 +354,102 @@ def _detect_building_envelope_breaches(
     for x in range(x_min + 1, x_max):
         for z in range(z_min + 1, z_max):
             pos = Vec3(x, building.base_y, z)
-            if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+            if pos in solids or not _is_air_cell(pos, origin, exterior_air):
                 continue
             if (pos + Vec3(0, 1, 0)) in flooded_interior:
                 breach_cells.add(pos)
 
     # 2. 外壁・床面に穴がなく屋根/天井側から外気が侵入している場合は天井境界面の開口を報告する
-    if not breach_cells and building.stories:
+    if not breach_cells and building.stories and building.roof is not None:
         top_y = building.stories[-1].base_y + building.stories[-1].height
         for x in range(x_min + 1, x_max):
             for z in range(z_min + 1, z_max):
                 pos = Vec3(x, top_y, z)
-                if pos in states or not _is_exterior_cell(pos, origin, exterior_air):
+                if pos in solids or not _is_air_cell(pos, origin, exterior_air):
                     continue
                 if (pos + Vec3(0, -1, 0)) in flooded_interior:
                     breach_cells.add(pos)
 
-    if not breach_cells:
+    if not breach_cells and building.roof is not None:
         breach_cells = flooded_interior
 
     results: list[tuple[tuple[Vec3, ...], str | None]] = []
     for group in _group_connected_cells(breach_cells):
         sid = _infer_gap_source_id(volume, group[0]) or f"{building.source_id}.envelope"
         results.append((group, sid))
+    return results
+
+
+def _intentional_openings(
+    buildings: Sequence[NormalizedBuilding],
+    clearances: Sequence[ClearanceInput],
+    bounds: AABB,
+) -> set[Vec3]:
+    """気密の分類時にだけ塞ぐ宣言済み開口と屋根なし箱型建物の上面。"""
+    seals: set[Vec3] = set()
+    for entry in clearances:
+        opening = _normalize_clearance(entry)
+        if opening.kind not in ("opening", "arch_opening"):
+            continue
+        box = opening.bounds
+        seals.update(
+            Vec3(x, y, z)
+            for y in range(max(box.min.y, bounds.min.y), min(box.max.y, bounds.max.y) + 1)
+            for z in range(max(box.min.z, bounds.min.z), min(box.max.z, bounds.max.z) + 1)
+            for x in range(max(box.min.x, bounds.min.x), min(box.max.x, bounds.max.x) + 1)
+            if Vec3(x, y, z) not in opening.excluded_cells
+        )
+    for building in buildings:
+        if building.envelope == "box" and building.roof is None and building.stories:
+            x, z = building.origin
+            width, depth = building.size
+            top = building.stories[-1]
+            seals.update(
+                Vec3(i, top.base_y + top.height, j)
+                for i in range(x + 1, x + width - 1)
+                for j in range(z + 1, z + depth - 1)
+            )
+    return seals
+
+
+def _find_shape_breaches(
+    volume: Volume,
+    buildings: Sequence[NormalizedBuilding],
+    states: dict[Vec3, BlockState],
+    solids: set[Vec3],
+    bounds: AABB,
+    origin: Vec3,
+    exterior_air: np.ndarray,
+) -> list[tuple[tuple[Vec3, ...], str | None]]:
+    """実外皮の1セルの切れ目を仮閉鎖し、外気と復元した室内の両方に面する欠落を求める。"""
+    prefixes = tuple(f"{building.source_id}." for building in buildings if building.envelope == "none")
+    if not prefixes:
+        return []
+
+    owners = {
+        pos: next(prefix for prefix in prefixes if source_id.startswith(prefix))
+        for pos in states
+        if (source_id := volume.source_id_at(pos)) is not None and source_id.startswith(prefixes)
+    }
+    candidates = {
+        pos + axis
+        for pos, owner in owners.items()
+        for axis in _AXES
+        if owners.get(pos + axis * 2) == owner
+        and pos + axis not in solids
+        and _is_air_cell(pos + axis, origin, exterior_air)
+    }
+    if not candidates:
+        return []
+
+    _, _, outside, inside = _segment_air_spaces(bounds, solids | candidates)
+    results: list[tuple[tuple[Vec3, ...], str | None]] = []
+    for group in _group_connected_cells(candidates):
+        neighbors = {pos + delta for pos in group for delta in DIRECTIONS.values()}
+        if any(_is_air_cell(pos, origin, inside, outside_bounds=False) for pos in neighbors) and any(
+            _is_air_cell(pos, origin, outside) for pos in neighbors
+        ):
+            results.append((group, _infer_gap_source_id(volume, group[0])))
     return results
 
 
@@ -381,6 +460,7 @@ def detect_envelope_pinholes(
     cells: tuple[dict[Vec3, BlockState], dict[Vec3, BlockVisualShape]] | None = None,
     normalized_ir: NormalizedIR | None = None,
     stage: str | None = None,
+    clearances: Sequence[ClearanceInput] = (),
 ) -> list[ViolationItem]:
     """二段検査（一次: ``vis_face16`` 候補抽出、二次: 局所 ``16×16×16`` 精査）で ``ENVELOPE_GAP`` を検出する。
 
@@ -392,49 +472,56 @@ def detect_envelope_pinholes(
     else:
         states, shapes = cells
 
-    if not states:
-        return []
-
-    bounds = AABB.from_points(states.keys())
+    bounds = AABB.from_points(states)
     if bounds is None:
         return []
 
-    origin, _occupied, exterior_air, interior_air = _segment_air_spaces(bounds, set(states.keys()))
-    violations: list[ViolationItem] = []
-    idx = 0
-    reported_cells: set[Vec3] = set()
-
-    # IR 併用チェック: 外皮閉鎖が期待されるステージ（envelope_roof 以降）での外気侵入検出
-    check_ir_envelope = (
-        normalized_ir is not None
-        and bool(normalized_ir.buildings)
+    buildings = (
+        normalized_ir.buildings if normalized_ir is not None
         and (stage is None or STAGE_INDEX.get(stage, -1) >= STAGE_INDEX["envelope_roof"])
+        else ()
     )
-    if check_ir_envelope:
-        assert normalized_ir is not None
-        for building in normalized_ir.buildings:
-            for group_cells, source_id in _detect_building_envelope_breaches(
-                volume, states, origin, exterior_air, building
-            ):
-                idx += 1
-                reported_cells.update(group_cells)
-                group_bounds = AABB.from_points(group_cells)
-                assert group_bounds is not None
-                violations.append(
-                    ViolationItem(
-                        violation_id=f"envelope_gap_{idx}",
-                        badge=f"V{idx}",
-                        code="ENVELOPE_GAP",
-                        severity="error",
-                        source_id=source_id,
-                        bounds=group_bounds,
-                        cells=group_cells,
-                        message=(
-                            f"建物 {building.id} の外皮に意図しない開口（{len(group_cells)} セル）があり、"
-                            "外気が室内領域へ侵入しています。"
-                        ),
-                    )
-                )
+    seals = _intentional_openings(buildings, clearances, bounds)
+    solids = set(states) | seals
+    if seals:
+        bounds = AABB.from_points(solids)
+        assert bounds is not None
+    origin, _, exterior_air, interior_air = _segment_air_spaces(bounds, solids)
+    breaches = _find_shape_breaches(volume, buildings, states, solids, bounds, origin, exterior_air)
+    restored = {pos for group, _ in breaches for pos in group}
+    for building in buildings:
+        if building.envelope == "box":
+            box_breaches = _detect_building_envelope_breaches(volume, solids, origin, exterior_air, building)
+            breaches.extend(box_breaches)
+            if building.roof is None:
+                restored.update(pos for group, _ in box_breaches for pos in group)
+
+    if restored:
+        seals.update(restored)
+        solids.update(restored)
+        bounds = AABB.from_points(solids)
+        assert bounds is not None
+        origin, _, exterior_air, interior_air = _segment_air_spaces(bounds, solids)
+
+    violations: list[ViolationItem] = []
+    reported_cells: set[Vec3] = set()
+    for idx, (group_cells, source_id) in enumerate(breaches, start=1):
+        reported_cells.update(group_cells)
+        group_bounds = AABB.from_points(group_cells)
+        assert group_bounds is not None
+        violations.append(
+            ViolationItem(
+                violation_id=f"envelope_gap_{idx}",
+                badge=f"V{idx}",
+                code="ENVELOPE_GAP",
+                severity="error",
+                source_id=source_id,
+                bounds=group_bounds,
+                cells=group_cells,
+                message=f"外皮の欠落（{len(group_cells)} セル）から外気が室内に侵入しています。",
+            )
+        )
+    idx = len(violations)
 
     if not bool(interior_air.any()):
         return violations
@@ -445,7 +532,7 @@ def detect_envelope_pinholes(
     # 一次判定 A: 非空気の部分ブロック（6面 256bit 未満）で室内空気・外気の双方に近接する候補
     for pos in sorted(states.keys(), key=lambda p: (p.y, p.z, p.x)):
         state = states[pos]
-        if _is_opening_plug(state):
+        if pos in seals or _is_opening_plug(state):
             continue
         if _is_full_cube(shapes[pos]):
             continue
@@ -478,7 +565,7 @@ def detect_envelope_pinholes(
             b_pos = p + d2
             a_state = states.get(a_pos)
             b_state = states.get(b_pos)
-            if a_state is None or b_state is None:
+            if a_state is None or b_state is None or a_pos in seals or b_pos in seals:
                 continue
             if _is_opening_plug(a_state) or _is_opening_plug(b_state):
                 continue
@@ -503,7 +590,7 @@ def detect_envelope_pinholes(
             continue
         if cand.kind == "partial_block":
             is_gap = _verify_partial_block_subvoxel(
-                cand.pos, origin, exterior_air, interior_air, states, shapes
+                cand.pos, origin, exterior_air, interior_air, states, shapes, seals
             )
             if not is_gap:
                 continue

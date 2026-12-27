@@ -296,6 +296,14 @@ def _resolve_anchor_nodes(
     return ()
 
 
+def first_traversal_entry(normalized_ir: NormalizedIR) -> Vec3 | None:
+    """動線検証の起点に使える最初の玄関を返す。"""
+    return next((
+        anchor for building in normalized_ir.buildings
+        if (anchor := building.traversal_entry_anchor) is not None
+    ), None)
+
+
 def story_targets(
     volume: Volume,
     normalized_ir: NormalizedIR | None,
@@ -307,6 +315,8 @@ def story_targets(
     cache = _PhysicalShapeCache(physical_shapes)
     targets: list[Vec3] = []
     for b in normalized_ir.buildings:
+        if b.traversal_entry_anchor is None:
+            continue
         ox, oz = b.origin
         w, d = b.size
         cx = ox + w // 2
@@ -323,9 +333,10 @@ def story_targets(
                         if dist < best_dist:
                             best_dist = dist
                             chosen = Vec3(x, story.base_y + 1, z)
-            if chosen is None:
+            if chosen is None and b.envelope == "box":
                 chosen = Vec3(cx, story.base_y + 1, cz)
-            targets.append(chosen)
+            if chosen is not None:
+                targets.append(chosen)
     return targets
 
 
@@ -341,8 +352,8 @@ def analyze_traversal(
 ) -> TraversalAnalysis:
     """玄関から各目標への到達性を返す。planned_entry は扉設置前の玄関上下 2 セルだけを仮開口する。"""
     resolved_anchor = entry_anchor
-    if resolved_anchor is None and normalized_ir is not None and normalized_ir.buildings:
-        resolved_anchor = normalized_ir.buildings[0].entry_anchor
+    if resolved_anchor is None and normalized_ir is not None:
+        resolved_anchor = first_traversal_entry(normalized_ir)
 
     if resolved_anchor is None:
         return TraversalAnalysis(
