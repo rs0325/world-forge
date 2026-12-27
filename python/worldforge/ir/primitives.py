@@ -2018,7 +2018,7 @@ def generate_depth_relief(
 
     insets は壁面に近い段から順に、左右・上下それぞれの端から縮めるセル数を指定する。
     段数は abs(depth) と一致させる。省略すると stepped に従って段形状を決める。
-    bevel は上下縁を階段で面取りし、auto_connect は配置セルの接続状態を解決する。
+    bevel は露出した上下縁を階段で面取りし、auto_connect は配置セルの接続状態を解決する。
     auto_backing は彫込みの周囲と、張り出しの面取りの背後にフルブロックを補う。
     """
     if width < 1:
@@ -2053,9 +2053,12 @@ def generate_depth_relief(
     stairs: dict[tuple[str, str], BlockState] = {}
     if bevel:
         stair = BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
+        left, right = _CCW[normal], _CW[normal]
+        if depth < 0:
+            left, right = right, left
         stairs = {
             (face, half): _straight_stair(stair, face, half)
-            for face in (_OPPOSITE[normal], _CW[normal], _CCW[normal])
+            for face in (_OPPOSITE[normal], left, right)
             for half in ("bottom", "top")
         }
 
@@ -2067,22 +2070,26 @@ def generate_depth_relief(
         w = layer + 1 if depth > 0 else -layer
         u_min, u_max = inset_u, width - inset_u - 1
         v_min, v_max = inset_v, height - inset_v - 1
+        front_insets = insets[layer + 1] if depth > 0 and layer + 1 < len(insets) else None
         for v in range(v_min, v_max + 1):
             for u in range(u_min, u_max + 1):
-                cell = state if depth > 0 else None
-                if bevel and v_min < v_max and v in (v_min, v_max):
-                    half = "bottom" if (v == v_max) == (depth > 0) else "top"
-                    face = _OPPOSITE[normal]
-                    if u_max - u_min >= 2:
-                        # 角では同じ段の内側に向けて、隣の階段と接続する。
-                        if u == u_min:
-                            face = _CCW[normal]
-                        elif u == u_max:
-                            face = _CW[normal]
-                    cell = stairs[face, half]
-                    if auto_backing and w == 1:
-                        backing_local.add((u, v, 0))
-                layers[u, v, w] = cell
+                layers[u, v, w] = state if depth > 0 else None
+                if not bevel or v_min == v_max or v not in (v_min, v_max):
+                    continue
+                if front_insets is not None:
+                    front_u, front_v = front_insets
+                    if front_u <= u < width - front_u and front_v <= v < height - front_v:
+                        continue
+                half = "bottom" if (v == v_max) == (depth > 0) else "top"
+                face = _OPPOSITE[normal]
+                if u_max - u_min >= 2:
+                    if u == u_min:
+                        face = left
+                    elif u == u_max:
+                        face = right
+                layers[u, v, w] = stairs[face, half]
+                if auto_backing and w == 1:
+                    backing_local.add((u, v, 0))
 
     order = sorted(layers, key=lambda c: (c[2], c[1], c[0])) if depth < 0 else layers
     for u, v, w in order:
