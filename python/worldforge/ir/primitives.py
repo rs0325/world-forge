@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.index import BlockIndex, default_block_index
@@ -1758,6 +1759,106 @@ def _resolve_slope_ratio(slope_ratio: tuple[int, int] | float | int) -> float:
     return ratio
 
 
+def _pitched_profile(
+    run: int,
+    slope_ratio: tuple[int, int] | float | int,
+    curve: str,
+    curve_strength: float,
+) -> list[tuple[int, int]]:
+    if run < 1:
+        raise WorldForgeError(f"斜面方向の列数は 1 以上が必要です: {run}")
+    if curve not in ("linear", "convex", "concave"):
+        raise WorldForgeError(f"curve は linear / convex / concave のいずれかが必要です: {curve!r}")
+    if not 0.0 <= curve_strength <= 0.8:
+        raise WorldForgeError(f"curve_strength は 0.0〜0.8 の範囲が必要です: {curve_strength}")
+
+    ratio = _resolve_slope_ratio(slope_ratio)
+    strength = {"linear": 0.0, "convex": curve_strength, "concave": -curve_strength}[curve]
+    heights = [2]
+    for r in range(1, run):
+        s = r / (run - 1)
+        rise = ratio * r * (1.0 + strength * (1.0 - s))
+        heights.append(2 + math.floor(2.0 * rise + 0.5))
+
+    # 始点だけは次の列との差で、以降は手前の列との差で表面形状を選ぶ。
+    return [
+        (height, height - heights[r - 1] if r else heights[min(1, run - 1)] - height)
+        for r, height in enumerate(heights)
+    ]
+
+
+def _straight_stair(state: BlockState, facing: str, half: str = "bottom") -> BlockState:
+    return state.with_property("facing", facing).with_property("half", half).with_property("shape", "straight")
+
+
+def _place_pitched_surface(
+    volume: Volume,
+    columns: Mapping[Vec3, tuple[int, int, str]],
+    faces: tuple[str, ...],
+    *,
+    block: BlockState | str,
+    stair_block: BlockState | str | None,
+    slab_block: BlockState | str | None,
+    backing: bool,
+    backing_block: BlockState | str | None,
+    base_y: int | None,
+    auto_connect: bool,
+    source_id: str,
+) -> tuple[Vec3, ...]:
+    full = _to_block_state(block)
+    back = _to_block_state(backing_block) if backing_block is not None else full
+    stair = (
+        _to_block_state(stair_block)
+        if stair_block is not None
+        else BlockState.of(_derive_variant_id(full.id, "stairs", "minecraft:spruce_stairs"))
+    )
+    slab = (
+        _to_block_state(slab_block)
+        if slab_block is not None
+        else BlockState.of(_derive_variant_id(full.id, "slab", "minecraft:spruce_slab"))
+    ).with_property("type", "bottom")
+    stairs = {face: _straight_stair(stair, _OPPOSITE[face]) for face in faces}
+    offsets = tuple(DIRECTIONS[face] for face in faces)
+
+    surface: dict[Vec3, BlockState] = {}
+    supports: set[Vec3] = set()
+    for column, (height, delta, face) in columns.items():
+        top_y = column.y + (height - 1) // 2
+        top = Vec3(column.x, top_y, column.z)
+        state = slab if height % 2 else stairs[face] if delta >= 2 else full
+        surface[top] = state
+
+        bottom_y = top_y
+        if backing:
+            for offset in offsets:
+                neighbor = columns.get(column + offset)
+                if neighbor is None:
+                    continue
+                neighbor_y = column.y + (neighbor[0] - 1) // 2
+                if neighbor_y == top_y and state != full and top_y > column.y:
+                    neighbor_y -= 1
+                bottom_y = min(bottom_y, neighbor_y)
+        if base_y is not None:
+            bottom_y = min(bottom_y, base_y)
+        supports.update(Vec3(column.x, y, column.z) for y in range(bottom_y, top_y))
+
+    placed_cells = tuple(sorted(surface.keys() | supports, key=lambda p: (p.y, p.z, p.x)))
+    for pos in placed_cells:
+        if pos in surface:
+            state = surface[pos]
+        else:
+            # 登り向きの階段は正面が支持セルに接するため、その面を欠く出隅にはならない。
+            hidden = all(
+                pos + offset in supports or surface.get(pos + offset) in (full, stairs[face])
+                for face, offset in zip(faces, offsets, strict=True)
+            )
+            state = back if backing and hidden else full
+        volume.set(pos, state, source_id=source_id)
+    if auto_connect:
+        AutoStateLinker().apply(volume, target_positions=placed_cells)
+    return placed_cells
+
+
 def generate_pitched_plane(
     volume: Volume,
     origin: Vec3,
@@ -1773,116 +1874,100 @@ def generate_pitched_plane(
     slab_block: BlockState | str | None = None,
     backing: bool = True,
     backing_block: BlockState | str | None = None,
+    fill_under: bool = False,
+    base_y: int | None = None,
     source_id: str = "primitive.pitched_plane",
 ) -> PrimitiveResult:
-    """任意勾配比（``1:3``〜``3:1``）および曲線勾配（直線・むくり・反り）の斜面を生成する。
+    """軒先の左端から登る斜面を、半ブロック精度で volume に配置する。
 
-    ``facing`` は斜面が下りて向いている方位（軒先法線）とし、登り方向は ``_OPPOSITE[facing]``、
-    幅方向は ``_CW[facing]`` へ展開する。階段・スラブ・フルブロックを勾配段差に応じて選択し、
-    ``backing=True`` で対角ピンホールゼロの背面気密裏打ちを自動配置する。
+    facing は下り方向、幅はその時計回り方向。backing は段差間を塞ぎ、
+    backing_block は下り方向の隣接セルに隠れる支持部だけに用いる。
+    fill_under=True なら下面をワールド座標の base_y（省略時は origin.y）まで充填する。
+    戻り値の end_pos は幅方向の始点側にある最終列の表面セル。
     """
     if width < 1:
         raise WorldForgeError(f"width は 1 以上が必要です: {width}")
-    if run < 1:
-        raise WorldForgeError(f"run は 1 以上が必要です: {run}")
     if facing not in HORIZONTAL:
         raise WorldForgeError(f"facing は north/south/east/west のいずれかが必要です: {facing!r}")
-    if curve not in ("linear", "convex", "concave"):
-        raise WorldForgeError(f"curve は linear / convex / concave のいずれかが必要です: {curve!r}")
-    if curve_strength < 0.0 or curve_strength > 0.8:
-        raise WorldForgeError(f"curve_strength は 0.0〜0.8 の範囲が必要です: {curve_strength}")
+    if fill_under and base_y is not None and base_y > origin.y:
+        raise WorldForgeError(f"base_y は origin.y 以下が必要です: {base_y}")
 
-    ratio = _resolve_slope_ratio(slope_ratio)
-    full_state = _to_block_state(block)
-    back_full_state = _to_block_state(backing_block) if backing_block is not None else full_state
-    base_stair = (
-        _to_block_state(stair_block)
-        if stair_block is not None
-        else BlockState.of(_derive_variant_id(full_state.id, "stairs", "minecraft:spruce_stairs"))
+    profile = _pitched_profile(run, slope_ratio, curve, curve_strength)
+    up = DIRECTIONS[_OPPOSITE[facing]]
+    lateral = DIRECTIONS[_CW[facing]]
+    columns = {
+        origin + up * r + lateral * u: (height, delta, facing)
+        for r, (height, delta) in enumerate(profile)
+        for u in range(width)
+    }
+    placed_cells = _place_pitched_surface(
+        volume, columns, (facing,),
+        block=block, stair_block=stair_block, slab_block=slab_block,
+        backing=backing, backing_block=backing_block,
+        base_y=(origin.y if base_y is None else base_y) if fill_under else None,
+        auto_connect=False, source_id=source_id,
     )
-    base_slab = (
-        _to_block_state(slab_block)
-        if slab_block is not None
-        else BlockState.of(_derive_variant_id(full_state.id, "slab", "minecraft:spruce_slab"))
-    )
+    end_pos = origin + up * (run - 1) + Vec3(0, (profile[-1][0] - 1) // 2, 0)
+    return PrimitiveResult(source_id=source_id, placed_cells=placed_cells, carved_cells=(), end_pos=end_pos)
 
-    up_dir = _OPPOSITE[facing]
-    up_vec = DIRECTIONS[up_dir]
-    lat_vec = DIRECTIONS[_CW[facing]]
 
-    stair_up = base_stair.with_property("facing", up_dir).with_property("half", "bottom").with_property("shape", "straight")
-    stair_back = base_stair.with_property("facing", facing).with_property("half", "top").with_property("shape", "straight")
-    slab_bottom = base_slab.with_property("type", "bottom")
+def generate_pitched_join(
+    volume: Volume,
+    origin: Vec3,
+    run: int,
+    cross_run: int,
+    *,
+    facing: str = "south",
+    cross_facing: str = "east",
+    join_type: Literal["hip", "valley"] = "hip",
+    slope_ratio: tuple[int, int] | float | int = (1, 1),
+    curve: str = "linear",
+    curve_strength: float = 0.35,
+    block: BlockState | str = "minecraft:spruce_planks",
+    stair_block: BlockState | str | None = None,
+    slab_block: BlockState | str | None = None,
+    backing: bool = True,
+    backing_block: BlockState | str | None = None,
+    auto_connect: bool = True,
+    source_id: str = "primitive.pitched_join",
+) -> PrimitiveResult:
+    """共通の軒先 origin から直交する二方向に登る矩形の接合斜面を配置する。
 
-    # 半ブロック単位 (0.5 マス) の単調非減少表面高さを算出 (half_y=2 が y=0 フル/階段上面)
-    half_heights: list[int] = []
-    if run == 1:
-        half_heights = [2]
-    else:
-        total_rise = ratio * (run - 1)
-        prev_h = 2
-        for k in range(run):
-            s = k / (run - 1)
-            if curve == "linear":
-                f_val = s
-            elif curve == "convex":
-                f_val = s + curve_strength * s * (1.0 - s)
+    run と cross_run はそれぞれ facing と cross_facing の逆方向への列数。
+    hip は二斜面の低い方、valley は高い方の高さを採用する。
+    backing は段差間を塞ぎ、auto_connect は配置したセルに階段接続を適用する。
+    """
+    if facing not in HORIZONTAL or cross_facing not in (_CW[facing], _CCW[facing]):
+        raise WorldForgeError("facing と cross_facing には直交する水平方位が必要です")
+    if join_type not in ("hip", "valley"):
+        raise WorldForgeError(f"join_type は hip / valley のいずれかが必要です: {join_type!r}")
+
+    profile = _pitched_profile(run, slope_ratio, curve, curve_strength)
+    cross_profile = _pitched_profile(cross_run, slope_ratio, curve, curve_strength)
+    up = DIRECTIONS[_OPPOSITE[facing]]
+    cross_up = DIRECTIONS[_OPPOSITE[cross_facing]]
+    choose = min if join_type == "hip" else max
+    columns: dict[Vec3, tuple[int, int, str]] = {}
+    for r, (height, delta) in enumerate(profile):
+        for u, (cross_height, cross_delta) in enumerate(cross_profile):
+            column = origin + up * r + cross_up * u
+            # 稜線末端では、登り方向に接続相手が残る方へ階段を向ける。
+            cross_at_hip_end = (
+                join_type == "hip" and height == cross_height
+                and 0 < r == run - 1 and u < cross_run - 1
+            )
+            if choose(height, cross_height) == height and not cross_at_hip_end:
+                columns[column] = (height, delta, facing)
             else:
-                f_val = s - curve_strength * s * (1.0 - s)
-            h_val = 2 + int(math.floor(f_val * total_rise * 2.0 + 0.5))
-            if k == 0:
-                h_val = 2
-            else:
-                h_val = max(prev_h, h_val)
-            half_heights.append(h_val)
-            prev_h = h_val
+                columns[column] = (cross_height, cross_delta, cross_facing)
 
-    placed_map: dict[Vec3, BlockState] = {}
-    for k in range(run):
-        h_curr = half_heights[k]
-        y_surf = (h_curr - 1) // 2
-        is_half = (h_curr % 2) == 1
-        delta = (h_curr - half_heights[k - 1]) if k > 0 else 2
-
-        if is_half:
-            surf_state = slab_bottom
-        elif delta >= 1:
-            surf_state = stair_up
-        else:
-            surf_state = full_state
-
-        # 背面裏打ち範囲の決定（k > 0 で前段との段差・部分ブロック底面を完全に気密接続）
-        back_cells: list[tuple[int, BlockState]] = []
-        if backing and k > 0:
-            h_prev = half_heights[k - 1]
-            y_prev = (h_prev - 1) // 2
-            prev_is_half = (h_prev % 2) == 1
-            if y_surf > y_prev:
-                if y_surf == y_prev + 1 and surf_state == stair_up and not prev_is_half:
-                    back_cells.append((y_surf - 1, stair_back))
-                else:
-                    for yy in range(y_prev, y_surf):
-                        back_cells.append((yy, back_full_state))
-            elif y_surf == y_prev and y_surf > 0 and (is_half or surf_state == stair_up):
-                back_cells.append((y_surf - 1, back_full_state))
-
-        for u in range(width):
-            base_xz = origin + (lat_vec * u) + (up_vec * k)
-            for yy, b_state in back_cells:
-                placed_map[Vec3(base_xz.x, origin.y + yy, base_xz.z)] = b_state
-            placed_map[Vec3(base_xz.x, origin.y + y_surf, base_xz.z)] = surf_state
-
-    placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
-    for pos in placed_cells:
-        volume.set(pos, placed_map[pos], source_id=source_id)
-
-    end_pos = origin + (up_vec * (run - 1)) + Vec3(0, (half_heights[-1] - 1) // 2, 0)
-    return PrimitiveResult(
-        source_id=source_id,
-        placed_cells=placed_cells,
-        carved_cells=(),
-        end_pos=end_pos,
+    placed_cells = _place_pitched_surface(
+        volume, columns, (facing, cross_facing),
+        block=block, stair_block=stair_block, slab_block=slab_block,
+        backing=backing, backing_block=backing_block, base_y=None,
+        auto_connect=auto_connect, source_id=source_id,
     )
+    return PrimitiveResult(source_id=source_id, placed_cells=placed_cells, carved_cells=())
 
 
 def _is_full_opaque_cell(volume: Volume, pos: Vec3) -> bool:
@@ -1914,14 +1999,17 @@ def generate_depth_relief(
     stepped: bool = True,
     auto_backing: bool = True,
     backing_block: BlockState | str | None = None,
+    insets: Sequence[tuple[int, int]] | None = None,
+    edge_profile: Literal["square", "bevel"] = "square",
+    auto_connect: bool = True,
     source_id: str = "primitive.depth_relief",
 ) -> PrimitiveResult:
-    """壁面指定領域に対する多段張り出し（``depth > 0``）および壁内彫込み（``depth < 0``）を生成する。
+    """壁の左下の origin を基準に、正の depth で張り出し、負の depth で彫り込む。
 
-    ``origin`` は対象領域の左端底面（壁面局所座標 ``u=0, v=0, w=0``）とし、
-    ``w = normal``, ``v = +Y``, ``u = v × w`` で展開する。
-    彫込み時に ``auto_backing=True`` を指定すると、彫込み空間の背面・側面・上下の空きセルを
-    自動裏打ちして外皮気密（``ENVELOPE_GAP == 0``）を保持する。
+    insets は壁面に近い段から順に、左右・上下それぞれの端から縮めるセル数を指定する。
+    段数は abs(depth) と一致させる。省略すると stepped に従って段形状を決める。
+    bevel は上下縁を階段で面取りし、auto_connect は配置セルの接続状態を解決する。
+    auto_backing は彫込みの周囲と、張り出しの面取りの背後にフルブロックを補う。
     """
     if width < 1:
         raise WorldForgeError(f"width は 1 以上が必要です: {width}")
@@ -1931,6 +2019,16 @@ def generate_depth_relief(
         raise WorldForgeError("depth は 0 以外（正=張り出し / 負=彫込み）が必要です")
     if normal not in HORIZONTAL:
         raise WorldForgeError(f"normal は north/south/east/west のいずれかが必要です: {normal!r}")
+    if edge_profile not in ("square", "bevel"):
+        raise WorldForgeError(f"edge_profile は square / bevel のいずれかが必要です: {edge_profile!r}")
+
+    max_u, max_v = (width - 1) // 2, (height - 1) // 2
+    if insets is None:
+        insets = [
+            (min(layer, max_u), min(layer, max_v)) for layer in range(abs(depth))
+        ] if stepped else [(0, 0)] * abs(depth)
+    elif len(insets) != abs(depth) or any(not (0 <= u <= max_u and 0 <= v <= max_v) for u, v in insets):
+        raise WorldForgeError("insets は深さ段ごとに領域が残る横・縦縮小量を指定してください")
 
     state = _to_block_state(block)
     back_state = _to_block_state(backing_block) if backing_block is not None else state
@@ -1939,66 +2037,72 @@ def generate_depth_relief(
     u_axis = _cross(v_axis, w_axis)
 
     def _to_world(u: int, v: int, w: int) -> Vec3:
-        return origin + (u_axis * u) + (v_axis * v) + (w_axis * w)
+        return origin + u_axis * u + v_axis * v + w_axis * w
+
+    bevel = edge_profile == "bevel"
+    stairs: dict[tuple[str, str], BlockState] = {}
+    if bevel:
+        stair = BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
+        stairs = {
+            (face, half): _straight_stair(stair, face, half)
+            for face in (_OPPOSITE[normal], _CW[normal], _CCW[normal])
+            for half in ("bottom", "top")
+        }
 
     placed: list[Vec3] = []
     carved: list[Vec3] = []
+    backing_local: set[tuple[int, int, int]] = set()
+    layers: dict[tuple[int, int, int], BlockState | None] = {}
+    for layer, (inset_u, inset_v) in enumerate(insets):
+        w = layer + 1 if depth > 0 else -layer
+        u_min, u_max = inset_u, width - inset_u - 1
+        v_min, v_max = inset_v, height - inset_v - 1
+        for v in range(v_min, v_max + 1):
+            for u in range(u_min, u_max + 1):
+                cell = state if depth > 0 else None
+                if bevel and v_min < v_max and v in (v_min, v_max):
+                    half = "bottom" if (v == v_max) == (depth > 0) else "top"
+                    face = _OPPOSITE[normal]
+                    if u_max - u_min >= 2:
+                        # 角では同じ段の内側に向けて、隣の階段と接続する。
+                        if u == u_min:
+                            face = _CCW[normal]
+                        elif u == u_max:
+                            face = _CW[normal]
+                    cell = stairs[face, half]
+                    if auto_backing and w == 1:
+                        backing_local.add((u, v, 0))
+                layers[u, v, w] = cell
 
-    if depth > 0:
-        for layer in range(1, depth + 1):
-            inset = (layer - 1) if stepped else 0
-            inset_u = min(inset, (width - 1) // 2)
-            inset_v = min(inset, (height - 1) // 2)
-            for v in range(inset_v, height - inset_v):
-                for u in range(inset_u, width - inset_u):
-                    pos = _to_world(u, v, layer)
-                    volume.set(pos, state, source_id=source_id)
-                    placed.append(pos)
-        return PrimitiveResult(
-            source_id=source_id,
-            placed_cells=tuple(placed),
-            carved_cells=(),
-        )
-
-    # depth < 0: 壁内彫込み + 任意自動背面裏打ち
-    abs_d = -depth
-    carved_local: set[tuple[int, int, int]] = set()
-    for layer in range(abs_d):
-        w = -layer
-        inset = layer if stepped else 0
-        inset_u = min(inset, (width - 1) // 2)
-        inset_v = min(inset, (height - 1) // 2)
-        for v in range(inset_v, height - inset_v):
-            for u in range(inset_u, width - inset_u):
-                carved_local.add((u, v, w))
-
-    for u, v, w in sorted(carved_local, key=lambda c: (c[2], c[1], c[0])):
+    order = sorted(layers, key=lambda c: (c[2], c[1], c[0])) if depth < 0 else layers
+    for u, v, w in order:
         pos = _to_world(u, v, w)
-        volume.set(pos, _AIR, source_id=source_id)
-        carved.append(pos)
+        cell = layers[u, v, w]
+        if cell is None:
+            volume.set(pos, _AIR, source_id=source_id)
+            carved.append(pos)
+        else:
+            volume.set(pos, cell, source_id=source_id)
+            placed.append(pos)
 
-    if auto_backing:
-        backing_local: set[tuple[int, int, int]] = set()
-        for u, v, w in carved_local:
+    if auto_backing and depth < 0:
+        for u, v, w in layers:
             for du in (-1, 0, 1):
                 for dv in (-1, 0, 1):
                     for dw in (-1, 0):
-                        if du == 0 and dv == 0 and dw == 0:
-                            continue
-                        nu, nv, nw = u + du, v + dv, w + dw
-                        if nw <= 0 and (nu, nv, nw) not in carved_local:
-                            backing_local.add((nu, nv, nw))
-        for u, v, w in sorted(backing_local, key=lambda c: (c[2], c[1], c[0])):
-            pos = _to_world(u, v, w)
-            if not _is_full_opaque_cell(volume, pos):
-                volume.set(pos, back_state, source_id=source_id)
-                placed.append(pos)
+                        neighbor = (u + du, v + dv, w + dw)
+                        if neighbor not in layers:
+                            backing_local.add(neighbor)
 
-    return PrimitiveResult(
-        source_id=source_id,
-        placed_cells=tuple(placed),
-        carved_cells=tuple(carved),
-    )
+    for u, v, w in sorted(backing_local, key=lambda c: (c[2], c[1], c[0])):
+        pos = _to_world(u, v, w)
+        if not _is_full_opaque_cell(volume, pos):
+            volume.set(pos, back_state, source_id=source_id)
+            placed.append(pos)
+
+    if bevel and auto_connect:
+        AutoStateLinker().apply(volume, target_positions=placed)
+    return PrimitiveResult(source_id=source_id, placed_cells=tuple(placed), carved_cells=tuple(carved))
 
 
 _SECTION_ROTATION_TRANSFORMS: dict[str, Transform] = {
