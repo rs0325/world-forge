@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
+
+from jsonschema import Draft202012Validator, validators
 
 from worldforge.ir.palette_resolver import PaletteIntent
 from worldforge.model.block import BlockState
@@ -36,15 +39,13 @@ STAGES: tuple[str, ...] = (
 )
 STAGE_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(STAGES)}
 
-DEFAULT_CATALOG_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "parts" / "cottage_core.json"
-)
-LARGE_BUILDING_CATALOG_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "parts" / "large_building.json"
-)
-COMPOUND_ROOF_CATALOG_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "parts" / "compound_roof_parts.json"
-)
+_IR_PATH = Path(__file__).resolve().parent
+_PACKAGED_DATA = _IR_PATH / "data"
+_DATA_PATH = _PACKAGED_DATA if _PACKAGED_DATA.is_dir() else _IR_PATH.parents[2] / "data"
+DEFAULT_CATALOG_PATH = _DATA_PATH / "parts" / "cottage_core.json"
+LARGE_BUILDING_CATALOG_PATH = _DATA_PATH / "parts" / "large_building.json"
+COMPOUND_ROOF_CATALOG_PATH = _DATA_PATH / "parts" / "compound_roof_parts.json"
+BASIC_SHAPES_CATALOG_PATH = _DATA_PATH / "parts" / "basic_shapes.json"
 
 
 @lru_cache(maxsize=8)
@@ -63,7 +64,7 @@ def _load_merged_default_catalog() -> dict[str, Any]:
         "styles": dict(base.get("styles", {})),
         "parts": dict(base.get("parts", {})),
     }
-    for extra_path in (LARGE_BUILDING_CATALOG_PATH, COMPOUND_ROOF_CATALOG_PATH):
+    for extra_path in (LARGE_BUILDING_CATALOG_PATH, COMPOUND_ROOF_CATALOG_PATH, BASIC_SHAPES_CATALOG_PATH):
         resolved_extra = extra_path.resolve()
         if resolved_extra.exists():
             extra = _load_catalog_cached(str(resolved_extra))
@@ -78,12 +79,145 @@ def load_parts_catalog(path: Path | str | None = None) -> dict[str, Any]:
     """実行可能パラメトリック建築部品カタログを読み込む。
 
     ``path`` 省略時は ``cottage_core.json``・``large_building.json``・
-    ``compound_roof_parts.json`` を後方互換を保って統合ロードする。
+    ``compound_roof_parts.json``・``basic_shapes.json`` を統合ロードする。
     """
     if path is None:
         return _load_merged_default_catalog()
     resolved = Path(path).resolve()
     return _load_catalog_cached(str(resolved))
+
+
+def basic_shape_spec(part_type: str) -> Mapping[str, Any] | None:
+    """基本形状のカタログ定義を返す。"""
+    if not part_type.startswith("shape."):
+        return None
+    return _load_catalog_cached(str(BASIC_SHAPES_CATALOG_PATH))["parts"].get(part_type)
+
+
+def validate_basic_shape_coordinates(fields: Mapping[str, Any], source_id: str) -> None:
+    """基本形状の配置座標を整数変換前に検証する。u と v の None は省略を表す。"""
+    def is_integer(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    for key in ("u", "v", "w"):
+        if key in fields and not (key != "w" and fields[key] is None) and not is_integer(fields[key]):
+            raise WorldForgeError(f"{source_id} の {key} は整数が必要です")
+    if "position" in fields:
+        position = fields["position"]
+        if isinstance(position, Vec3):
+            position = tuple(position)
+        if (
+            not isinstance(position, (list, tuple))
+            or len(position) != 3
+            or not all(is_integer(value) for value in position)
+        ):
+            raise WorldForgeError(f"{source_id} の position は整数3要素が必要です")
+
+
+_SHAPE_VALIDATOR = validators.extend(
+    Draft202012Validator,
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine_many({
+        "integer": lambda _checker, value: type(value) is int,
+        "number": lambda _checker, value: type(value) is int or (
+            type(value) is float and math.isfinite(value)
+        ),
+    }),
+)
+
+
+@lru_cache(maxsize=8)
+def _shape_props_validator(name: str) -> Draft202012Validator:
+    path = (
+        _PACKAGED_DATA / "authoring_ir.schema.json" if _PACKAGED_DATA.is_dir()
+        else _DATA_PATH / "schemas" / "authoring_ir.schema.json"
+    )
+    defs = json.loads(path.read_text(encoding="utf-8"))["$defs"]
+    return _SHAPE_VALIDATOR({"$defs": defs, "$ref": f"#/$defs/{name}"})
+
+
+def basic_shape_args(
+    part_type: str, props: Any, size: tuple[int, int] | None, host: str, source_id: str,
+) -> dict[str, Any]:
+    """基本形状の props と size を検証し、生成用の寸法・方向を補完する。"""
+    spec = basic_shape_spec(part_type)
+    assert spec is not None
+
+    def fail(field: str, reason: str) -> NoReturn:
+        raise WorldForgeError(f"{source_id} ({part_type}) の {field}: {reason}")
+
+    error = next(_shape_props_validator(spec["propsSchema"]).iter_errors(props), None)
+    if error is not None:
+        field = ".".join(map(str, error.absolute_path))
+        fail(f"props.{field}" if field else "props", error.message)
+    if size is not None and (len(size) != 2 or any(type(v) is not int or v < 1 for v in size)):
+        fail("size", "正の整数2要素が必要です")
+
+    args = dict(props)
+    width, height = size if size is not None else spec["defaultSize"]
+    kind = spec["generator"]
+    normal = host if host in ("north", "south", "east", "west") else "south"
+    if kind == "arch":
+        args.setdefault("span", width)
+        args.setdefault("height", height)
+        args.setdefault("normal", normal)
+        if args["span"] < 3 or args["height"] < 2:
+            fail("span / height", "span は3以上、height は2以上が必要です")
+        if args.get("spring_height", 0) >= args["height"]:
+            fail("spring_height", "height 未満が必要です")
+    elif kind == "cylinder_wall":
+        args.setdefault("height", height)
+        for opening in args.get("openings", ()):
+            if not opening["y_start"] <= opening["y_end"] < args["height"]:
+                fail("openings", "0 <= y_start <= y_end < height が必要です")
+    elif kind == "disc_floor":
+        if args.get("inner_hole_radius", 0) >= args["radius"]:
+            fail("inner_hole_radius", "radius 未満が必要です")
+    elif kind in ("pitched_plane", "pitched_join"):
+        args.setdefault("facing", normal)
+        if kind == "pitched_plane":
+            args.setdefault("width", width)
+            args.setdefault("run", height)
+        else:
+            args.setdefault("run", width)
+            args.setdefault("cross_run", height)
+            axis = ("north", "south")
+            args.setdefault("cross_facing", "east" if args["facing"] in axis else "north")
+            if (args["facing"] in axis) == (args["cross_facing"] in axis):
+                fail("cross_facing", "facing と直交する方向が必要です")
+        ratio = args.get("slope_ratio")
+        if isinstance(ratio, list):
+            rise, run = ratio
+            if rise * 3 < run or rise > run * 3:
+                fail("slope_ratio", "1:3 から 3:1 の範囲が必要です")
+    elif kind == "depth_relief":
+        args.setdefault("width", width)
+        args.setdefault("height", height)
+        args.setdefault("depth", 1)
+        args.setdefault("normal", normal)
+        insets = args.get("insets")
+        if insets is not None and (
+            len(insets) != abs(args["depth"])
+            or any(2 * u >= args["width"] or 2 * v >= args["height"] for u, v in insets)
+        ):
+            fail("insets", "段数は abs(depth) と一致し、各段に幅と高さが必要です")
+    elif kind == "profile_extrusion":
+        points = args["path"]
+        if args.get("closedLoop") and points[-1] != points[0]:
+            points = [*points, points[0]]
+        if any(a[1] != b[1] or (a[0] != b[0]) == (a[2] != b[2]) for a, b in zip(points, points[1:])):
+            fail("path", "各区間は長さが正で、水平な X 軸または Z 軸に沿う必要があります")
+        section = [(cell["s"], cell["v"]) for cell in args["section"]]
+        if len(set(section)) != len(section):
+            fail("section", "断面の座標が重複しています")
+
+    states = [(key, value) for key, value in args.items() if key == "block" or key.endswith("_block")]
+    states.extend(("section.block", cell["block"]) for cell in args.get("section", ()) if "block" in cell)
+    for field, value in states:
+        try:
+            BlockState.parse(value)
+        except WorldForgeError as exc:
+            fail(field, str(exc))
+    return args
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +349,8 @@ class NormalizedPart:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedPart:
+        if basic_shape_spec(str(data["type"])) is not None:
+            validate_basic_shape_coordinates(data, str(data["sourceId"]))
         size_raw = data.get("size")
         size = (int(size_raw[0]), int(size_raw[1])) if size_raw is not None else None
         raw_min_d = data.get("minDensity", data.get("min_density"))

@@ -16,6 +16,7 @@ from worldforge.ir.schema import (
     RidgeStyle,
     RoofPitch,
     RoofProfile,
+    basic_shape_spec,
 )
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
@@ -300,6 +301,7 @@ def compile_roof_parts(
     for part in roof.parts:
         if stage_filter is not None and part.stage != stage_filter:
             continue
+        clearances.extend(part.clearances)
         c, n = _compile_roof_part(
             volume,
             building,
@@ -308,7 +310,7 @@ def compile_roof_parts(
             gable_hosts=gable_hosts,
             beam_y=beam_y,
             catalog=catalog,
-            existing_clearances=existing_clearances,
+            existing_clearances=(*existing_clearances, *clearances),
             locked_stairs_out=locked_stairs_out,
         )
         clearances.extend(c)
@@ -407,9 +409,9 @@ def _compile_roof_part(
         )
         clearances.extend(c)
         notices.extend(n)
-    elif part.host == "ceiling":
+    elif part.host == "ceiling" or (part.host == "floor" and basic_shape_spec(part.part_type)):
         frame = make_horizontal_frame(
-            "ceiling", building.facing, building.origin, building.size, beam_y
+            part.host, building.facing, building.origin, building.size, beam_y
         )
         span_u, span_v = (
             (building.size[0], building.size[1])

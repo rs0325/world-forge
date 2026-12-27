@@ -114,6 +114,7 @@ class PrimitiveResult:
     landing_cells: tuple[Vec3, ...] = ()
     end_pos: Vec3 | None = None
     notices: tuple[SectionContactNotice, ...] = ()
+    auto_axis_cells: frozenset[Vec3] = frozenset()
 
 
 def _to_block_state(block: BlockState | str) -> BlockState:
@@ -321,15 +322,12 @@ def _resolve_opening_offsets(
 
     if not selected and wall_offsets:
         # 幅が狭く格子点に乗らなかった場合は最も近い壁セルを選出
-        nearest = min(
-            wall_offsets,
-            key=lambda p: (
-                _wrap_angle_diff(math.degrees(math.atan2(p[1], p[0])) % 360.0, target_angle),
-                p[1],
-                p[0],
-            ),
-        )
-        selected.add(nearest)
+        distances = {
+            p: _wrap_angle_diff(math.degrees(math.atan2(p[1], p[0])) % 360.0, target_angle)
+            for p in wall_offsets
+        }
+        nearest = min(distances.values())
+        selected.update(p for p, distance in distances.items() if abs(distance - nearest) < 1e-6)
     return selected
 
 
@@ -1564,7 +1562,9 @@ def expand_large_building_part(
 # ---------------------------------------------------------------------------
 
 
-def _inward_direction(dx: int, dz: int, target_set: set[tuple[int, int]]) -> str | None:
+def _inward_direction(
+    dx: int, dz: int, target_set: set[tuple[int, int]], handedness: int,
+) -> str | None:
     """外周段差セル ``(dx, dz)`` から ``target_set`` へ 4近傍面接触する内向き方位を返す。"""
     candidates = []
     for name in HORIZONTAL:
@@ -1572,7 +1572,7 @@ def _inward_direction(dx: int, dz: int, target_set: set[tuple[int, int]]) -> str
         nx, nz = dx + delta.x, dz + delta.z
         if (nx, nz) in target_set:
             # 距離が等しいときは半径ベクトルとの外積で選び、90° 回転後も同じ側を優先する。
-            candidates.append((nx * nx + nz * nz, dx * delta.z - dz * delta.x, name))
+            candidates.append((nx * nx + nz * nz, handedness * (dx * delta.z - dz * delta.x), name))
     return min(candidates)[2] if candidates else None
 
 
@@ -1582,10 +1582,11 @@ def _revolved_step_states(
     stair: BlockState,
     slab: BlockState,
     half: str,
+    handedness: int,
 ) -> dict[tuple[int, int], BlockState]:
     facings: dict[tuple[int, int], str] = {}
     for dx, dz in step:
-        facing = _inward_direction(dx, dz, inner_shell)
+        facing = _inward_direction(dx, dz, inner_shell, handedness)
         if facing is not None:
             facings[(dx, dz)] = facing
 
@@ -1601,7 +1602,7 @@ def _revolved_step_states(
                 behind = facings.get((dx - delta.x, dz - delta.z))
                 if forward in inner_shell and behind in (_CW[direction], _CCW[direction]):
                     inner_corner.add(forward)
-            facing = _inward_direction(dx, dz, inner_corner) or facing
+            facing = _inward_direction(dx, dz, inner_corner, handedness) or facing
         else:
             neighbors = {
                 direction: facings.get((dx + DIRECTIONS[direction].x, dz + DIRECTIONS[direction].z))
@@ -1613,7 +1614,9 @@ def _revolved_step_states(
                 if other is not None and neighbors[other] == direction
             }
             if corner:
-                facing = min(corner, key=lambda name: dx * DIRECTIONS[name].z - dz * DIRECTIONS[name].x)
+                facing = min(
+                    corner, key=lambda name: handedness * (dx * DIRECTIONS[name].z - dz * DIRECTIONS[name].x),
+                )
 
         if facing is not None:
             states[(dx, dz)] = stair.with_property("facing", facing).with_property("half", half)
@@ -1637,6 +1640,7 @@ def generate_revolved_shell(
     cap_top: bool = False,
     cap_bottom: bool = False,
     auto_connect: bool = True,
+    mirrored: bool = False,
     source_id: str = "primitive.revolved_shell",
 ) -> PrimitiveResult:
     """半径関数 ``r(t)``（``t in [0, 1]``）または半径列から 8 セクタ連続の回転体シェルを生成する。
@@ -1713,6 +1717,7 @@ def generate_revolved_shell(
             placed_map[Vec3(center.x + dx, y, center.z + dz)] = state
 
     if smooth_profile and height >= 2:
+        handedness = -1 if mirrored else 1
         resolved_stair = (
             _to_block_state(stair_block)
             if stair_block is not None
@@ -1726,7 +1731,9 @@ def generate_revolved_shell(
         for dy in range(height - 1):
             for support, trim, half in ((dy, dy + 1, "bottom"), (dy + 1, dy, "top")):
                 step = shell_layers[support] - outer_layers[trim]
-                states = _revolved_step_states(step, shell_layers[trim], resolved_stair, resolved_slab, half)
+                states = _revolved_step_states(
+                    step, shell_layers[trim], resolved_stair, resolved_slab, half, handedness,
+                )
                 for (dx, dz), trim_state in states.items():
                     pos = Vec3(center.x + dx, center.y + trim, center.z + dz)
                     placed_map.setdefault(pos, trim_state)
@@ -2350,4 +2357,5 @@ def extrude_profile_section(
         carved_cells=(),
         end_pos=segments[-1][1],
         notices=notices,
+        auto_axis_cells=frozenset(axis_directions),
     )

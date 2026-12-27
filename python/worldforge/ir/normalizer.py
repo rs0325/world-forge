@@ -25,7 +25,10 @@ from worldforge.ir.schema import (
     NormalizedStory,
     PlinthSpec,
     SecondaryMassSpec,
+    basic_shape_args,
+    basic_shape_spec,
     load_parts_catalog,
+    validate_basic_shape_coordinates,
 )
 from worldforge.ir.symmetry_ops import (
     ExpandedPart,
@@ -34,6 +37,7 @@ from worldforge.ir.symmetry_ops import (
     is_derived_source_id,
     parent_source_id,
 )
+from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, Transform
 from worldforge.model.vec import AABB, Vec3
@@ -226,6 +230,15 @@ def _merge_roles(base: Mapping[str, str], override: Mapping[str, Any] | None) ->
         # 役割の別名参照（例: glazing -> tinted_pane）を既定ロール辞書から解決する
         merged[str(key)] = merged.get(val_str, val_str)
     return merged
+
+
+def _shape_role_blocks(roles: Mapping[str, str], auto_axis_roles: frozenset[str]) -> dict[str, str]:
+    # パレットが補った初期軸を除き、Stage 4 で実際の露出面から評価する。
+    result = dict(roles)
+    for role in auto_axis_roles & roles.keys():
+        state = BlockState.parse(roles[role])
+        result[role] = str(BlockState(state.id, tuple(p for p in state.properties if p[0] != "axis")))
+    return result
 
 
 def _parse_palette_intent(raw: Any, label: str) -> PaletteIntent | None:
@@ -624,6 +637,8 @@ def _project_expanded_coords(
         return expanded.u, expanded.v, expanded.w
 
     spec = catalog_parts.get(expanded.part_type, {})
+    is_shape = basic_shape_spec(expanded.part_type) is not None
+    shape_y = old_frame.origin.y if is_shape and old_frame is not None else surface_y
     default_size = spec.get("defaultSize") if isinstance(spec, Mapping) else None
     part_w = (
         expanded.size[0]
@@ -637,8 +652,11 @@ def _project_expanded_coords(
             rep_face = "south" if along_axis == "x" else "west"
             new_frame = make_wall_frame(rep_face, origin_xz, size_wd, surface_y)
         else:
-            new_frame = make_wall_frame(expanded.host, origin_xz, size_wd, surface_y)
+            new_frame = make_wall_frame(expanded.host, origin_xz, size_wd, shape_y)
         q0 = expanded.position
+        if is_shape:
+            delta = q0 - new_frame.origin
+            return _dot_xz(delta, new_frame.u_axis), delta.y, _dot_xz(delta, new_frame.w_axis)
         if old_frame is not None and expanded.u is not None:
             zero = expanded.transform.apply(Vec3(0, 0, 0))
             u_dir_after = expanded.transform.apply(old_frame.u_axis) - zero
@@ -653,8 +671,11 @@ def _project_expanded_coords(
         return expanded.u, expanded.v, expanded.w
 
     if expanded.host in HORIZONTAL_HOSTS:
-        new_frame = make_horizontal_frame(expanded.host, facing, origin_xz, size_wd, surface_y)
+        new_frame = make_horizontal_frame(expanded.host, facing, origin_xz, size_wd, shape_y)
         q0 = expanded.position
+        if is_shape:
+            delta = q0 - new_frame.origin
+            return _dot_xz(delta, new_frame.u_axis), _dot_xz(delta, new_frame.v_axis), delta.y * new_frame.w_axis.y
         if old_frame is not None and expanded.u is not None and expanded.v is not None:
             part_d = (
                 expanded.size[1]
@@ -687,6 +708,7 @@ def _expanded_to_normalized_part(
     *,
     parent_path: str,
     inherited_roles: Mapping[str, str],
+    auto_axis_roles: frozenset[str],
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
     u: int | None,
@@ -720,6 +742,8 @@ def _expanded_to_normalized_part(
         ClearanceReservation(owner_id=full_sid, kind=c.kind, bounds=c.bounds)
         for c in expanded.clearances
     )
+    if basic_shape_spec(part_type) is not None:
+        inherited_roles = _shape_role_blocks(inherited_roles, auto_axis_roles)
     roles = _merge_roles(inherited_roles, expanded.roles)
     return NormalizedPart(
         source_id=full_sid,
@@ -746,6 +770,8 @@ def _expand_op_with_frames(
     *,
     parent_path: str,
     defs: Mapping[str, Mapping[str, Any]],
+    inherited_roles: Mapping[str, str],
+    auto_axis_roles: frozenset[str],
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
     origin_xz: tuple[int, int],
@@ -754,6 +780,7 @@ def _expand_op_with_frames(
     surface_y: int,
     wall_height: int,
     roof_axis: str = "x",
+    roof_beam_y: int | None = None,
 ) -> list[tuple[ExpandedPart, LocalFrame | None, float | None, bool]]:
     """単一操作ノードを host ごとの正確な座標系で展開し ``(ExpandedPart, old_frame, min_density, explicit_instance)`` 列を返す。"""
     min_density_by_parent: dict[str, float] = {}
@@ -782,6 +809,12 @@ def _expand_op_with_frames(
             wall_height=wall_height,
             roof_axis=roof_axis,
         )
+        ctx = replace(ctx, part_roles=_shape_role_blocks(inherited_roles, auto_axis_roles))
+        shape_y = roof_beam_y
+        if shape_y is None and branch_host == "ceiling":
+            shape_y = surface_y + wall_height - 1
+        if shape_y is not None and old_frame is not None:
+            ctx = replace(ctx, basic_shape_frame=replace(old_frame, origin=old_frame.origin.with_axis("y", shape_y)))
         res = expand_symmetry_ops(branch, defs=defs, context=ctx)
         for item in res.parts:
             p_sid = parent_source_id(item.source_id)
@@ -793,7 +826,8 @@ def _expand_op_with_frames(
                 or p_sid in instance_parent_ids
                 or any(full_parent.startswith(f"{ins}.") for ins in instance_parent_ids)
             )
-            results.append((item, old_frame, md, from_instance))
+            frame = ctx.basic_shape_frame if basic_shape_spec(item.part_type) and ctx.basic_shape_frame else old_frame
+            results.append((item, frame, md, from_instance))
     return results
 
 
@@ -803,6 +837,7 @@ def _expand_scope_ops(
     parent_path: str,
     defs: Mapping[str, Mapping[str, Any]],
     inherited_roles: Mapping[str, str],
+    auto_axis_roles: frozenset[str],
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
     origin_xz: tuple[int, int],
@@ -811,6 +846,7 @@ def _expand_scope_ops(
     surface_y: int,
     wall_height: int,
     roof_axis: str = "x",
+    roof_beam_y: int | None = None,
 ) -> list[NormalizedPart]:
     """Story / Roof スコープの ``ops`` を ``symmetry_ops`` で展開し ``NormalizedPart`` 列を返す。"""
     expanded_parts: list[NormalizedPart] = []
@@ -821,6 +857,8 @@ def _expand_scope_ops(
             raw_op,
             parent_path=parent_path,
             defs=defs,
+            inherited_roles=inherited_roles,
+            auto_axis_roles=auto_axis_roles,
             catalog_parts=catalog_parts,
             allocator=allocator,
             origin_xz=origin_xz,
@@ -829,6 +867,7 @@ def _expand_scope_ops(
             surface_y=surface_y,
             wall_height=wall_height,
             roof_axis=roof_axis,
+            roof_beam_y=roof_beam_y,
         ):
             u_val, v_val, w_val = _project_expanded_coords(
                 item,
@@ -845,6 +884,7 @@ def _expand_scope_ops(
                     item,
                     parent_path=parent_path,
                     inherited_roles=inherited_roles,
+                    auto_axis_roles=auto_axis_roles,
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     u=u_val,
@@ -866,16 +906,21 @@ def _validate_unique_source_ids(ir: NormalizedIR) -> None:
             raise WorldForgeError(f"sourceId が重複しています: {source_id!r}")
         seen.add(source_id)
 
+    def _register_part(part: NormalizedPart) -> None:
+        _register(part.source_id)
+        if basic_shape_spec(part.part_type) is not None:
+            basic_shape_args(part.part_type, part.props, part.size, part.host, part.source_id)
+
     for building in ir.buildings:
         _register(building.source_id)
         for story in building.stories:
             _register(story.source_id)
             for part in story.parts:
-                _register(part.source_id)
+                _register_part(part)
         if building.roof is not None:
             _register(building.roof.source_id)
             for part in building.roof.parts:
-                _register(part.source_id)
+                _register_part(part)
 
 
 def _index_existing_parts(
@@ -953,6 +998,7 @@ def _normalize_part(
     *,
     parent_path: str,
     inherited_roles: Mapping[str, str],
+    auto_axis_roles: frozenset[str],
     catalog_parts: Mapping[str, Any],
     allocator: _PartIdAllocator,
     existing_candidates: list[NormalizedPart] = (),  # type: ignore[assignment]
@@ -972,6 +1018,9 @@ def _normalize_part(
             f"部品 {part_type!r} は host={host!r} に配置できません（許可: {list(allowed_hosts)}）"
         )
 
+    if basic_shape_spec(part_type) is not None:
+        validate_basic_shape_coordinates(raw, str(raw.get("sourceId") or f"{parent_path}.{raw.get('id', part_type)}"))
+        inherited_roles = _shape_role_blocks(inherited_roles, auto_axis_roles)
     part_id = raw.get("id")
     explicit_source_id = raw.get("sourceId")
     if explicit_source_id:
@@ -1000,6 +1049,14 @@ def _normalize_part(
 
     size_raw = raw.get("size")
     size: tuple[int, int] | None = None
+    props = raw.get("props", {})
+    if basic_shape_spec(part_type) is not None:
+        if size_raw is not None and (
+            not isinstance(size_raw, (list, tuple)) or any(type(v) is not int for v in size_raw)
+        ):
+            raise WorldForgeError(f"{source_id} の size は正の整数2要素が必要です")
+        if not isinstance(props, Mapping):
+            raise WorldForgeError(f"{source_id} の props はオブジェクトが必要です")
     if size_raw is not None:
         if len(size_raw) != 2 or int(size_raw[0]) < 1 or int(size_raw[1]) < 1:
             raise WorldForgeError(f"部品 {source_id} の size は正整数2要素が必要です: {size_raw!r}")
@@ -1018,7 +1075,7 @@ def _normalize_part(
         w=int(raw.get("w", 0)),
         size=size,
         roles=roles,
-        props=dict(raw.get("props", {})),
+        props=dict(props),
         structural=bool(spec.get("structural", False)),
         stage=str(spec.get("stage", "openings_trims")),
         min_density=min_density,
@@ -1240,6 +1297,7 @@ def normalize_authoring_ir(
             story_source_id = f"{b_id}.{s_id}"
             s_role_overrides = raw_s.get("roles")
             s_roles = _merge_roles(b_roles, s_role_overrides)
+            s_auto_axis_roles = b_auto_axis_roles.difference(s_role_overrides or ())
 
             # 先に既存 sourceId を観測してから新規発番する（途中挿入時の衝突防止）
             raw_parts = raw_s.get("parts", ())
@@ -1260,6 +1318,7 @@ def normalize_authoring_ir(
                     rp,
                     parent_path=story_source_id,
                     inherited_roles=s_roles,
+                    auto_axis_roles=s_auto_axis_roles,
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     existing_candidates=existing_story_parts,
@@ -1277,6 +1336,7 @@ def normalize_authoring_ir(
                         parent_path=story_source_id,
                         defs=effective_defs,
                         inherited_roles=s_roles,
+                        auto_axis_roles=s_auto_axis_roles,
                         catalog_parts=catalog_parts,
                         allocator=allocator,
                         origin_xz=origin_xz,
@@ -1295,7 +1355,7 @@ def normalize_authoring_ir(
                     roles=s_roles,
                     parts=tuple(story_parts_list),
                     ops=tuple(copy.deepcopy(dict(op)) for op in raw_s_ops),
-                    auto_axis_roles=b_auto_axis_roles.difference(s_role_overrides or ()),
+                    auto_axis_roles=s_auto_axis_roles,
                 )
             )
             cursor_y += height
@@ -1434,6 +1494,7 @@ def normalize_authoring_ir(
                     rp,
                     parent_path=roof_source_id,
                     inherited_roles=r_roles,
+                    auto_axis_roles=b_auto_axis_roles.difference(r_role_overrides or ()),
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     existing_candidates=existing_roof_parts,
@@ -1451,6 +1512,7 @@ def normalize_authoring_ir(
                         parent_path=roof_source_id,
                         defs=effective_defs,
                         inherited_roles=r_roles,
+                        auto_axis_roles=b_auto_axis_roles.difference(r_role_overrides or ()),
                         catalog_parts=catalog_parts,
                         allocator=allocator,
                         origin_xz=origin_xz,
@@ -1459,6 +1521,7 @@ def normalize_authoring_ir(
                         surface_y=cursor_y + 1,
                         wall_height=1,
                         roof_axis=axis,
+                        roof_beam_y=cursor_y,
                     )
                 )
             roof = NormalizedRoof(
@@ -1514,6 +1577,8 @@ def normalize_authoring_ir(
                     raw_op,
                     parent_path=b_id,
                     defs=effective_defs,
+                    inherited_roles=base_story.roles,
+                    auto_axis_roles=base_story.auto_axis_roles,
                     catalog_parts=catalog_parts,
                     allocator=allocator,
                     origin_xz=origin_xz,
@@ -1543,6 +1608,7 @@ def normalize_authoring_ir(
                                 item,
                                 parent_path=b_id,
                                 inherited_roles=roof.roles,
+                                auto_axis_roles=roof.auto_axis_roles,
                                 catalog_parts=catalog_parts,
                                 allocator=allocator,
                                 u=u_val,
@@ -1575,6 +1641,7 @@ def normalize_authoring_ir(
                                 item,
                                 parent_path=b_id,
                                 inherited_roles=target_story.roles,
+                                auto_axis_roles=target_story.auto_axis_roles,
                                 catalog_parts=catalog_parts,
                                 allocator=allocator,
                                 u=u_val,

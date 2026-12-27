@@ -15,7 +15,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from worldforge.ir.schema import ClearanceReservation, LocalFrame
+from worldforge.ir.schema import (
+    ClearanceReservation,
+    LocalFrame,
+    basic_shape_args,
+    basic_shape_spec,
+    validate_basic_shape_coordinates,
+)
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, LEFT_RIGHT_SWAPS, Transform
@@ -91,6 +97,8 @@ class SymmetryContext:
     default_seed: int = 0
     cardinal_only_types: frozenset[str] = CARDINAL_ONLY_PART_TYPES
     local_frame: LocalFrame | None = None
+    part_roles: Mapping[str, str] = field(default_factory=dict)
+    basic_shape_frame: LocalFrame | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +242,90 @@ def transform_block_state(state: BlockState, transform: Transform) -> BlockState
     return transform.apply_state(state)
 
 
+def _transform_basic_shape(
+    kind: str,
+    props: Mapping[str, Any],
+    args: Mapping[str, Any],
+    transform: Transform,
+    east_angle: float,
+) -> tuple[dict[str, Any], Vec3]:
+    """相対座標と部品内の方向を変換し、鏡映後の配置原点の補正量を返す。"""
+    out = dict(props)
+    zero = Vec3(0, 0, 0)
+    offset = zero
+    reflected = transform.flips_horizontal_handedness
+    linear = Transform(transform.rows, zero)
+    section_frame = Transform.mirror("z", 0) if reflected else Transform.identity()
+
+    def xz(point: Sequence[int]) -> list[int]:
+        pos = linear.apply(Vec3(point[0], 0, point[1]))
+        return [pos.x, pos.z]
+
+    def block(value: str) -> str:
+        state = BlockState.parse(value)
+        if kind != "profile_extrusion":
+            return str(linear.apply_state(state))
+        if reflected and state.id.endswith("_stairs") and state.get("facing") is None:
+            state = state.with_property("facing", "north")
+        axis = state.get("axis")
+        oriented = section_frame.apply_state(state)
+        return str(oriented if axis is None else oriented.with_property("axis", linear.apply_axis(axis)))
+
+    for key in ("normal", "facing", "cross_facing"):
+        if key in args:
+            out[key] = linear.apply_direction(args[key])
+    if reflected and kind in ("arch", "pitched_plane", "depth_relief"):
+        normal = args["facing"] if kind == "pitched_plane" else args["normal"]
+        direction = DIRECTIONS[normal]
+        lateral = Vec3(direction.z, 0, -direction.x)
+        # 斜面の横方向はアーチ・凹凸の u 軸と逆向き。
+        extent = -(args["width"] - 1) if kind == "pitched_plane" else (
+            (args["span"] if kind == "arch" else args["width"]) - 1
+        )
+        offset = linear.apply(lateral * extent)
+
+    for key in props:
+        if key == "block" or key.endswith("_block"):
+            out[key] = block(props[key])
+    if "openings" in props:
+        openings = []
+        for opening in props["openings"]:
+            item = dict(opening)
+            if "cells" in item:
+                item["cells"] = [xz(point) for point in item["cells"]]
+            else:
+                direction = item.pop("direction", None)
+                angle = _CARDINAL_HOST_ANGLE[direction] if direction is not None else item["angle_deg"]
+                moved = _normalize_angle_deg(east_angle + (-1 if reflected else 1) * (angle % 360.0))
+                if direction is not None and _is_cardinal_angle(moved):
+                    item["direction"] = _nearest_cardinal_direction(moved)
+                else:
+                    item["angle_deg"] = moved
+            openings.append(item)
+        out["openings"] = openings
+    if "cutouts" in props:
+        cutouts = []
+        for cutout in props["cutouts"]:
+            x, z = cutout["origin"]
+            width, depth = cutout["size"]
+            a, b = xz((x, z)), xz((x + width - 1, z + depth - 1))
+            cutouts.append({
+                "origin": [min(a[i], b[i]) for i in range(2)],
+                "size": [abs(a[i] - b[i]) + 1 for i in range(2)],
+            })
+        out["cutouts"] = cutouts
+    if kind == "profile_extrusion":
+        out["path"] = [linear.apply(Vec3.from_seq(point)).to_list() for point in args["path"]]
+        out["section"] = [
+            {
+                **cell, "s": -cell["s"] if reflected else cell["s"],
+                **({"block": block(cell["block"])} if "block" in cell else {}),
+            }
+            for cell in args["section"]
+        ]
+    return out, offset
+
+
 def transform_local_frame(frame: LocalFrame, transform: Transform) -> LocalFrame:
     """``LocalFrame`` の原点・基底軸・``state_transform`` を ``Transform`` で合成変換する。"""
     zero = transform.apply(Vec3(0, 0, 0))
@@ -357,15 +449,16 @@ def _apply_point_step(
     *,
     u_axis: Vec3,
     frame_origin: Vec3 | None,
+    v_axis: Vec3 = Vec3(0, 1, 0),
 ) -> tuple[float, float, float]:
     x, y, z = pt
     if isinstance(step, _TranslateStep):
         return (x + step.dx, y + step.dy, z + step.dz)
     if isinstance(step, _LocalTranslateStep):
         return (
-            x + u_axis.x * step.du,
-            y + step.dv,
-            z + u_axis.z * step.du,
+            x + u_axis.x * step.du + v_axis.x * step.dv,
+            y + v_axis.y * step.dv,
+            z + u_axis.z * step.du + v_axis.z * step.dv,
         )
     if isinstance(step, _MirrorStep):
         if step.axis == "u":
@@ -425,7 +518,7 @@ def _evaluate_chain(
         if isinstance(step, _TranslateStep):
             tf = tf.then(Transform.translation(Vec3(int(round(step.dx)), int(round(step.dy)), int(round(step.dz)))))
         elif isinstance(step, _LocalTranslateStep):
-            tf = tf.then(Transform.translation(Vec3(u_axis.x * step.du, step.dv, u_axis.z * step.du)))
+            tf = tf.then(Transform.translation(u_axis * step.du + Vec3(0, step.dv, 0)))
         elif isinstance(step, _MirrorStep):
             if step.axis == "u":
                 w_axis, w_at = _mirror_world_plane(step.at, u_axis, frame_origin)
@@ -436,9 +529,10 @@ def _evaluate_chain(
         elif isinstance(step, _RotateStep):
             total_angle = _normalize_angle_deg(total_angle + step.angle_deg)
             if _is_cardinal_angle(step.angle_deg):
+                angle = _CARDINAL_HOST_ANGLE[_nearest_cardinal_direction(step.angle_deg)]
                 tf = tf.then(
                     Transform.rotation(
-                        int(round(step.angle_deg)),
+                        angle,
                         Vec3(int(round(step.cx)), 0, int(round(step.cz))),
                     )
                 )
@@ -454,7 +548,7 @@ def _evaluate_chain(
             tx = int(round(step.cx + step.radius * math.cos(rad)))
             tz = int(round(step.cz + step.radius * math.sin(rad)))
             if _is_cardinal_angle(facing_angle):
-                rot_deg = int(round(facing_angle - 90.0)) % 360
+                rot_deg = _CARDINAL_HOST_ANGLE[_nearest_cardinal_direction(facing_angle)] - 90
                 tf = tf.then(Transform.rotation(rot_deg, Vec3(0, 0, 0)))
             tf = tf.then(Transform.translation(Vec3(tx, 0, tz)))
 
@@ -468,6 +562,7 @@ def _transform_clearances_continuous(
     *,
     u_axis: Vec3,
     frame_origin: Vec3 | None,
+    v_axis: Vec3 = Vec3(0, 1, 0),
 ) -> tuple[ClearanceReservation, ...]:
     """ClearanceReservation の AABB を連続変換ステップ列で変換し、最後に格子化する。"""
     result: list[ClearanceReservation] = []
@@ -486,7 +581,7 @@ def _transform_clearances_continuous(
         for pt in corners:
             cur = pt
             for step in steps:
-                cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin)
+                cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin, v_axis=v_axis)
             moved.append(Vec3(int(round(cur[0])), int(round(cur[1])), int(round(cur[2]))))
         box = AABB.from_points(moved)
         assert box is not None
@@ -970,9 +1065,14 @@ def _resolve_leaf(
             )
         )
 
+    shape = basic_shape_spec(part_type)
+    if shape is not None:
+        validate_basic_shape_coordinates(resolved_node, derived_id)
     size_raw = resolved_node.get("size")
     size: tuple[int, int] | None = None
     if size_raw is not None:
+        if shape and (not isinstance(size_raw, (list, tuple)) or any(type(v) is not int for v in size_raw)):
+            raise WorldForgeError(f"{derived_id} の size は正の整数2要素が必要です")
         if len(size_raw) != 2 or int(size_raw[0]) < 1 or int(size_raw[1]) < 1:
             raise SymmetryValidationError(
                 SymmetryDiagnostic(
@@ -998,32 +1098,31 @@ def _resolve_leaf(
 
     # ワールド連続座標を内側から外側へ一括合成し、最後に格子化
     has_radial = any(isinstance(s, _RadialStep) for s in steps_inner_to_outer)
+    frame = (context.basic_shape_frame or context.local_frame) if shape is not None else context.local_frame
+    v_axis = frame.v_axis if shape is not None and frame is not None else Vec3(0, 1, 0)
     position: Vec3 | None = None
     q_err = 0.0
-    if resolved_node.get("position") is not None:
+    if shape is not None and frame is not None and resolved_node.get("position") is None:
+        base_pos = frame.to_world(
+            int(resolved_node.get("u") or 0), int(resolved_node.get("v") or 0), w_val,
+        )
+        if has_radial:
+            base_pos -= Vec3(frame.origin.x, 0, frame.origin.z)
+    elif resolved_node.get("position") is not None:
         raw_pos = resolved_node["position"]
         base_pos = raw_pos if isinstance(raw_pos, Vec3) else Vec3.from_seq(raw_pos)
-        cur = (float(base_pos.x), float(base_pos.y), float(base_pos.z))
-        for step in steps_inner_to_outer:
-            cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin)
-        gx, gy, gz = int(round(cur[0])), int(round(cur[1])), int(round(cur[2]))
-        position = Vec3(gx, gy, gz)
-        q_err = math.hypot(cur[0] - gx, cur[2] - gz)
     elif has_radial:
-        base_y = float(v_val) if v_val is not None else 0.0
-        cur = (0.0, base_y, 0.0)
-        for step in steps_inner_to_outer:
-            cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin)
-        gx, gy, gz = int(round(cur[0])), int(round(cur[1])), int(round(cur[2]))
-        position = Vec3(gx, gy, gz)
-        q_err = math.hypot(cur[0] - gx, cur[2] - gz)
-    elif context.local_frame is not None and u_val is not None:
+        base_pos = Vec3(0, v_val or 0, 0)
+    elif frame is not None and u_val is not None:
         raw_u0 = int(resolved_node["u"])
         raw_v0 = int(resolved_node["v"]) if resolved_node.get("v") is not None else 0
-        base_world = context.local_frame.to_world(raw_u0, raw_v0, w_val)
-        cur = (float(base_world.x), float(base_world.y), float(base_world.z))
+        base_pos = frame.to_world(raw_u0, raw_v0, w_val)
+    else:
+        base_pos = None
+    if base_pos is not None:
+        cur = (float(base_pos.x), float(base_pos.y), float(base_pos.z))
         for step in steps_inner_to_outer:
-            cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin)
+            cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin, v_axis=v_axis)
         gx, gy, gz = int(round(cur[0])), int(round(cur[1])), int(round(cur[2]))
         position = Vec3(gx, gy, gz)
         q_err = math.hypot(cur[0] - gx, cur[2] - gz)
@@ -1052,11 +1151,50 @@ def _resolve_leaf(
             transformed_props[dir_key] = _nearest_cardinal_direction(d_ang)
 
     # radial ステップを含み facing 未指定なら最終方位を設定
-    if has_radial and "facing" not in transformed_props:
+    if has_radial and "facing" not in transformed_props and shape is None:
         f_ang = 90.0
         for step in steps_inner_to_outer:
             f_ang, _ = _apply_direction_angle(f_ang, step, u_axis=u_axis)
         transformed_props["facing"] = _nearest_cardinal_direction(f_ang)
+
+    if shape is not None:
+        raw_props = resolved_node.get("props", {})
+        if not isinstance(raw_props, Mapping):
+            raise WorldForgeError(f"{derived_id} の props はオブジェクトが必要です")
+        args = basic_shape_args(part_type, merged_props, size, host_initial or "", derived_id)
+        role = shape["role"]
+        role_value = merged_roles.get(role, context.part_roles.get(role))
+        shape_props = dict(merged_props)
+        if role_value is not None:
+            material = BlockState.parse(merged_roles.get(role_value, context.part_roles.get(role_value, role_value)))
+            if (material.properties or material.id.endswith("_stairs")) and "block" not in shape_props:
+                shape_props["block"] = str(material)
+        # 合成後の東向きを格子へ丸め、鏡映の有無と合わせて方位を確定する。
+        east_angle = 0.0
+        moved_origin = (0.0, 0.0, 0.0)
+        for step in steps_inner_to_outer:
+            if isinstance(step, _RadialStep):
+                east_angle += step.angle_deg + (180 if step.facing_mode == "inward" else 0) - 90
+            else:
+                east_angle, _ = _apply_direction_angle(east_angle, step, u_axis=u_axis)
+            moved_origin = _apply_point_step(
+                moved_origin, step, u_axis=u_axis, frame_origin=frame_origin, v_axis=v_axis,
+            )
+        angle = _CARDINAL_HOST_ANGLE[_nearest_cardinal_direction(east_angle)]
+        zero = Vec3(0, 0, 0)
+        orientation = Transform.rotation(angle, zero)
+        if mirrored:
+            orientation = Transform.mirror("z", 0).then(orientation)
+        final_tf = Transform(orientation.rows, Vec3(*(round(value) for value in moved_origin)))
+        transformed_props, offset = _transform_basic_shape(
+            shape["generator"], shape_props, args, final_tf, east_angle,
+        )
+        if "block" in shape_props and "block" not in merged_props:
+            merged_roles[role] = transformed_props.pop("block")
+        if host_initial in _CARDINAL_HOST_ANGLE:
+            host = final_tf.apply_direction(host_initial)
+        if position is not None:
+            position += offset
 
     # ClearanceReservation も同一の連続ステップ列で変換し、確定した derived_id を所有者へ設定
     raw_clearances = resolved_node.get("clearances", ())
@@ -1067,6 +1205,7 @@ def _resolve_leaf(
         derived_id,
         u_axis=u_axis,
         frame_origin=frame_origin,
+        v_axis=v_axis,
     )
 
     for extra_key in ("decoration", "tags"):
