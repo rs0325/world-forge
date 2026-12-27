@@ -268,8 +268,12 @@ def test_candidate_filter_blocks_non_wood_axis_pillars_chiseled_and_functional()
             assert "chiseled" not in path
             assert not path.endswith("_pillar")
             if "axis" in rec.default_properties:
-                assert fixed_wall == "minecraft:oak_planks"
-                assert rec.material == "wood" and rec.sub_material == "oak"
+                if fixed_wall == "minecraft:oak_planks":
+                    assert rec.material == "wood" and rec.sub_material == "oak"
+                elif fixed_wall == "minecraft:deepslate_bricks":
+                    assert rec.material == "stone" and rec.sub_material == "deepslate"
+                else:
+                    pytest.fail(f"想定外の axis 変化材が選出されました: {fixed_wall} -> {bid}")
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +579,7 @@ def test_end_grain_guard_direct_derivation_and_fallback_when_six_sided_absent() 
     assert vol.get(Vec3(2, 1, 1)) == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
     assert vol.get(Vec3(3, 1, 1)) == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
 
-    # 2. 6 面同質材不在の竹ブロック (stripped_bamboo_block) では端セルが元ブロックを維持すること
+    # 2. 6 面同質材不在の竹ブロック (stripped_bamboo_block) はハード禁止を撤廃し最適水平軸で設置すること
     vol_bamboo = RegionVolume(bounds)
     for x in range(1, 5):
         vol_bamboo.set(
@@ -595,12 +599,10 @@ def test_end_grain_guard_direct_derivation_and_fallback_when_six_sided_absent() 
         ),
     )
     apply_material_shader(vol_bamboo, shader_bamboo, seed=7, ground_height=0, block_index=idx)
-    assert vol_bamboo.get(Vec3(1, 1, 1)) == BlockState.of("minecraft:bamboo_planks")
-    assert vol_bamboo.get(Vec3(4, 1, 1)) == BlockState.of("minecraft:bamboo_planks")
-    assert vol_bamboo.get(Vec3(2, 1, 1)) == BlockState.parse("minecraft:stripped_bamboo_block[axis=x]")
-    assert vol_bamboo.get(Vec3(3, 1, 1)) == BlockState.parse("minecraft:stripped_bamboo_block[axis=x]")
+    for x in range(1, 5):
+        assert vol_bamboo.get(Vec3(x, 1, 1)) == BlockState.parse("minecraft:stripped_bamboo_block[axis=x]")
 
-    # 3. 制限 BlockIndex（stripped_oak_wood 不在・異剥皮 oak_wood のみ存在）では異剥皮フォールバックせず元維持
+    # 3. 制限 BlockIndex（stripped_oak_wood 不在・異剥皮 oak_wood のみ存在）では異剥皮へ不正昇格せず最適水平軸で設置
     restricted_recs = tuple(
         r
         for r in (idx.get("minecraft:oak_planks"), idx.get("minecraft:stripped_oak_log"), idx.get("minecraft:oak_wood"))
@@ -629,8 +631,10 @@ def test_end_grain_guard_direct_derivation_and_fallback_when_six_sided_absent() 
         ),
     )
     apply_material_shader(vol_res, shader_cross, seed=7, ground_height=0, block_index=restricted_idx)
-    assert vol_res.get(Vec3(1, 1, 1)) == BlockState.of("minecraft:oak_planks")
-    assert vol_res.get(Vec3(4, 1, 1)) == BlockState.of("minecraft:oak_planks")
+    for x in (1, 4):
+        st_edge = vol_res.get(Vec3(x, 1, 1))
+        assert st_edge == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
+        assert st_edge.id != "minecraft:oak_wood"
 
 
 def test_wood_axis_shader_tiled_matches_monolithic_bit_exact() -> None:

@@ -41,6 +41,11 @@ from worldforge.ir.distance_fields import (
     hash_grid_3d_unit,
     required_gradient_halo,
 )
+from worldforge.ir.orientation import (
+    OrientationContext,
+    compute_end_face_discord,
+    evaluate_axis_orientation,
+)
 from worldforge.ir.terrain import fbm_3d
 from worldforge.ir.texturing_types import (
     AttributeTolerance,
@@ -61,8 +66,6 @@ _DEFAULT_BUILDING_PRESETS_PATH = (
 )
 
 _FANTASY_TAGS: frozenset[str] = frozenset({"NETHER", "END_FANTASY"})
-_END_GRAIN_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_stem", "bamboo_block")
-_AXIS_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae", "bamboo_block")
 _STRUCTURAL_AXIS_ROLES: frozenset[str] = frozenset({"pillar", "beam", "trim"})
 _FBM_3D_SIGMA: float = 0.245
 
@@ -72,6 +75,13 @@ def normalize_block_id(block_id: str) -> str:
     if ":" in block_id:
         return block_id
     return f"minecraft:{block_id}"
+
+
+def _strip_block_state(block_spec: str) -> str:
+    """ブロック仕様（状態付き文字列を含む）から照合用の正規化ブロック ID を抽出する。"""
+    raw = str(block_spec).strip()
+    base = raw.split("[", 1)[0]
+    return normalize_block_id(base)
 
 
 def canonical_side_appearance_id(block_id: str) -> str:
@@ -166,7 +176,7 @@ def is_shape_and_property_compatible(
     allow_fantasy: bool = False,
 ) -> bool:
     """置換先が除外タグ非該当・形状クラス完全一致・全状態プロパティ保存を満たすか検証する。"""
-    cand_id = normalize_block_id(candidate_id)
+    cand_id = _strip_block_state(candidate_id)
     orig_id = normalize_block_id(original.id)
     if block_data is not None:
         blocks = block_data.get("blocks", {})
@@ -714,7 +724,7 @@ def _prepare_shader_spatial_fields(
     needs_exposure = any(
         r.top_exposure_weight > 0.0
         or bool(r.top_layers)
-        or _rule_uses_axis_wood(r)
+        or _rule_uses_axis_block(r)
         or (r.copper_oxidation is not None and r.copper_oxidation.top_exposure_boost > 0.0)
         or (
             r.texturing is not None
@@ -725,6 +735,43 @@ def _prepare_shader_spatial_fields(
     )
     exposure = _compute_exposure_mask(volume, world_bounds) if needs_exposure else None
     return water_distances_l1, water_distances_euclid, exposure
+
+
+def _is_compatible_for_cell(
+    original: BlockState,
+    resolved_id: str,
+    *,
+    attr: Any,
+    block_index: BlockIndex | None,
+    block_data: Mapping[str, Any] | None,
+    allow_fantasy: bool,
+) -> bool:
+    """セル属性を考慮した形状・プロパティ互換性判定（非構造面の軸材→無軸フルブロック置換を許容）。"""
+    if is_shape_and_property_compatible(
+        original,
+        resolved_id,
+        block_index=block_index,
+        block_data=block_data,
+        allow_fantasy=allow_fantasy,
+    ):
+        return True
+    if (
+        not _is_structural_axis_cell(attr)
+        and original.get("axis") is not None
+        and resolve_block_shape(original.id, block_index=block_index, block_data=block_data) == "full"
+        and resolve_block_shape(_strip_block_state(resolved_id), block_index=block_index, block_data=block_data) == "full"
+    ):
+        stripped_orig = BlockState(
+            original.id, tuple((k, v) for k, v in original.properties if k != "axis")
+        )
+        return is_shape_and_property_compatible(
+            stripped_orig,
+            resolved_id,
+            block_index=block_index,
+            block_data=block_data,
+            allow_fantasy=allow_fantasy,
+        )
+    return False
 
 
 def _resolve_texturing_cell_candidates(
@@ -742,13 +789,14 @@ def _resolve_texturing_cell_candidates(
     allow_fantasy: bool,
     compat_cache: dict[tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]],
     rule_idx: int,
-) -> tuple[BlockState, dict[str, BlockState], int, bool]:
-    """1 セルの形状互換性・構造軸保護・木口ガードを評価し、解決後実素材 ID 基準の配置可能候補を返す。
+) -> tuple[BlockState, dict[str, BlockState], dict[str, float], int, bool]:
+    """1 セルの形状互換性・構造軸保護・方向最適化を評価し、解決後実素材 ID 基準の配置可能候補と端面ペナルティを返す。
 
     Returns:
-        ``(primary_state, placeable_variations_by_id, skipped_count, has_any_compatible)``
+        ``(primary_state, placeable_variations_by_id, var_end_penalties, skipped_count, has_any_compatible)``
     """
-    cache_key = (original, rule_idx, "texturing_canonical")
+    is_struct = _is_structural_axis_cell(attr)
+    cache_key = (original, rule_idx, "texturing_struct" if is_struct else "texturing_canonical")
     cached = compat_cache.get(cache_key)
     if cached is None:
         src_shape = resolve_block_shape(
@@ -758,21 +806,23 @@ def _resolve_texturing_cell_candidates(
         skipped = 0
         for base_id, weight in canonical_layers:
             resolved_id = base_id
+            base_clean_id = _strip_block_state(base_id)
             if src_shape != "full" and rule.match_family_shapes:
                 cand_shape = resolve_block_shape(
-                    base_id, block_index=block_index, block_data=block_data
+                    base_clean_id, block_index=block_index, block_data=block_data
                 )
                 if cand_shape == "full":
                     derived = derive_shape_variant_id(
-                        base_id, src_shape, block_index=block_index, block_data=block_data
+                        base_clean_id, src_shape, block_index=block_index, block_data=block_data
                     )
                     if derived is None:
                         skipped += 1
                         continue
                     resolved_id = derived
-            if is_shape_and_property_compatible(
+            if _is_compatible_for_cell(
                 original,
                 resolved_id,
+                attr=attr,
                 block_index=block_index,
                 block_data=block_data,
                 allow_fantasy=allow_fantasy,
@@ -785,16 +835,17 @@ def _resolve_texturing_cell_candidates(
 
     compat_triples, skipped = cached
     if not compat_triples:
-        return original, {}, skipped, False
+        return original, {}, {}, skipped, False
 
     primary_base_id = canonical_layers[0][0]
     canonical_ids = {bid for bid, _ in canonical_layers}
     valid_layers_for_orient = [(derived_id, w) for _, derived_id, w in compat_triples]
     primary_state = original
     placeable_vars: dict[str, BlockState] = {}
+    var_end_penalties: dict[str, float] = {}
 
     for base_id, derived_id, _ in compat_triples:
-        resolved_st = resolve_oriented_replacement_state(
+        resolved_st, end_pen = _evaluate_oriented_replacement_state(
             original,
             derived_id,
             pos=pos,
@@ -809,10 +860,10 @@ def _resolve_texturing_cell_candidates(
         if base_id == primary_base_id:
             primary_state = resolved_st
             continue
-        # 変化材が木口ガード・構造軸保護で元ブロックへ差し戻された場合は配置不可
+        # 変化材が構造軸保護で元ブロックへ差し戻された場合は配置不可
         if resolved_st == original and derived_id != original.id:
             continue
-        # 木口ガード切替先が canonical_layers に独立指定されていなければ論理素材キー (base_id) を維持する
+        # 6 面兄弟切替先が canonical_layers に独立指定されていなければ論理素材キー (base_id) を維持する
         if resolved_st.id == derived_id or resolved_st.id not in canonical_ids:
             actual_key = base_id
         else:
@@ -821,8 +872,9 @@ def _resolve_texturing_cell_candidates(
             continue
         if actual_key not in placeable_vars:
             placeable_vars[actual_key] = resolved_st
+            var_end_penalties[actual_key] = end_pen
 
-    return primary_state, placeable_vars, skipped, True
+    return primary_state, placeable_vars, var_end_penalties, skipped, True
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,10 +887,53 @@ class _TexturingCellRecord:
     psi_key: _OrderKey
     primary_state: BlockState
     placeable_vars: dict[str, BlockState]
+    var_end_penalties: Mapping[str, float] = field(default_factory=dict)
+    min_var_end_penalty: float = 0.0
     in_gradient_support: bool = True
     damp_env: float = 0.0
     top_env: float = 0.0
     damp_u: float | None = None
+
+
+def _compute_min_var_end_penalty(
+    base_layers: Sequence[tuple[str, float]],
+    placeable_vars: Mapping[str, BlockState],
+    var_end_penalties: Mapping[str, float],
+) -> float:
+    """セルで配置可能な通常変化材の最小端面ペナルティを算出する（生成側・再生側共通）。"""
+    pens = [
+        var_end_penalties.get(bid, 0.0)
+        for bid, _ in base_layers[1:]
+        if bid in placeable_vars
+    ]
+    return min(pens) if pens else 0.0
+
+
+def _effective_stage1_phi_key(cell: _TexturingCellRecord) -> _OrderKey:
+    """順位比較経路（一括・共有しきい値）専用の Stage 1 優先キーを返す。"""
+    if cell.min_var_end_penalty <= 0.0:
+        return cell.phi_key
+    return (
+        cell.phi_key[0] - 1.0 - cell.min_var_end_penalty,
+        cell.phi_key[1],
+        cell.phi_key[2],
+        cell.phi_key[3],
+        cell.phi_key[4],
+    )
+
+
+def _effective_var_psi_key(cell: _TexturingCellRecord, bid: str) -> _OrderKey:
+    """変化材 ``bid`` のセル端面ペナルティを反映した Stage 2 優先キーを返す。"""
+    pen = cell.var_end_penalties.get(bid, 0.0)
+    if pen <= 0.0:
+        return cell.psi_key
+    return (
+        cell.psi_key[0] - 1.0 - pen,
+        cell.psi_key[1],
+        cell.psi_key[2],
+        cell.psi_key[3],
+        cell.psi_key[4],
+    )
 
 
 def _cell_can_place_non_primary(
@@ -974,11 +1069,11 @@ def _assign_texturing_monolithic_and_cutoffs(
 
     eligible_desc = sorted(
         eligible_indices,
-        key=lambda idx: cells[idx].phi_key,
+        key=lambda idx: _effective_stage1_phi_key(cells[idx]),
         reverse=True,
     )
     s_np = eligible_desc[:m_target]
-    non_primary_min_phi_key = cells[s_np[-1]].phi_key
+    non_primary_min_phi_key = _effective_stage1_phi_key(cells[s_np[-1]])
 
     # Stage 2 前段: 環境近傍セルを damp_layers / top_layers へ優先割当て（世界座標決定論・追加 fBm なし）
     env_assigned: dict[int, BlockState] = {}
@@ -1057,15 +1152,25 @@ def _assign_texturing_monolithic_and_cutoffs(
             if need <= 0:
                 cutoffs[bid] = (math.inf, math.inf, 0, 0, 0)
                 continue
+            has_any_pen = any(cells[idx].var_end_penalties.get(bid, 0.0) > 0.0 for idx in s_np_base)
+            ordered_idx = (
+                sorted(
+                    s_np_base,
+                    key=lambda idx: _effective_var_psi_key(cells[idx], bid),
+                    reverse=True,
+                )
+                if has_any_pen
+                else np_psi_desc
+            )
             given = 0
             last_key: _OrderKey = (math.inf, math.inf, 0, 0, 0)
-            for idx in np_psi_desc:
+            for idx in ordered_idx:
                 if assigned_in_np[idx] is not None:
                     continue
                 if bid in cells[idx].placeable_vars:
                     assigned_in_np[idx] = bid
                     given += 1
-                    last_key = cells[idx].psi_key
+                    last_key = _effective_var_psi_key(cells[idx], bid)
                     if given >= need:
                         break
             actual_given[bid] = given
@@ -1151,7 +1256,7 @@ def _select_texturing_state_from_thresholds(
 
     # 形式 A: 2 段階共有しきい値（一括適用と 100% ビット完全一致）
     if isinstance(rule_thresholds, _TwoStageRuleCutoffs):
-        if cell.phi_key < rule_thresholds.non_primary_min_phi_key:
+        if _effective_stage1_phi_key(cell) < rule_thresholds.non_primary_min_phi_key:
             return cell.primary_state
         if has_env:
             env_st = _select_env_variation_for_cell(
@@ -1162,7 +1267,7 @@ def _select_texturing_state_from_thresholds(
         if not variation_ids:
             return cell.primary_state
         for bid, min_psi_key in rule_thresholds.var_psi_cutoffs:
-            if bid in cell.placeable_vars and cell.psi_key >= min_psi_key:
+            if bid in cell.placeable_vars and _effective_var_psi_key(cell, bid) >= min_psi_key:
                 return cell.placeable_vars[bid]
         return cell.primary_state
 
@@ -1474,7 +1579,7 @@ class MaterialLayerRule:
             if self.copper_oxidation is not None:
                 return copper_oxidation_stage(state.id) is not None
             return bool(self.target_roles)
-        normalized_targets = {normalize_block_id(t) for t in self.target_blocks}
+        normalized_targets = {_strip_block_state(t) for t in self.target_blocks}
         if state.id in normalized_targets:
             return True
         if self.match_family_shapes:
@@ -1696,29 +1801,19 @@ def inspect_shader_mixing(
     return tuple(notices)
 
 
-def _has_end_grain_wood(block_id: str) -> bool:
-    """木口（年輪断面）を持つ軸付き木材（*_log / *_stem / *bamboo_block）かを判定する。"""
-    path = normalize_block_id(block_id).partition(":")[2]
-    return path.endswith(_END_GRAIN_WOOD_SUFFIXES)
-
-
-def _derive_six_sided_wood_id(block_id: str) -> str | None:
-    """木口材 ID から同一剥皮状態・同一樹種の 6 面同質材 ID（*_log->*_wood, *_stem->*_hyphae）を導出する。"""
-    norm = normalize_block_id(block_id)
-    ns, _, path = norm.partition(":")
-    if path.endswith("_log"):
-        return f"{ns}:{path[:-4]}_wood"
-    if path.endswith("_stem"):
-        return f"{ns}:{path[:-5]}_hyphae"
-    return None
-
-
-def _rule_uses_axis_wood(rule: MaterialLayerRule) -> bool:
-    """ルールの層定義に軸付き木材（木口材含む）が含まれるか判定する。"""
+def _rule_uses_axis_block(
+    rule: MaterialLayerRule,
+    *,
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> bool:
+    """ルールの対象または層定義に任意の axis ブロック（全 74 種）が含まれるか判定する。"""
+    for tb in rule.target_blocks:
+        if _block_has_axis_property(tb, block_index=block_index, block_data=block_data):
+            return True
     for group in (rule.base_layers, rule.damp_layers, rule.top_layers):
         for bid, _ in group:
-            path = normalize_block_id(bid).partition(":")[2]
-            if path.endswith(_AXIS_WOOD_SUFFIXES):
+            if _block_has_axis_property(bid, block_index=block_index, block_data=block_data):
                 return True
     return False
 
@@ -1729,7 +1824,7 @@ def _block_has_axis_property(
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
 ) -> bool:
-    cand_id = normalize_block_id(block_id)
+    cand_id = _strip_block_state(block_id)
     if block_data is not None:
         raw = block_data.get("blocks", {}).get(cand_id)
         if isinstance(raw, Mapping):
@@ -1741,34 +1836,6 @@ def _block_has_axis_property(
     if rec is None:
         return False
     return "axis" in rec.properties or "axis" in rec.default_properties
-
-
-def _is_axis_wood_block(
-    block_id: str,
-    *,
-    block_index: BlockIndex | None = None,
-    block_data: Mapping[str, Any] | None = None,
-) -> bool:
-    """水平接線軸の自動付与対象となる軸付き木材かを判定する（石柱・deepslate 等を除外）。"""
-    cand_id = normalize_block_id(block_id)
-    path = cand_id.partition(":")[2]
-    if not path.endswith(_AXIS_WOOD_SUFFIXES):
-        return False
-    if block_data is not None:
-        raw = block_data.get("blocks", {}).get(cand_id)
-        if isinstance(raw, Mapping):
-            props = raw.get("properties", {})
-            return (
-                str(raw.get("material", "")) == "wood"
-                and isinstance(props, Mapping)
-                and "axis" in props
-            )
-        return False
-    idx = default_block_index() if block_index is None else block_index
-    rec = idx.get(cand_id)
-    if rec is None:
-        return False
-    return rec.material == "wood" and ("axis" in rec.properties or "axis" in rec.default_properties)
 
 
 def _is_structural_axis_cell(attr: Any) -> bool:
@@ -1876,6 +1943,187 @@ def is_opaque_full_cube(
     return True
 
 
+def _resolve_index_for_orientation(
+    block_index: BlockIndex | None,
+    block_data: Mapping[str, Any] | None,
+) -> BlockIndex:
+    if block_index is not None:
+        return block_index
+    if block_data is not None:
+        return BlockIndex.from_blockdata_v3(block_data)
+    return default_block_index()
+
+
+_FACE_DELTAS: tuple[tuple[str, Vec3], ...] = (
+    ("east", Vec3(1, 0, 0)),
+    ("west", Vec3(-1, 0, 0)),
+    ("up", Vec3(0, 1, 0)),
+    ("down", Vec3(0, -1, 0)),
+    ("south", Vec3(0, 0, 1)),
+    ("north", Vec3(0, 0, -1)),
+)
+
+
+def _evaluate_oriented_replacement_state(
+    original: BlockState,
+    chosen_id: str,
+    *,
+    pos: Vec3,
+    volume: RegionVolume,
+    world_bounds: AABB,
+    attr: Any,
+    exposure_bits: int = 0,
+    candidate_layers: Sequence[tuple[str, float]] = (),
+    block_index: BlockIndex | None = None,
+    block_data: Mapping[str, Any] | None = None,
+) -> tuple[BlockState, float]:
+    """全 74 種 axis ブロック共通の 5 要素統一連続スコアによる置換状態と端面ペナルティを返す。"""
+    _ = exposure_bits, candidate_layers
+    raw_chosen = str(chosen_id).strip()
+    if "[" in raw_chosen:
+        chosen_parsed = BlockState.parse(raw_chosen)
+        norm_chosen = chosen_parsed.id
+    else:
+        norm_chosen = normalize_block_id(raw_chosen)
+        chosen_parsed = BlockState.of(norm_chosen)
+
+    orig_props = dict(original.properties)
+    chosen_has_axis = _block_has_axis_property(
+        norm_chosen, block_index=block_index, block_data=block_data
+    )
+
+    # 要素 5（明示 axis 最優先）: 置換先側の明示 [axis=...] を構造ロール判定より先に最優先で維持する
+    explicit_chosen_axis = chosen_parsed.get("axis")
+    if explicit_chosen_axis is not None and chosen_has_axis:
+        merged = tuple(sorted({**orig_props, **dict(chosen_parsed.properties)}.items()))
+        return BlockState(norm_chosen, merged), 0.0
+
+    # pillar / beam / trim 構造ロールは axis 省略時でも構造軸を保護する
+    if _is_structural_axis_cell(attr):
+        if _block_has_axis_property(
+            original.id, block_index=block_index, block_data=block_data
+        ) and not chosen_has_axis:
+            return original, 0.0
+        return BlockState(norm_chosen, original.properties), 0.0
+
+    # 元セルに明示 axis がある場合:
+    # - 同一ブロック維持 (original.id == norm_chosen) は明示指定を尊重（要素 5）
+    # - 無軸フルブロックへの置換は axis を除去して引き継ぐ
+    # - 別種の軸付き変化材への置換は早期 return せず下の 5 要素実露出面評価へ進む
+    if "axis" in orig_props:
+        if original.id == norm_chosen:
+            return BlockState(norm_chosen, original.properties), 0.0
+        if not chosen_has_axis:
+            non_axis_props = tuple(sorted((k, v) for k, v in orig_props.items() if k != "axis"))
+            return BlockState(norm_chosen, non_axis_props), 0.0
+
+    if not chosen_has_axis:
+        return BlockState(norm_chosen, original.properties), 0.0
+
+    idx = _resolve_index_for_orientation(block_index, block_data)
+    chosen_rec = idx.get(norm_chosen)
+
+    # 実露出面（空気・水・ガラス・階段・非フルキューブ隣接を含む 6 方向露出）および
+    # 更新前スナップショット（halo >= 1 範囲内）の隣接同系統軸ブロックの軸集合を収集
+    exposed_areas: dict[str, float] = {}
+    neighbor_axes: list[str] = []
+    for face_name, delta in _FACE_DELTAS:
+        nbr_pos = pos + delta
+        if not world_bounds.contains(nbr_pos):
+            exposed_areas[face_name] = 1.0
+            continue
+        nbr_st = volume.get(nbr_pos)
+        if not is_opaque_full_cube(nbr_st, block_index=idx, block_data=block_data):
+            exposed_areas[face_name] = 1.0
+        if nbr_st is not None:
+            nbr_axis = nbr_st.get("axis")
+            if nbr_axis in ("x", "y", "z"):
+                if nbr_st.id == norm_chosen:
+                    neighbor_axes.append(nbr_axis)
+                elif chosen_rec is not None:
+                    nbr_rec = idx.get(nbr_st.id)
+                    if (
+                        nbr_rec is not None
+                        and nbr_rec.material == chosen_rec.material
+                        and (
+                            chosen_rec.sub_material is None
+                            or nbr_rec.sub_material is None
+                            or nbr_rec.sub_material == chosen_rec.sub_material
+                        )
+                    ):
+                        neighbor_axes.append(nbr_axis)
+
+    face_attr = getattr(attr, "face", None)
+    raw_role = str(getattr(attr, "role", None) or "").strip().lower()
+    long_horiz_axis = "x" if world_bounds.size.x >= world_bounds.size.z else "z"
+
+    if face_attr in ("north", "south", "east", "west", "up", "down"):
+        primary_faces: tuple[str, ...] = (str(face_attr),)
+    elif "floor" in raw_role or "roof" in raw_role:
+        primary_faces = ("up",)
+    elif "ceiling" in raw_role:
+        primary_faces = ("down",)
+    else:
+        horiz_exposed = [f for f in ("south", "north", "east", "west") if f in exposed_areas]
+        if horiz_exposed:
+            primary_faces = tuple(horiz_exposed)
+        elif "up" in exposed_areas:
+            primary_faces = ("up",)
+        elif "down" in exposed_areas:
+            primary_faces = ("down",)
+        else:
+            primary_faces = ("south",)
+
+    if "floor" in raw_role:
+        eff_role = "floor"
+    elif "roof" in raw_role:
+        eff_role = "roof"
+    elif "ceiling" in raw_role:
+        eff_role = "ceiling"
+    elif "foundation" in raw_role or "plinth" in raw_role:
+        eff_role = "foundation"
+    elif "gable" in raw_role:
+        eff_role = "gable_wall"
+    elif raw_role:
+        eff_role = raw_role
+    else:
+        eff_role = "floor" if primary_faces[0] in ("up", "down") else "wall"
+
+    ref_partner: BlockState | None = original if original.id != norm_chosen else None
+    ctx = OrientationContext(
+        role=eff_role,
+        primary_faces=primary_faces,
+        exposed_areas=exposed_areas,
+        long_horiz_axis=long_horiz_axis,  # type: ignore[arg-type]
+        reference_partner=ref_partner,
+        neighbor_axes=tuple(neighbor_axes),
+    )
+    eval_res = evaluate_axis_orientation(norm_chosen, ctx, idx)
+    target_id = eval_res.resolved_state.id
+    chosen_axis = eval_res.chosen_axis
+
+    rec_target = idx.get(target_id)
+    default_axis = rec_target.default_properties.get("axis", "y") if rec_target is not None else "y"
+    base_non_axis_props = {k: v for k, v in orig_props.items() if k != "axis"}
+    if (
+        not eval_res.used_six_sided_protection
+        and chosen_axis == default_axis
+        and chosen_axis == "y"
+        and "axis" not in orig_props
+    ):
+        resolved_state = BlockState(target_id, original.properties)
+    else:
+        merged_props = tuple(sorted({**base_non_axis_props, "axis": chosen_axis}.items()))
+        resolved_state = BlockState(target_id, merged_props)
+
+    end_penalty = 0.0
+    if eval_res.end_exposure_ratio > 0.0 and not eval_res.used_six_sided_protection:
+        d_end = compute_end_face_discord(target_id, idx)
+        end_penalty = round(d_end * eval_res.end_exposure_ratio, 6)
+
+    return resolved_state, end_penalty
+
+
 def resolve_oriented_replacement_state(
     original: BlockState,
     chosen_id: str,
@@ -1889,97 +2137,20 @@ def resolve_oriented_replacement_state(
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
 ) -> BlockState:
-    """無軸面材から軸付き木材への置換時に水平接線軸を付与し、木口露出を防止する。
-
-    - 既に ``axis`` を持つ構造軸材、および ``pillar`` / ``beam`` / ``trim`` 構造ロールセルは
-      壁面水平化の対象外とし、軸付き構造材が無軸ブロックへ誤置換されることも防止する。
-    - 水平接線軸の自動付与対象は軸付き木材（``_AXIS_WOOD_SUFFIXES`` かつ ``material == "wood"``）に
-      限定し、``deepslate`` や ``quartz_pillar`` 等の非木材軸付きブロックを水平化しない。
-    - 無軸面材 → 軸付き木材への置換時は、壁面 ``face``（未設定時は水平露出）から
-      ``north/south -> axis="x"``, ``east/west -> axis="z"`` を割り当て、床・屋根は
-      水平長辺軸（``axis="x"`` または ``"z"``、``axis="y"`` 禁止）を割り当てる。
-    - 木口材（``*_log`` / ``stripped_*_log`` / ``*_stem`` / ``stripped_*_stem``）の端面隣接セルが
-      空気または非完全不透過フルキューブ（ガラス・階段・ハーフ・柵・蝋燭・棚・金床等）であれば、
-      同一ルール内の 6 面同質材（``stripped_*_wood`` / ``*_wood`` 等）へ自動切替し、
-      該当がなければ元ブロックを維持する。
-    """
-    norm_chosen = normalize_block_id(chosen_id)
-    orig_props = dict(original.properties)
-    if "axis" in orig_props:
-        return BlockState(norm_chosen, original.properties)
-
-    # pillar / beam / trim 構造ロールは axis 省略時でも構造軸を保護する
-    if _is_structural_axis_cell(attr):
-        if _block_has_axis_property(
-            original.id, block_index=block_index, block_data=block_data
-        ) and not _block_has_axis_property(
-            norm_chosen, block_index=block_index, block_data=block_data
-        ):
-            return original
-        return BlockState(norm_chosen, original.properties)
-
-    # 水平接線軸の自動付与は軸付き木材のみに限定する（deepslate / quartz_pillar 等は対象外）
-    if not _is_axis_wood_block(norm_chosen, block_index=block_index, block_data=block_data):
-        return BlockState(norm_chosen, original.properties)
-
-    face = getattr(attr, "face", None)
-    role = str(getattr(attr, "role", None) or "")
-    long_horiz_axis = "x" if world_bounds.size.x >= world_bounds.size.z else "z"
-
-    if face in ("north", "south"):
-        axis = "x"
-    elif face in ("east", "west"):
-        axis = "z"
-    elif face in ("up", "down") or "floor" in role or "roof" in role:
-        axis = long_horiz_axis
-    else:
-        # _NEIGHBORS: 0=east, 1=west, 2=up, 3=down, 4=south, 5=north
-        ns_exposed = bool(exposure_bits & ((1 << 4) | (1 << 5)))
-        ew_exposed = bool(exposure_bits & ((1 << 0) | (1 << 1)))
-        if ns_exposed and not ew_exposed:
-            axis = "x"
-        elif ew_exposed and not ns_exposed:
-            axis = "z"
-        else:
-            axis = long_horiz_axis
-
-    target_id = norm_chosen
-    if _has_end_grain_wood(target_id):
-        axis_offsets = (
-            (Vec3(1, 0, 0), Vec3(-1, 0, 0))
-            if axis == "x"
-            else (
-                (Vec3(0, 0, 1), Vec3(0, 0, -1))
-                if axis == "z"
-                else (Vec3(0, 1, 0), Vec3(0, -1, 0))
-            )
-        )
-        end_grain_exposed = False
-        for offset in axis_offsets:
-            nbr_pos = pos + offset
-            if not world_bounds.contains(nbr_pos):
-                end_grain_exposed = True
-                break
-            nbr_state = volume.get(nbr_pos)
-            if not is_opaque_full_cube(nbr_state, block_index=block_index, block_data=block_data):
-                end_grain_exposed = True
-                break
-
-        if end_grain_exposed:
-            expected_six_sided = _derive_six_sided_wood_id(target_id)
-            if expected_six_sided is None:
-                return original
-            exists_in_store = (
-                expected_six_sided in block_data.get("blocks", {})
-                if block_data is not None
-                else (default_block_index() if block_index is None else block_index).get(expected_six_sided) is not None
-            )
-            if not exists_in_store:
-                return original
-            target_id = expected_six_sided
-
-    merged_props = tuple(sorted({**orig_props, "axis": axis}.items()))
-    return BlockState(target_id, merged_props)
+    """全 74 種 axis ブロック共通の 5 要素統一連続スコアで最適軸と 6 面保護昇格を決定する。"""
+    resolved_state, _ = _evaluate_oriented_replacement_state(
+        original,
+        chosen_id,
+        pos=pos,
+        volume=volume,
+        world_bounds=world_bounds,
+        attr=attr,
+        exposure_bits=exposure_bits,
+        candidate_layers=candidate_layers,
+        block_index=block_index,
+        block_data=block_data,
+    )
+    return resolved_state
 
 
 def shader_required_halo(shader: MaterialShader) -> int:
@@ -1988,7 +2159,7 @@ def shader_required_halo(shader: MaterialShader) -> int:
     needs_exposure = False
     for rule in shader.rules:
         radius = max(radius, rule.water_radius)
-        if rule.top_exposure_weight > 0.0 or rule.top_layers or _rule_uses_axis_wood(rule):
+        if rule.top_exposure_weight > 0.0 or rule.top_layers or _rule_uses_axis_block(rule):
             needs_exposure = True
         if rule.copper_oxidation is not None:
             radius = max(radius, rule.copper_oxidation.water_radius)
@@ -2132,7 +2303,7 @@ def compute_rule_ratio_thresholds(
     ``apply_material_shader(..., ratio_thresholds=...)`` で一括適用との
     100% ビット完全一致および厳密比率保証を両立する。
     """
-    index = default_block_index() if block_index is None else block_index
+    index = _resolve_index_for_orientation(block_index, block_data)
     tile, _ = _to_region_tile(target)
     volume = tile.volume
     if len(volume) == 0:
@@ -2214,10 +2385,10 @@ def compute_rule_ratio_thresholds(
                 water_radius=rule.water_radius,
             )
 
-        _, resolution_layers, damp_cands, top_cands = layers_cache[matched_idx]
+        base_layers_r, resolution_layers, damp_cands, top_cands = layers_cache[matched_idx]
         vol_idx = volume._offset(pos)
         exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
-        primary_st, placeable_vars, _, has_compat = _resolve_texturing_cell_candidates(
+        primary_st, placeable_vars, var_end_penalties, _, has_compat = _resolve_texturing_cell_candidates(
             original,
             resolution_layers,
             rule=rule,
@@ -2250,6 +2421,9 @@ def compute_rule_ratio_thresholds(
             has_damp=bool(damp_cands),
             has_top=bool(top_cands),
         )
+        min_var_pen = _compute_min_var_end_penalty(
+            base_layers_r, placeable_vars, var_end_penalties
+        )
         phi_key: _OrderKey = (
             float(phi_arr[ly_i, lz_i, lx_i]),
             float(tie1_arr[ly_i, lz_i, lx_i]),
@@ -2274,6 +2448,8 @@ def compute_rule_ratio_thresholds(
                 psi_key=psi_key,
                 primary_state=primary_st,
                 placeable_vars=placeable_vars,
+                var_end_penalties=var_end_penalties,
+                min_var_end_penalty=min_var_pen,
                 in_gradient_support=in_support,
                 damp_env=damp_env,
                 top_env=top_env,
@@ -2333,7 +2509,7 @@ def apply_material_shader(
     - 明示カスタムシェーダに異加工度混合が含まれる場合も適用は遮断せず、
       構造化警告（``MixingNotice``）を ``report.warnings`` および ``warnings_out`` へ返す。
     """
-    index = default_block_index() if block_index is None else block_index
+    index = _resolve_index_for_orientation(block_index, block_data)
     mixing_warnings = inspect_shader_mixing(shader, block_index=index)
     if warnings_out is not None and mixing_warnings:
         warnings_out.extend(mixing_warnings)
@@ -2486,9 +2662,9 @@ def apply_material_shader(
                     water_radius=rule.water_radius,
                 )
 
-            _, resolution_layers, damp_cands, top_cands = texturing_layers_cache[matched_idx]
+            base_layers_r, resolution_layers, damp_cands, top_cands = texturing_layers_cache[matched_idx]
             exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
-            primary_st, placeable_vars, sk, has_compat = _resolve_texturing_cell_candidates(
+            primary_st, placeable_vars, var_end_penalties, sk, has_compat = _resolve_texturing_cell_candidates(
                 original,
                 resolution_layers,
                 rule=rule,
@@ -2532,6 +2708,9 @@ def apply_material_shader(
                 has_damp=bool(damp_cands),
                 has_top=bool(top_cands),
             )
+            min_var_pen = _compute_min_var_end_penalty(
+                base_layers_r, placeable_vars, var_end_penalties
+            )
             phi_key: _OrderKey = (
                 float(phi_arr[ly_i, lz_i, lx_i]),
                 float(tie1_arr[ly_i, lz_i, lx_i]),
@@ -2556,6 +2735,8 @@ def apply_material_shader(
                     psi_key=psi_key,
                     primary_state=primary_st,
                     placeable_vars=placeable_vars,
+                    var_end_penalties=var_end_penalties,
+                    min_var_end_penalty=min_var_pen,
                     in_gradient_support=in_support,
                     damp_env=damp_env,
                     top_env=top_env,

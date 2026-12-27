@@ -116,6 +116,14 @@ from worldforge.ir.normalizer import (
     make_wall_frame,
     normalize_authoring_ir,
 )
+from worldforge.ir.orientation import (
+    AxisOrientationEvaluation,
+    OrientationContext,
+    compute_end_face_discord,
+    evaluate_axis_orientation,
+    find_six_sided_sibling,
+    is_six_face_uniform,
+)
 from worldforge.ir.parts import compile_part, resolve_part_template
 from worldforge.ir.primitives import (
     CylinderOpening,
@@ -286,6 +294,7 @@ __all__ = [
     "AutoStateLinker",
     "AutoStateResult",
     "AxisKind",
+    "AxisOrientationEvaluation",
     "BoundaryContinuityReport",
     "BoundaryIssue",
     "BuildingDecorationProfile",
@@ -332,6 +341,7 @@ __all__ = [
     "NormalizedPart",
     "NormalizedRoof",
     "NormalizedStory",
+    "OrientationContext",
     "PlazaSpec",
     "PlinthSpec",
     "PlotSpec",
@@ -393,6 +403,7 @@ __all__ = [
     "compute_boundary_distances",
     "compute_chebyshev_distance_field",
     "compute_directional_accent_adjustment",
+    "compute_end_face_discord",
     "compute_euclidean_distance_field",
     "compute_exposure_mask",
     "compute_gable_multi_envelope",
@@ -412,6 +423,7 @@ __all__ = [
     "estimate_weather_memory",
     "eval_profile_curve",
     "eval_roof_rise",
+    "evaluate_axis_orientation",
     "evaluate_building_decoration",
     "evaluate_large_terrain_2d",
     "evaluate_terrain_decoration",
@@ -420,6 +432,7 @@ __all__ = [
     "extract_surface_heightmap",
     "fbm_2d",
     "fbm_3d",
+    "find_six_sided_sibling",
     "fuse_building_on_terrain",
     "generate_arch",
     "generate_basic_terrain",
@@ -440,6 +453,7 @@ __all__ = [
     "is_non_architectural_mixing_block",
     "is_non_architectural_palette_candidate",
     "is_shape_and_property_compatible",
+    "is_six_face_uniform",
     "is_solid_ground_block",
     "is_structural_solid_block",
     "list_building_presets",
