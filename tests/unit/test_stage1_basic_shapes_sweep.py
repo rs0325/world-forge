@@ -660,7 +660,7 @@ def test_sweep_section_extrusion_widths_2_to_15_and_4_cardinals() -> None:
 
     for length in _RADII_AND_WIDTHS:
         for direction in _CARDINALS:
-            # A) 直線軸押し出し + Transform.apply_state による axis / facing 回転検証
+            # A) 直線軸押し出しと明示軸の保持
             vol_str = BlockVolume()
             res_str = extrude_profile_section(
                 vol_str,
@@ -673,8 +673,7 @@ def test_sweep_section_extrusion_widths_2_to_15_and_4_cardinals() -> None:
             assert len(res_str.placed_cells) == length * len(molding_section)
             log_st = vol_str.get(Vec3(0, 0, 0))
             assert log_st is not None
-            expected_axis = "x" if direction in ("east", "west") else "z"
-            assert log_st.get("axis") == expected_axis, f"axis 回転不一致 dir={direction}: {log_st}"
+            assert log_st == log_x, f"明示軸の変化 dir={direction}: {log_st}"
 
             ev_str = _evaluate_basic_shape(
                 vol_str,

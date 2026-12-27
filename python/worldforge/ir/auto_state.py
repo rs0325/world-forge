@@ -163,19 +163,22 @@ class AutoStateLinker:
         halo_source: Volume | None = None,
         locked_positions: Collection[Vec3] | None = None,
         target_bounds: AABB | None = None,
+        target_positions: Collection[Vec3] | None = None,
     ) -> AutoStateResult:
-        """``BlockVolume`` または ``RegionVolume`` へ接続・状態自動解決を適用する。"""
+        """周囲の状態を参照して接続を解決する。指定時は ``target_positions`` のみ更新する。"""
         if isinstance(volume, RegionVolume):
             source = halo_source if halo_source is not None else volume
             return self.link_region_volume(
                 volume,
                 halo_source=source,
                 locked_positions=locked_positions,
+                target_positions=target_positions,
             )
         return self.link_block_volume(
             volume,
             locked_positions=locked_positions,
             target_bounds=target_bounds,
+            target_positions=target_positions,
         )
 
     def link_block_volume(
@@ -184,6 +187,7 @@ class AutoStateLinker:
         *,
         locked_positions: Collection[Vec3] | None = None,
         target_bounds: AABB | None = None,
+        target_positions: Collection[Vec3] | None = None,
     ) -> AutoStateResult:
         """非分割の ``BlockVolume`` 全体へ Auto-State を適用する。"""
         snapshot = dict(volume)
@@ -195,6 +199,7 @@ class AutoStateLinker:
             core_box=effective_bounds,
             positions=sorted_positions,
             locked_positions=frozenset(locked_positions) if locked_positions else frozenset(),
+            target_positions=target_positions,
         )
 
     def link_region_volume(
@@ -203,6 +208,7 @@ class AutoStateLinker:
         *,
         halo_source: Volume,
         locked_positions: Collection[Vec3] | None = None,
+        target_positions: Collection[Vec3] | None = None,
     ) -> AutoStateResult:
         """``RegionVolume`` に対し ``halo_source`` を参照して境界整合を保ちつつ適用する。"""
         core_box = target.region
@@ -219,6 +225,7 @@ class AutoStateLinker:
             core_box=core_box,
             positions=positions,
             locked_positions=frozenset(locked_positions) if locked_positions else frozenset(),
+            target_positions=target_positions,
         )
 
     def _run_passes(
@@ -229,9 +236,12 @@ class AutoStateLinker:
         core_box: AABB | None,
         positions: tuple[Vec3, ...],
         locked_positions: frozenset[Vec3],
+        target_positions: Collection[Vec3] | None,
     ) -> AutoStateResult:
+        selected = frozenset(target_positions) if target_positions is not None else None
+
         def in_core(pos: Vec3) -> bool:
-            return core_box is None or core_box.contains(pos)
+            return (core_box is None or core_box.contains(pos)) and (selected is None or pos in selected)
 
         locked_skipped: set[Vec3] = set()
 

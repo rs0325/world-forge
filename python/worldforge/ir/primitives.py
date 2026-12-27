@@ -12,6 +12,10 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from worldforge.blockdata.geometry import visual_shape_for_state
+from worldforge.blockdata.index import BlockIndex, default_block_index
+from worldforge.contracts.types import OPPOSITE_FACE
+from worldforge.ir.auto_state import AutoStateLinker
+from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation
 from worldforge.ir.parts import (
     _compute_mullion_columns,
     _derive_variant_id,
@@ -28,7 +32,7 @@ from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
-from worldforge.storage.volume import Volume
+from worldforge.storage.volume import BlockVolume, Volume
 
 _AIR = BlockState.of("minecraft:air")
 _AIR_IDS = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
@@ -91,6 +95,14 @@ class CylinderOpening:
 
 
 @dataclass(frozen=True, slots=True)
+class SectionContactNotice:
+    """2D 断面で対向面が接触しない隣接セルの座標と理由。"""
+
+    cells: tuple[tuple[int, int], tuple[int, int]]
+    reason: str = "断面内の隣接セルに有効な面接触がない（0px）"
+
+
+@dataclass(frozen=True, slots=True)
 class PrimitiveResult:
     """幾何プリミティブの生成結果サマリ。"""
 
@@ -100,6 +112,7 @@ class PrimitiveResult:
     clearances: tuple[ClearanceReservation, ...] = ()
     landing_cells: tuple[Vec3, ...] = ()
     end_pos: Vec3 | None = None
+    notices: tuple[SectionContactNotice, ...] = ()
 
 
 def _to_block_state(block: BlockState | str) -> BlockState:
@@ -1968,8 +1981,97 @@ _SECTION_ROTATION_TRANSFORMS: dict[str, Transform] = {
 
 
 def _orient_section_state(state: BlockState, seg_dir: str) -> BlockState:
-    """基準進行方向 ``east`` で記述された断面ブロック状態を既存 ``Transform.apply_state`` で回転する。"""
-    return _SECTION_ROTATION_TRANSFORMS[seg_dir].apply_state(state)
+    if state.id.endswith("_stairs") and state.get("facing") is None:
+        state = state.with_property("facing", "north")
+    rotated = _SECTION_ROTATION_TRANSFORMS[seg_dir].apply_state(state)
+    axis = state.get("axis")
+    return rotated if axis is None else rotated.with_property("axis", axis)
+
+
+def _section_miter_shift(direction: str, adjacent: str | None) -> int:
+    if adjacent == _CW[direction]:
+        return -1
+    if adjacent == _CCW[direction]:
+        return 1
+    return 0
+
+
+def _diagnose_section_contacts(
+    section: Mapping[tuple[int, int], BlockState],
+    linker: AutoStateLinker,
+) -> tuple[SectionContactNotice, ...]:
+    from worldforge.verify.contact import VisualShapeCache, is_valid_structural_contact
+
+    sample = BlockVolume()
+    for (s, v), state in section.items():
+        if state.id not in _AIR_IDS:
+            sample.set(Vec3(0, v, s), state)
+            sample.set(Vec3(1, v, s), state)
+    linker.apply(sample)
+    shapes = VisualShapeCache()
+    notices: list[SectionContactNotice] = []
+    for s, v in sorted(section):
+        state = sample.get(Vec3(0, v, s))
+        if state is None:
+            continue
+        for (ns, nv), face in (((s + 1, v), "south"), ((s, v + 1), "up")):
+            neighbor = sample.get(Vec3(0, nv, ns))
+            if neighbor is None:
+                continue
+            try:
+                shape, neighbor_shape = shapes.get(state), shapes.get(neighbor)
+            except WorldForgeError:
+                # 形状データがないブロックの接触画素数は判定できない。
+                continue
+            valid, pixels = is_valid_structural_contact(state, shape, face, neighbor, neighbor_shape)
+            if not valid and pixels == 0:
+                notices.append(SectionContactNotice(((s, v), (ns, nv))))
+    return tuple(notices)
+
+
+def _resolve_section_axes(
+    volume: Volume,
+    placed: dict[Vec3, BlockState],
+    directions: Mapping[Vec3, str],
+    index: BlockIndex,
+) -> None:
+    from worldforge.verify.contact import VisualShapeCache
+
+    shapes = VisualShapeCache()
+    resolved: dict[Vec3, BlockState] = {}
+    for pos, seg_dir in directions.items():
+        state = placed[pos]
+        span_axis = "x" if seg_dir in ("east", "west") else "z"
+        exposed_areas: dict[str, float] = {}
+        neighbor_axes: list[str] = []
+        for face, offset in DIRECTIONS.items():
+            neighbor_pos = pos + offset
+            neighbor = placed[neighbor_pos] if neighbor_pos in placed else volume.get(neighbor_pos)
+            exposed = 256
+            if neighbor is not None and neighbor.id not in _AIR_IDS:
+                try:
+                    exposed -= shapes.get(neighbor).face_pixel_count(OPPOSITE_FACE[face])
+                except WorldForgeError:
+                    # 形状データがない隣接ブロックには端面の被覆を仮定しない。
+                    pass
+                axis = neighbor.get("axis")
+                if axis is not None:
+                    neighbor_axes.append(axis)
+                elif (neighbor_dir := directions.get(neighbor_pos)) is not None:
+                    neighbor_axes.append("x" if neighbor_dir in ("east", "west") else "z")
+            if exposed:
+                exposed_areas[face] = exposed
+
+        context = OrientationContext(
+            role="beam",
+            primary_faces=tuple(face for face in (_CW[seg_dir], _CCW[seg_dir]) if face in exposed_areas),
+            exposed_areas=exposed_areas,
+            long_horiz_axis=span_axis,
+            span_axis=span_axis,
+            neighbor_axes=tuple(neighbor_axes),
+        )
+        resolved[pos] = evaluate_axis_orientation(state, context, index).resolved_state
+    placed.update(resolved)
 
 
 def extrude_profile_section(
@@ -1983,6 +2085,7 @@ def extrude_profile_section(
     block: BlockState | str = "minecraft:stone_bricks",
     corner_mode: str = "miter",
     closed_loop: bool = False,
+    auto_connect: bool = True,
     source_id: str = "primitive.section_extrusion",
 ) -> PrimitiveResult:
     """2D 断面セル列 ``(s, v[, block])`` を指定軸または直交折れ線パスに沿って押し出す。
@@ -1990,6 +2093,10 @@ def extrude_profile_section(
     - ``s``: パス進行方向に対する右方向（``_CW[dir]``）オフセット
     - ``v``: 鉛直 ``+Y`` オフセット
     - ``corner_mode="miter"``: 90度折れ曲がりコーナーで外角の自動連続充填・内角の重複トリミングを行う。
+    - ``auto_connect=True``: 周囲を参照し、この呼び出しで配置したセルの状態を自動接続する。
+      コンパイラで一括接続する場合は ``False`` を指定する。
+    - 明示軸はワールド座標の指定として保持し、軸未指定の軸ブロックは周囲の露出から評価する。
+    - 断面内の 0px 非接触は生成結果の ``notices`` に記録する。
     """
     if not section_cells:
         raise WorldForgeError("section_cells は 1 セル以上が必要です")
@@ -1997,14 +2104,14 @@ def extrude_profile_section(
         raise WorldForgeError(f"corner_mode は miter / none のいずれかが必要です: {corner_mode!r}")
 
     default_state = _to_block_state(block)
-    parsed_section: list[tuple[int, int, BlockState]] = []
+    parsed_section: dict[tuple[int, int], BlockState] = {}
     for item in section_cells:
         if len(item) == 2:
             s_off, v_off = item
-            parsed_section.append((int(s_off), int(v_off), default_state))
+            parsed_section[int(s_off), int(v_off)] = default_state
         elif len(item) == 3:
             s_off, v_off, cell_blk = item
-            parsed_section.append((int(s_off), int(v_off), _to_block_state(cell_blk)))
+            parsed_section[int(s_off), int(v_off)] = _to_block_state(cell_blk)
         else:
             raise WorldForgeError(f"section_cells の要素は (s, v) または (s, v, block) が必要です: {item!r}")
 
@@ -2024,17 +2131,6 @@ def extrude_profile_section(
             raise WorldForgeError(f"direction は north/south/east/west のいずれかが必要です: {direction!r}")
         if length < 1:
             raise WorldForgeError(f"length は 1 以上が必要です: {length}")
-        if length == 1:
-            # 単一スライス配置
-            r_vec = DIRECTIONS[_CW[direction]]
-            placed_single: dict[Vec3, BlockState] = {}
-            for s_off, v_off, st in parsed_section:
-                pos = origin + (r_vec * s_off) + Vec3(0, v_off, 0)
-                placed_single[pos] = _orient_section_state(st, direction)
-            ordered = tuple(sorted(placed_single.keys(), key=lambda p: (p.y, p.z, p.x)))
-            for pos in ordered:
-                volume.set(pos, placed_single[pos], source_id=source_id)
-            return PrimitiveResult(source_id=source_id, placed_cells=ordered, carved_cells=(), end_pos=origin)
         pts = [origin, origin + DIRECTIONS[direction] * (length - 1)]
 
     # 頂点列 -> 水平直交セグメント列へ圧縮正規化
@@ -2055,55 +2151,70 @@ def extrude_profile_section(
         else:
             segments.append((p0, p1, seg_dir, seg_len))
 
-    if not segments:
+    if path is None and length == 1:
+        segments.append((pts[0], pts[0], direction, 0))
+    elif not segments:
         raise WorldForgeError("有効な押し出し区間がありません")
 
+    linker = AutoStateLinker()
+    notices = _diagnose_section_contacts(parsed_section, linker)
+    index = default_block_index()
+    auto_axis_blocks = {
+        state.id
+        for state in parsed_section.values()
+        if state.get("axis") is None
+        and (record := index.get(state.id)) is not None
+        and ("axis" in record.properties or "axis" in record.default_properties)
+    }
     n_seg = len(segments)
     placed_map: dict[Vec3, BlockState] = {}
+    axis_directions: dict[Vec3, str] = {}
+    shifts: list[tuple[int, int]] = []
+    for idx, (_, _, seg_dir, _) in enumerate(segments):
+        prev_dir = segments[idx - 1][2] if idx > 0 or closed_loop else None
+        next_dir = segments[(idx + 1) % n_seg][2] if idx + 1 < n_seg or closed_loop else None
+        shifts.append(
+            (_section_miter_shift(seg_dir, prev_dir), _section_miter_shift(seg_dir, next_dir))
+            if corner_mode == "miter" else (0, 0)
+        )
 
     for idx, (p0, _p1, seg_dir, seg_len) in enumerate(segments):
         d_vec = DIRECTIONS[seg_dir]
         r_vec = DIRECTIONS[_CW[seg_dir]]
+        start_shift, end_shift = shifts[idx]
+        prev_start_shift, prev_end_shift = shifts[idx - 1]
+        _, _, prev_dir, prev_len = segments[idx - 1]
 
-        prev_dir: str | None = None
-        if idx > 0:
-            prev_dir = segments[idx - 1][2]
-        elif closed_loop and n_seg >= 2:
-            prev_dir = segments[-1][2]
-
-        next_dir: str | None = None
-        if idx + 1 < n_seg:
-            next_dir = segments[idx + 1][2]
-        elif closed_loop and n_seg >= 2:
-            next_dir = segments[0][2]
-
-        for s_off, v_off, raw_state in parsed_section:
-            t_start = 0
-            t_end = seg_len
-            if corner_mode == "miter":
-                if prev_dir is not None and prev_dir != seg_dir:
-                    r_prev = DIRECTIONS[_CW[prev_dir]]
-                    dot_prev = r_prev.x * d_vec.x + r_prev.z * d_vec.z
-                    t_start = s_off * dot_prev
-                if next_dir is not None and next_dir != seg_dir:
-                    r_next = DIRECTIONS[_CW[next_dir]]
-                    dot_next = r_next.x * d_vec.x + r_next.z * d_vec.z
-                    t_end = seg_len + s_off * dot_next
-
+        for (s_off, v_off), raw_state in parsed_section.items():
+            t_start = s_off * start_shift
+            t_end = seg_len + s_off * end_shift
             if t_start > t_end:
                 continue
             cell_state = _orient_section_state(raw_state, seg_dir)
+            start_state = cell_state
+            prev_run = prev_len + s_off * (prev_end_shift - prev_start_shift)
+            if start_shift and prev_run > 0 and raw_state.id.endswith("_stairs"):
+                # 退出側が折点の 1 セルだけでも、進入側の向きを保持する。
+                start_state = _orient_section_state(raw_state, prev_dir)
             for t in range(t_start, t_end + 1):
                 pos = p0 + (d_vec * t) + (r_vec * s_off) + Vec3(0, v_off, 0)
-                placed_map[pos] = cell_state
+                placed_map[pos] = start_state if t == t_start else cell_state
+                if raw_state.id in auto_axis_blocks and raw_state.get("axis") is None:
+                    axis_directions[pos] = seg_dir
+                else:
+                    axis_directions.pop(pos, None)
 
+    _resolve_section_axes(volume, placed_map, axis_directions, index)
     placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
     for pos in placed_cells:
         volume.set(pos, placed_map[pos], source_id=source_id)
+    if auto_connect:
+        linker.apply(volume, target_positions=placed_cells)
 
     return PrimitiveResult(
         source_id=source_id,
         placed_cells=placed_cells,
         carved_cells=(),
         end_pos=segments[-1][1],
+        notices=notices,
     )
