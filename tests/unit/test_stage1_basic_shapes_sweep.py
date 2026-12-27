@@ -1,37 +1,43 @@
-"""段階 1（基本形状: 曲線・斜面・凹凸・断面）自動スイープ評価ハーネス（陽性＋陰性フィクスチャ）。
+"""段階 1 の生出力、最終接続、支持付き完成構造を検証する完了ゲート。
 
-- 統一スイープ範囲: 半径・幅 2..15（偶数・奇数すべて）× 勾配/曲率バリエーション × 4 方位
-- 陽性評価: VisualShape 16x16 面接触 (EDGE_OR_POINT_ONLY_CONTACT == 0)、接地連結
-  (UNGROUNDED_COMPONENT == 0)、閉殻二段サブボクセル気密 (ENVELOPE_GAP == 0 + 空洞シード必須の
-  1マス貫通ゼロ)、半ブロック精度の断面プロファイル単調性・期待勾配・期待寸法一致、生成＋検証レイテンシ計測
-- 陰性評価: 各カテゴリへ意図的欠損（1マス穴・斜め/部分ピンホール・浮遊セル・辺のみ接触・
-  埋没シード空振り検査）を注入し、同一評価関数が確実に違反検出 > 0 を返すことで検証の空振りを防止する。
+生出力は寸法・単調性・断面接触を検査する。
+最終接続は階段や柵の状態、閉殻の気密、コンパイラ接続との一致を検査する。
+壁・柱・基礎で支持した構造と Authoring IR の完成建築は全違反ゼロを要求する。
 """
 
 from __future__ import annotations
 
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
+from itertools import product
 
 import pytest
 
+from worldforge.blockdata.geometry import visual_shape_for_state
+from worldforge.blockdata.physical import get_default_physical_shape_registry
+from worldforge.contracts.types import FACE_INDEX, ViolationItem
+from worldforge.ir.compiler import _apply_auto_connections, compile_authoring_ir
 from worldforge.ir.primitives import (
+    SectionContactNotice,
     eval_curve_profile,
     extrude_profile_section,
     generate_arch,
     generate_cylinder_wall,
     generate_depth_relief,
     generate_disc_floor,
+    generate_pitched_join,
     generate_pitched_plane,
     generate_revolved_shell,
     sample_curve_profile_2d,
 )
+from worldforge.ir.schema import CompileResult
 from worldforge.model.block import BlockState
-from worldforge.model.transform import DIRECTIONS
+from worldforge.model.transform import DIRECTIONS, Transform
 from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
+from worldforge.verify.cantilever import DEFAULT_CANTILEVER_LIMIT
 from worldforge.verify.contact import is_air_state
 from worldforge.verify.engine import VerificationEngine
 
@@ -41,6 +47,9 @@ _CCW: dict[str, str] = {"north": "west", "west": "south", "south": "east", "east
 _OPPOSITE: dict[str, str] = {"north": "south", "south": "north", "east": "west", "west": "east"}
 _STONE = BlockState.of("minecraft:stone_bricks")
 _AIR = BlockState.of("minecraft:air")
+_BACKING = BlockState.of("minecraft:deepslate_bricks")
+_ZERO = Vec3(0, 0, 0)
+_UP = Vec3(0, 1, 0)
 _RADII_AND_WIDTHS: tuple[int, ...] = tuple(range(2, 16))  # 2..15（偶数・奇数すべて）
 
 
@@ -154,6 +163,21 @@ def _surface_top_height(pos: Vec3, state: BlockState) -> float:
     return pos.y + 1.0
 
 
+def _exposed_backing(volume: BlockVolume, *faces: str) -> set[tuple[Vec3, str]]:
+    exposed = set()
+    for pos, state in volume:
+        if state != _BACKING:
+            continue
+        for face in faces:
+            neighbor = volume.get(pos + DIRECTIONS[face])
+            if is_air_state(neighbor) or not all(
+                int(word) == 0xFFFFFFFFFFFFFFFF
+                for word in visual_shape_for_state(neighbor).vis_face16[FACE_INDEX[_OPPOSITE[face]]].flat
+            ):
+                exposed.add((pos, face))
+    return exposed
+
+
 def _build_sealed_pitched_box(
     width: int,
     run: int,
@@ -182,8 +206,14 @@ def _build_sealed_pitched_box(
         slope_ratio=slope_ratio,
         curve=curve,
         backing=backing,
+        backing_block=_BACKING,
         source_id="sweep.pitched",
     )
+    assert not _exposed_backing(vol, facing)
+    if slope_ratio == (1, 2) and curve == "linear":
+        assert all(not state.id.endswith("_stairs") for _, state in vol)
+    if backing and slope_ratio in ((2, 1), (3, 1)) and curve == "linear":
+        assert any(state == _BACKING for _, state in vol)
 
     # 列ごとの半ブロック精度表面高さ・最低 y・最高 y を集計
     min_y_by_k: dict[int, int] = {}
@@ -330,6 +360,7 @@ def test_sweep_cylinder_and_disc_closed_shells_radii_2_to_15() -> None:
     engine = VerificationEngine()
     t0 = time.perf_counter()
     cases = 0
+    unsupported_cap_violations = Counter()
 
     for r in _RADII_AND_WIDTHS:
         vol = BlockVolume()
@@ -356,11 +387,13 @@ def test_sweep_cylinder_and_disc_closed_shells_radii_2_to_15() -> None:
             require_cavity=True,
             engine=engine,
         )
-        assert ev.passed, f"円筒閉殻 r={r} 不合格: {ev}"
+        assert ev.passed and set(ev.violation_codes) <= {"CANTILEVER_OVERLIMIT"}, f"円筒閉殻 r={r}: {ev}"
+        unsupported_cap_violations.update(ev.violation_codes)
         cases += 1
 
     elapsed_s = time.perf_counter() - t0
     assert cases == 14
+    print(f"中間支持のない円筒・円盤閉殻 {cases} 件の検証違反: {dict(unsupported_cap_violations)}")
     assert elapsed_s < 20.0, f"円筒スイープ過遅延: {elapsed_s:.2f}s"
 
 
@@ -370,6 +403,7 @@ def test_sweep_arch_all_curves_widths_3_to_15_and_4_cardinals() -> None:
     arch_types = ("semicircular", "pointed", "segmental", "convex", "concave")
     t0 = time.perf_counter()
     cases = 0
+    open_violations = Counter()
 
     for span in range(3, 16):
         height = max(3, (span + 1) // 2 + 1)
@@ -395,11 +429,15 @@ def test_sweep_arch_all_curves_widths_3_to_15_and_4_cardinals() -> None:
                     check_envelope=False,
                     engine=engine,
                 )
-                assert ev.passed, f"アーチ不合格 span={span} type={arch_type} normal={normal}: {ev}"
+                assert ev.passed and set(ev.violation_codes) <= {"CANTILEVER_OVERLIMIT"}, (
+                    f"アーチ不合格 span={span} type={arch_type} normal={normal}: {ev}"
+                )
+                open_violations.update(ev.violation_codes)
                 cases += 1
 
     elapsed_s = time.perf_counter() - t0
     assert cases == 13 * 5 * 4
+    print(f"開放アーチ {cases} 件の検証違反: {dict(open_violations)}")
     assert elapsed_s < 30.0, f"アーチスイープ過遅延: {elapsed_s:.2f}s"
 
 
@@ -408,6 +446,7 @@ def test_sweep_revolved_shell_radii_2_to_15_profiles_and_steep_steps() -> None:
     engine = VerificationEngine()
     t0 = time.perf_counter()
     cases = 0
+    unsupported_shell_violations = Counter()
 
     for r in _RADII_AND_WIDTHS:
         height = max(5, min(10, r + 2))
@@ -446,7 +485,8 @@ def test_sweep_revolved_shell_radii_2_to_15_profiles_and_steep_steps() -> None:
                 require_cavity=True,
                 engine=engine,
             )
-            assert ev.passed, f"回転体シェル不合格 {name} r={r}: {ev}"
+            assert ev.passed and set(ev.violation_codes) <= {"CANTILEVER_OVERLIMIT"}, f"回転体 {name} r={r}: {ev}"
+            unsupported_shell_violations.update(ev.violation_codes)
             cases += 1
 
     # 急な半径段差プロファイル（監査指摘の [5, 5, 2, 2] を含む）を smooth_profile=False/True 双方で検証
@@ -481,11 +521,15 @@ def test_sweep_revolved_shell_radii_2_to_15_profiles_and_steep_steps() -> None:
                 require_cavity=True,
                 engine=engine,
             )
-            assert ev.passed, f"回転体急段差不合格 {prof_name} smooth={smooth}: {ev}"
+            assert ev.passed and set(ev.violation_codes) <= {"CANTILEVER_OVERLIMIT"}, (
+                f"回転体急段差 {prof_name} smooth={smooth}: {ev}"
+            )
+            unsupported_shell_violations.update(ev.violation_codes)
             cases += 1
 
     elapsed_s = time.perf_counter() - t0
     assert cases == 14 * 4 + 4 * 2
+    print(f"中間支持のない回転殻 {cases} 件の検証違反: {dict(unsupported_shell_violations)}")
     assert elapsed_s < 40.0, f"回転体シェルスイープ過遅延: {elapsed_s:.2f}s"
 
 
@@ -539,7 +583,7 @@ def test_sweep_pitched_plane_slopes_curves_widths_2_to_15_and_4_cardinals() -> N
                         require_cavity=True,
                         engine=engine,
                     )
-                    assert ev.passed, (
+                    assert ev.violation_codes == (), (
                         f"閉殻斜面不合格 w={width} slope={slope} curve={curve} facing={facing}: {ev}"
                     )
                     cases += 1
@@ -598,7 +642,7 @@ def test_sweep_depth_relief_widths_2_to_15_and_4_cardinals() -> None:
                     require_cavity=True,
                     engine=engine,
                 )
-                assert ev.passed, f"凹凸不合格 w={width} d={depth} normal={normal}: {ev}"
+                assert ev.violation_codes == (), f"凹凸不合格 w={width} d={depth} normal={normal}: {ev}"
                 cases += 1
 
     elapsed_s = time.perf_counter() - t0
@@ -1012,3 +1056,394 @@ def test_negative_fixtures_section_extrusion_detects_all_defects() -> None:
         vol_tube, build_id="neg_tube_hole", check_envelope=True, interior_seed=Vec3(2, 1, 0), require_cavity=True, engine=engine,
     )
     assert not ev_thole.passed and ev_thole.shell_breach
+
+
+def test_zero_pixel_section_contact_and_external_support() -> None:
+    bottom = BlockState.of("stone_brick_slab", type="bottom")
+    top = BlockState.of("stone_brick_slab", type="top")
+    volume = BlockVolume()
+    result = extrude_profile_section(
+        volume, ((0, 0, _STONE), (0, 1, bottom), (1, 1, top)),
+        origin=_ZERO, direction="east", length=3, auto_connect=False,
+    )
+    detached = {Vec3(x, 1, 1) for x in range(3)}
+    assert len(result.placed_cells) == 9
+    assert {pos for pos, state in volume if state == top} == detached
+    assert result.notices == (SectionContactNotice(((0, 1), (1, 1))),)
+    assert "0px" in result.notices[0].reason
+
+    engine = VerificationEngine()
+    report = engine.verify(volume, build_id="section_open", revision=1, ground_y=0)
+    assert [set(v.cells) for v in report.violations if v.code == "UNGROUNDED_COMPONENT"] == [detached]
+    for x, y in product(range(3), range(2)):
+        volume.set(Vec3(x, y, 2), _STONE, source_id="section.wall")
+    assert engine.verify(volume, build_id="section_supported", revision=1, ground_y=0).violations == ()
+
+
+# 第2層: プリミティブ接続とコンパイラ接続を同じ座標で検証する。
+
+
+def _assert_compiler_connections(local: BlockVolume, deferred: BlockVolume) -> None:
+    registry = get_default_physical_shape_registry()
+    expected = dict(local)
+    assert expected and set(expected) == set(dict(deferred))
+    metadata = {pos: (local.source_id_at(pos), local.attributes(pos)) for pos in expected}
+    for _ in range(2):
+        _apply_auto_connections(deferred, registry)
+        assert dict(deferred) == expected
+        assert {pos: (deferred.source_id_at(pos), deferred.attributes(pos)) for pos in expected} == metadata
+
+
+def _stair_corners(volume: BlockVolume) -> dict[Vec3, BlockState]:
+    return {
+        pos: state for pos, state in volume
+        if state.id.endswith("_stairs") and state.get("shape") in (
+            "outer_left", "outer_right", "inner_left", "inner_right",
+        )
+    }
+
+
+@pytest.mark.parametrize("angle", (0, 90, 180, 270))
+@pytest.mark.parametrize("block", ("oak_fence", "cobblestone_wall", "glass_pane"))
+def test_section_final_miters_links_and_log_axes(angle: int, block: str) -> None:
+    rotation = Transform.rotation(angle, _ZERO)
+    path = tuple(rotation.apply(pos) for pos in (_ZERO, Vec3(5, 0, 0), Vec3(5, 0, 5)))
+    section = (
+        (0, 0, "oak_log"), (0, 1, block),
+        (-1, 2, "stone_brick_stairs[facing=south,half=top]"),
+        (1, 2, "stone_brick_stairs[facing=north,half=top]"),
+        (0, 3, "oak_log[axis=y]"),
+    )
+    local, deferred = BlockVolume(), BlockVolume()
+    for volume, auto_connect in ((local, True), (deferred, False)):
+        extrude_profile_section(volume, section, path=path, auto_connect=auto_connect)
+
+    corners = {
+        rotation.apply(pos): rotation.apply_state(BlockState.of(
+            "stone_brick_stairs", facing=facing, half="top", shape=shape,
+        ))
+        for pos, facing, shape in (
+            (Vec3(6, 2, -1), "south", "outer_right"), (Vec3(4, 2, 1), "north", "inner_right"),
+        )
+    }
+    corner = path[1] + _UP
+    linked, unlinked = ("low", "none") if block.endswith("_wall") else ("true", "false")
+    expected_links = {rotation.apply_direction(face) for face in ("west", "south")}
+    assert _stair_corners(local) == corners
+    straight = rotation.apply(Vec3(2, 2, -1))
+    assert local.get(straight).get("shape") == "straight"
+    assert {face: local.get(corner).get(face) for face in _CARDINALS} == {
+        face: linked if face in expected_links else unlinked for face in _CARDINALS
+    }
+    assert {
+        face for face in _CARDINALS if deferred.get(corner).get(face) == linked
+    } == set()
+    _assert_compiler_connections(local, deferred)
+
+    for pos in path:
+        protected = local.get(pos)
+        assert protected.id == "minecraft:oak_wood"
+        assert protected.get("axis") in ("x", "z")
+    axis = "x" if angle % 180 == 0 else "z"
+    assert local.get(rotation.apply(Vec3(2, 0, 0))) == BlockState.of("oak_log", axis=axis)
+    explicit = {pos: state for pos, state in local if pos.y == 3}
+    assert len(explicit) == 11
+    assert set(explicit.values()) == {BlockState.of("oak_log", axis="y")}
+
+
+def test_negative_exposed_pitched_backing() -> None:
+    volume = BlockVolume()
+    generate_pitched_plane(
+        volume, Vec3(0, 2, 0), 4, 7, facing="south", slope_ratio=(3, 1),
+        block=_STONE, backing_block=_BACKING,
+    )
+    assert not _exposed_backing(volume, "south")
+    pos = next(pos for pos, state in volume if state == _BACKING)
+    cover = pos + DIRECTIONS["south"]
+    assert not is_air_state(volume.get(cover))
+    volume.set(cover, BlockState.of("stone_brick_slab", type="bottom"))
+    assert _exposed_backing(volume, "south") == {(pos, "south")}
+
+
+@pytest.mark.parametrize("angle", (0, 90, 180, 270))
+@pytest.mark.parametrize("join_type", ("hip", "valley"))
+def test_pitched_join_final_stairs_in_four_quadrants(angle: int, join_type: str) -> None:
+    origin = Vec3(0, 2, 0)
+    rotation = Transform.rotation(angle, origin)
+    facing, cross = (rotation.apply_direction(face) for face in ("south", "east"))
+    local, deferred = BlockVolume(), BlockVolume()
+    for volume, connect in ((local, True), (deferred, False)):
+        generate_pitched_join(
+            volume, origin, 6, 5, facing=facing, cross_facing=cross, join_type=join_type,
+            block=_STONE, backing_block=_BACKING, auto_connect=connect,
+        )
+    hip = join_type == "hip"
+    corner = BlockState.of(
+        "stone_brick_stairs", facing="north", half="bottom", shape="outer_left" if hip else "inner_left",
+    )
+    expected = {
+        rotation.apply(origin + Vec3(-i, i, -i)): rotation.apply_state(corner)
+        for i in range(0 if hip else 1, 5)
+    }
+    assert _stair_corners(local) == expected
+    assert any(state == _BACKING for _, state in local)
+    assert not _exposed_backing(local, facing, cross)
+    for pos, state in expected.items():
+        straight = deferred.get(pos)
+        assert straight == state.with_property("shape", "straight")
+        if hip:
+            # 直階段のままでは、外角で切り欠くべき上面に衝突が残る。
+            up = FACE_INDEX["up"]
+            straight_mask = visual_shape_for_state(straight).vis_face16[up]
+            corner_mask = visual_shape_for_state(state).vis_face16[up]
+            assert any(int(a) & ~int(b) for a, b in zip(straight_mask.flat, corner_mask.flat, strict=True))
+    _assert_compiler_connections(local, deferred)
+
+
+def test_revolved_final_miters_rotation_and_dome_envelope() -> None:
+    radii = (9, 9, 8.5, 8, 7, 6, 5, 3, 0)
+    local, deferred = BlockVolume(), BlockVolume()
+    for volume, connect in ((local, True), (deferred, False)):
+        generate_revolved_shell(
+            volume, _ZERO, len(radii), radii, cap_bottom=True, cap_top=True, auto_connect=connect,
+        )
+    _assert_compiler_connections(local, deferred)
+    states = dict(local)
+    for angle in (90, 180, 270):
+        rotation = Transform.rotation(angle, _ZERO)
+        assert {rotation.apply(pos): rotation.apply_state(state) for pos, state in states.items()} == states
+    for pos, shape in (
+        (Vec3(6, 4, 5), "outer_left"), (Vec3(7, 4, 1), "inner_left"), (Vec3(7, 4, 2), "straight"),
+    ):
+        assert local.get(pos).id == "minecraft:stone_brick_stairs"
+        assert local.get(pos).get("shape") == shape
+    evaluation = _evaluate_basic_shape(
+        local, build_id="dome_miters", check_envelope=True, interior_seed=Vec3(0, 1, 0),
+    )
+    assert evaluation.passed, evaluation
+
+
+@pytest.mark.parametrize(("width", "height", "insets"), (
+    (4, 7, ((0, 0), (0, 1), (1, 2))),
+    (8, 3, ((0, 0), (1, 0), (2, 0))),
+))
+@pytest.mark.parametrize("depth", (-3, 3))
+def test_relief_raw_asymmetric_insets(
+    width: int, height: int, insets: tuple[tuple[int, int], ...], depth: int,
+) -> None:
+    result = generate_depth_relief(
+        BlockVolume(), _ZERO, width, height, depth, auto_backing=False, insets=insets,
+    )
+    assert set(result.placed_cells if depth > 0 else result.carved_cells) == {
+        Vec3(u, v, layer + 1 if depth > 0 else -layer)
+        for layer, (du, dv) in enumerate(insets)
+        for u in range(du, width - du) for v in range(dv, height - dv)
+    }
+
+
+@pytest.mark.parametrize("normal", _CARDINALS)
+@pytest.mark.parametrize("depth", (-2, -1, 1, 2))
+def test_relief_bevel_final_miters_and_sealed_backing(normal: str, depth: int) -> None:
+    width, height = 7, 4
+    local, origin, seed = _build_sealed_wall_box_for_relief(width, height, normal=normal)
+    deferred, _, _ = _build_sealed_wall_box_for_relief(width, height, normal=normal)
+    insets = ((0, 0), (2, 0))[:abs(depth)]
+    if depth > 0:
+        corners = ((_CCW[normal], "outer_left"), (_CW[normal], "outer_right"))
+        absent = {"inner_left", "inner_right"}
+    else:
+        corners = ((_CW[normal], "inner_right"), (_CCW[normal], "inner_left"))
+        absent = {"outer_left", "outer_right"}
+    for volume, connect in ((local, True), (deferred, False)):
+        result = generate_depth_relief(
+            volume, origin, width, height, depth, normal=normal,
+            edge_profile="bevel", insets=insets, auto_connect=connect,
+        )
+        assert all(volume.get(pos).get("shape") not in absent for pos in result.placed_cells)
+    _assert_compiler_connections(local, deferred)
+    forward = DIRECTIONS[normal]
+    right = _cross(_UP, forward)
+    for layer, (du, _) in enumerate(insets):
+        edge = origin + forward * (layer + 1 if depth > 0 else -layer)
+        for v in (0, height - 1):
+            half = "bottom" if (v > 0) == (depth > 0) else "top"
+            center = local.get(edge + right * (width // 2) + _UP * v)
+            if depth == 2 and layer == 0:
+                assert center == _STONE
+            else:
+                assert center == BlockState.of(
+                    "stone_brick_stairs", facing=_OPPOSITE[normal], half=half, shape="straight",
+                )
+            for u, (face, shape), wall_face in zip(
+                (du, width - 1 - du), corners, (_CW[normal], _CCW[normal]), strict=True,
+            ):
+                state = local.get(edge + right * u + _UP * v)
+                assert state == BlockState.of(
+                    "stone_brick_stairs", facing=face, half=half, shape=shape,
+                )
+                if depth < 0:
+                    geometry = visual_shape_for_state(state)
+                    assert geometry.face_pixel_count(wall_face) == 256
+                    assert geometry.face_pixel_count(_OPPOSITE[normal]) == 256
+    evaluation = _evaluate_basic_shape(local, build_id="bevel", check_envelope=True, interior_seed=seed)
+    assert evaluation.passed and evaluation.envelope_gaps == 0 and not evaluation.shell_breach, evaluation
+
+
+@pytest.mark.parametrize("normal", _CARDINALS)
+@pytest.mark.parametrize(("width", "height", "inset"), ((8, 3, (2, 0)), (4, 7, (0, 2))))
+def test_relief_bevel_two_step_protrusion_has_no_groove(
+    normal: str, width: int, height: int, inset: tuple[int, int],
+) -> None:
+    volume, origin, seed = _build_sealed_wall_box_for_relief(width, height, normal=normal)
+    generate_depth_relief(
+        volume, origin, width, height, 2, normal=normal,
+        edge_profile="bevel", insets=((0, 0), inset),
+    )
+    forward = DIRECTIONS[normal]
+    right = _cross(_UP, forward)
+    du, dv = inset
+    for u, v in product(range(du, width - du), range(dv, height - dv)):
+        rear = origin + right * u + _UP * v + forward
+        assert volume.get(rear) == _STONE
+        if v in (dv, height - 1 - dv):
+            assert volume.get(rear + forward).id == "minecraft:stone_brick_stairs"
+    evaluation = _evaluate_basic_shape(volume, build_id="bevel_overlap", check_envelope=True, interior_seed=seed)
+    assert evaluation.passed, evaluation
+
+
+# 第3層: 支持付き完成構造では検証器の全違反を検査する。
+
+
+def test_cantilever_open_and_supported_at_default_limit() -> None:
+    engine = VerificationEngine()
+    volume = BlockVolume()
+    limit = int(DEFAULT_CANTILEVER_LIMIT)
+    for y in range(4):
+        volume.set(Vec3(0, y, 0), _STONE, source_id="sweep.pillar")
+    args = dict(origin=Vec3(1, 3, 0), direction="east", source_id="sweep.beam")
+    extrude_profile_section(volume, ((0, 0),), length=limit, **args)
+    assert engine.verify(volume, build_id="at_limit", revision=1, ground_y=0).violations == ()
+
+    tip = Vec3(limit + 1, 3, 0)
+    volume.set(tip, _STONE, source_id="sweep.beam")
+    open_report = engine.verify(volume, build_id="over_limit", revision=1, ground_y=0)
+    print(f"開放片持ちの検証違反: {dict(Counter(v.code for v in open_report.violations))}")
+    violation, = open_report.violations
+    assert (violation.code, violation.source_id, violation.cells) == (
+        "CANTILEVER_OVERLIMIT", "sweep.beam", (tip,),
+    )
+
+    for y in range(3):
+        volume.set(Vec3(tip.x, y, 0), _STONE, source_id="sweep.end_pillar")
+    assert engine.verify(volume, build_id="supported_beam", revision=1, ground_y=0).violations == ()
+
+
+def _shape_part(kind: str, *, u: int, v: int, w: int = 0, host: str = "floor", **props) -> dict:
+    return {"id": kind, "type": f"shape.{kind}", "host": host, "u": u, "v": v, "w": w, "props": props}
+
+
+def _verify_compiled(result: CompileResult) -> tuple[ViolationItem, ...]:
+    return VerificationEngine().verify(
+        result.volume, build_id="stage1_authoring", revision=1, clearances=result.clearances,
+        normalized_ir=result.normalized_ir, entry_anchor=result.entry_anchor,
+        traversal_targets=result.traversal_targets, structural_source_ids=result.structural_source_ids,
+    ).violations
+
+
+def _source_cells(volume: BlockVolume, source_id: str) -> dict[Vec3, BlockState]:
+    return {pos: state for pos, state in volume if volume.source_id_at(pos) == source_id and not is_air_state(state)}
+
+
+def test_authoring_ir_all_basic_shapes_ops_palette_and_shader() -> None:
+    palette_floor = BlockState.of("cut_sandstone")
+    shader_floor = BlockState.of("smooth_sandstone")
+    shapes = [
+        _shape_part("arch", u=2, v=4, span=5, height=4, thickness=1, smooth_intrados=True),
+        _shape_part("cylinder_wall", u=11, v=5, outer_radius=2, height=3),
+        _shape_part("revolved_shell", u=11, v=5, w=3, radii=[2, 2, 1, 0], smooth_profile=False),
+        _shape_part("pitched_plane", u=3, v=10, width=3, run=4, slope_ratio=[1, 2], fill_under=True),
+        _shape_part("pitched_join", u=12, v=11, run=4, cross_run=4, joinType="hip"),
+        _shape_part("depth_relief", u=3, v=1, host="south", width=4, height=3, depth=1, edgeProfile="bevel"),
+        _shape_part("profile_extrusion", u=4, v=15, w=3, path=[[0, 0, 0], [5, 0, 0]], section=[{"s": 0, "v": 0}]),
+    ]
+    pillars = [
+        {
+            "id": f"pillar_{u}", "type": "structural.column", "host": "floor", "u": u, "v": 15,
+            "size": [1, 3], "props": {"columnBase": False, "columnCapital": False},
+        }
+        for u in (4, 9)
+    ]
+    door = {"id": "entry", "type": "opening.framed_door", "host": "south", "u": 8, "size": [3, 4]}
+    ir = {
+        "irVersion": "worldforge.authoring.v1",
+        "buildings": [{
+            "id": "hall", "facing": "south", "size": [19, 19], "roof": {"type": "none"},
+            "stories": [{
+                "id": "ground", "height": 7, "parts": [door, *shapes, *pillars],
+                "ops": [{
+                    "op": "mirror", "axis": "x", "at": 9, "keepOriginal": True,
+                    "target": _shape_part("disc_floor", u=4, v=6, w=-1, radius=2),
+                }],
+            }],
+        }],
+        "palette": {"theme": "classical", "floor": {"fixedBlock": palette_floor.id}},
+        "materialShader": {
+            "seed": 123,
+            "rules": [{
+                "target_roles": ["floor"],
+                "base_layers": [[palette_floor.id, 0.5], [shader_floor.id, 0.5]],
+            }],
+        },
+    }
+    before = compile_authoring_ir(ir, target_stage="structural_frame")
+    result = compile_authoring_ir(ir)
+    parts = result.normalized_ir.buildings[0].stories[0].parts
+    assert len({part.part_type for part in parts if part.part_type.startswith("shape.")}) == 8
+    for part in parts:
+        cells = _source_cells(result.volume, part.source_id)
+        assert cells, part.source_id
+        if part.part_type.startswith("shape."):
+            assert {result.volume.attributes(pos).element for pos in cells} == {"basic_shape"}
+
+    discs = [part.source_id for part in parts if part.part_type == "shape.disc_floor"]
+    first, mirrored = (_source_cells(before.volume, source_id) for source_id in discs)
+    assert len(first) == 13 and set(first.values()) == {palette_floor}
+    mirror = Transform.mirror("x", 9)
+    assert mirrored == {mirror.apply(pos): state for pos, state in first.items()}
+    shaded = {pos: state for source_id in discs for pos, state in _source_cells(result.volume, source_id).items()}
+    assert set(shaded) == set(first) | set(mirrored)
+    assert set(shaded.values()) == {palette_floor, shader_floor}
+    assert result.entry_anchor is not None and result.traversal_targets
+    violations = _verify_compiled(result)
+    assert violations == (), [(v.code, v.source_id, v.cells) for v in violations]
+
+
+@pytest.mark.parametrize("dome", (False, True), ids=("flat_cover", "dome"))
+@pytest.mark.parametrize("leak", (_AIR, BlockState.of("oak_fence")), ids=("missing_cell", "partial_cell"))
+def test_authoring_ir_independent_round_building_and_wall_leak(dome: bool, leak: BlockState) -> None:
+    cover = (
+        _shape_part("revolved_shell", u=5, v=5, w=4, radii=[3, 3, 2, 2, 1, 0], smooth_profile=False)
+        if dome else _shape_part("disc_floor", u=5, v=5, w=4, radius=3) | {"id": "cover"}
+    )
+    result = compile_authoring_ir({
+        "irVersion": "worldforge.authoring.v1",
+        "buildings": [{
+            "id": "tower", "envelope": "none", "roof": {"type": "none"},
+            "origin": [10, -9], "baseY": 20, "size": [11, 11],
+            "stories": [{"id": "ground", "height": 5, "parts": [
+                _shape_part("disc_floor", u=5, v=5, w=-1, radius=3),
+                _shape_part("cylinder_wall", u=5, v=5, outer_radius=3, height=4), cover,
+            ]}],
+        }],
+    })
+    wall = "tower.ground.cylinder_wall"
+    assert {result.volume.source_id_at(pos) for pos, _ in result.volume} == {
+        "tower.ground.disc_floor", wall, f"tower.ground.{cover['id']}",
+    }
+    seed = Vec3(15, 21, -4)
+    assert not _has_shell_breach(result.volume, seed)
+    assert _verify_compiled(result) == ()
+    hole = Vec3(13, 22, -5)
+    assert result.volume.source_id_at(hole) == wall
+    result.volume.set(hole, leak, result.volume.attributes(hole), source_id=wall)
+    assert any(v.code == "ENVELOPE_GAP" and hole in v.cells for v in _verify_compiled(result))
