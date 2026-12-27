@@ -159,6 +159,7 @@ _KNOWN_XYZ_AXIS_BLOCKS: frozenset[str] = frozenset(
 
 __all__ = [
     "DEFAULT_MIN_MIXING_SCORE",
+    "FAMILY_MAX_AUTO_MIX_INTENSITY",
     "MASONRY_JOINT_TEXTURES",
     "MATERIAL_FREEDOM_PROFILES",
     "MAX_CHROMA_DIFF",
@@ -188,6 +189,8 @@ __all__ = [
     "compute_pattern_conflict_penalty",
     "compute_stochastic_information",
     "compute_structural_information",
+    "is_non_architectural_mixing_block",
+    "is_non_architectural_palette_candidate",
     "oriented_directionality_diff",
     "oriented_directionality_kind",
     "resolve_material_palette",
@@ -249,10 +252,94 @@ MATERIAL_FREEDOM_PROFILES: Mapping[str, MaterialFreedomProfile] = MappingProxyTy
     }
 )
 
+# 7 材質系統の自動混合率上限（mix_intensity 未明示時のみ適用）
+FAMILY_MAX_AUTO_MIX_INTENSITY: Mapping[str, float] = MappingProxyType(
+    {
+        "light_stone": 0.45,
+        "dark_stone": 0.40,
+        "wood": 0.30,
+        "sandstone": 0.28,
+        "brick": 0.26,
+        "plaster_concrete": 0.16,
+        "metal_glass": 0.08,
+    }
+)
+
 _WOOD_SPECIES_RE = re.compile(r"^(?:stripped_)?([a-z_]+)_(?:planks|log|wood|stem|hyphae|mosaic|block)$")
 _BARK_WOOD_SUFFIXES: tuple[str, ...] = ("_log", "_wood", "_stem", "_hyphae")
 _BARK_WOOD_EXACT: frozenset[str] = frozenset({"bamboo_block"})
-_NON_ARCHITECTURAL_EXACT: frozenset[str] = frozenset({"reinforced_deepslate"})
+_NON_ARCHITECTURAL_EXACT: frozenset[str] = frozenset(
+    {
+        "reinforced_deepslate",
+        # 鉱石・原鉱塊
+        "raw_copper_block",
+        "raw_gold_block",
+        "raw_iron_block",
+        "ancient_debris",
+        "gilded_blackstone",
+        # 植物・サンゴ・キノコ・巣塊
+        "sponge",
+        "wet_sponge",
+        "melon",
+        "pumpkin",
+        "carved_pumpkin",
+        "jack_o_lantern",
+        "hay_block",
+        "honeycomb_block",
+        "resin_block",
+        "dried_kelp_block",
+        "brown_mushroom_block",
+        "red_mushroom_block",
+        "mushroom_stem",
+        "nether_wart_block",
+        "warped_wart_block",
+        # 特殊・鉱物貯蔵・発光・スカルク塊
+        "bedrock",
+        "spawner",
+        "budding_amethyst",
+        "amethyst_block",
+        "coal_block",
+        "diamond_block",
+        "emerald_block",
+        "lapis_block",
+        "redstone_block",
+        "glowstone",
+        "shroomlight",
+        "sea_lantern",
+        "ochre_froglight",
+        "pearlescent_froglight",
+        "verdant_froglight",
+        "sculk",
+        "sculk_catalyst",
+        "potent_sulfur",
+    }
+)
+_NON_ARCHITECTURAL_PALETTE_EXTRA_EXACT: frozenset[str] = frozenset(
+    {
+        # 未固結砂礫（material が glass に分類される砂系を補完）
+        "sand",
+        "red_sand",
+        # 氷雪原塊（packed_ice_bricks, snow_bricks は保持）
+        "ice",
+        "frosted_ice",
+        "blue_ice",
+        "packed_ice",
+        "snow",
+        "snow_block",
+        "powder_snow",
+        "ice_crystal",
+        # 植物苔原塊
+        "moss_block",
+        "pale_moss_block",
+        "mangrove_roots",
+        # 特殊塊
+        "obsidian",
+        "crying_obsidian",
+        "netherrack",
+        "gold_block",
+        "netherite_block",
+    }
+)
 _STONE_MINERAL_MATS: frozenset[str] = frozenset({"stone", "mineral"})
 PROCESSED_PATTERN_TEXTURES: frozenset[str] = frozenset({"brick", "tile", "cut", "polished"})
 MASONRY_JOINT_TEXTURES: frozenset[str] = frozenset({"brick", "tile"})
@@ -807,15 +894,42 @@ def _is_bark_wood(block_id: str) -> bool:
     )
 
 
-def _is_non_architectural_mixing_block(
+def is_non_architectural_mixing_block(
     block_id: str,
     profile: VisualProfile | None = None,
 ) -> bool:
-    """建築面の混色候補から除外すべき非建築ブロックかを判定する。"""
+    """建築面の混色候補から除外すべき非建築ブロックかを判定する（Layer 1）。"""
     path = normalize_block_id(block_id).partition(":")[2]
-    if path in _NON_ARCHITECTURAL_EXACT or path.endswith("_glazed_terracotta"):
+    if (
+        path in _NON_ARCHITECTURAL_EXACT
+        or path.endswith("_glazed_terracotta")
+        or path.endswith("_ore")
+        or path.endswith("_concrete_powder")
+        or path.endswith("_coral_block")
+    ):
         return True
-    if profile is not None and profile.sub_material == "glazed_terracotta":
+    if profile is not None:
+        if profile.material == "ore":
+            return True
+        if profile.sub_material in ("glazed_terracotta", "concrete_powder"):
+            return True
+    return False
+
+
+def is_non_architectural_palette_candidate(rec: BlockRecordV3) -> bool:
+    """自動建築パレット候補（主材・変化材・湿潤層・装飾）から除外すべき非建築ブロックかを判定する（Layer 2）。"""
+    if is_non_architectural_mixing_block(rec.block_id):
+        return True
+    if rec.material == "ore":
+        return True
+    if rec.sub_material in ("glazed_terracotta", "concrete_powder"):
+        return True
+    if rec.material in ("soil", "sand") and rec.block_id != "minecraft:packed_mud":
+        return True
+    if rec.material == "wool":
+        return True
+    path = rec.block_id.partition(":")[2]
+    if path in _NON_ARCHITECTURAL_PALETTE_EXTRA_EXACT:
         return True
     return False
 
@@ -1199,6 +1313,17 @@ def compute_mixing_compatibility(
         else (tolerance.min_mixing_score if tolerance is not None else DEFAULT_MIN_MIXING_SCORE)
     )
 
+    pa = resolve_visual_profile(block_a, idx, usage=usage, face=face)
+    pb = resolve_visual_profile(block_b, idx, usage=usage, face=face)
+    if is_non_architectural_mixing_block(id_a, pa) or is_non_architectural_mixing_block(id_b, pb):
+        return MixingCompatibilityResult(
+            block_a=id_a,
+            block_b=id_b,
+            compatible=False,
+            score=0.0,
+            reasons=("non_architectural_block",),
+        )
+
     if is_block_excluded(id_a, block_index=idx, allow_fantasy=allow_fantasy) or is_block_excluded(
         id_b, block_index=idx, allow_fantasy=allow_fantasy
     ):
@@ -1208,17 +1333,6 @@ def compute_mixing_compatibility(
             compatible=False,
             score=0.0,
             reasons=("excluded_block",),
-        )
-
-    pa = resolve_visual_profile(block_a, idx, usage=usage, face=face)
-    pb = resolve_visual_profile(block_b, idx, usage=usage, face=face)
-    if _is_non_architectural_mixing_block(id_a, pa) or _is_non_architectural_mixing_block(id_b, pb):
-        return MixingCompatibilityResult(
-            block_a=id_a,
-            block_b=id_b,
-            compatible=False,
-            score=0.0,
-            reasons=("non_architectural_block",),
         )
     if pa is None or pb is None:
         return MixingCompatibilityResult(
@@ -1633,6 +1747,8 @@ class ResolvedSlot:
     copper_oxidation_enabled: bool = False
     texturing: TexturingParams | None = None
     resolved_tolerance: AttributeTolerance | None = None
+    auto_mix_intensity: float | None = None
+    auto_cluster_strength_cap: float = 0.30
 
     @property
     def all_layer_blocks(self) -> tuple[str, ...]:
@@ -1651,7 +1767,10 @@ class ResolvedSlot:
             "topLayers": list(self.top_layers),
             "familyVariants": dict(self.family_variants),
             "mixingReport": self.mixing_report.to_dict(),
+            "autoClusterStrengthCap": float(self.auto_cluster_strength_cap),
         }
+        if self.auto_mix_intensity is not None:
+            result["autoMixIntensity"] = float(self.auto_mix_intensity)
         if self.texturing is not None:
             result["texturing"] = self.texturing.to_dict()
         if self.resolved_tolerance is not None:
@@ -1756,7 +1875,13 @@ class ResolvedPalette:
                 )
                 continue
 
-            base_layers = _build_base_weights(resolved_slot.primary, resolved_slot.variations, self.weathering)
+            base_layers = _build_base_weights(
+                resolved_slot.primary,
+                resolved_slot.variations,
+                self.weathering,
+                mixing_report=resolved_slot.mixing_report,
+                auto_mix_override=resolved_slot.auto_mix_intensity,
+            )
             damp_layers = _build_secondary_weights(resolved_slot.damp_layers, resolved_slot.primary)
             top_layers = _build_secondary_weights(resolved_slot.top_layers, resolved_slot.primary)
 
@@ -1824,15 +1949,76 @@ class ResolvedPalette:
         }
 
 
-def _build_base_weights(
+def _extract_base_pair_stats(
+    primary: str,
+    variations: tuple[str, ...],
+    mixing_report: LayerGroupMixingReport | None,
+    index: BlockIndex,
+) -> tuple[float, float, dict[str, tuple[float, float]]]:
+    """主材＋全採用変化材ペアから ``(ΔL_max, S_min, {var_id: (ΔL_{p,k}, S_{p,k})})`` を算出する。"""
+    if not variations:
+        return 0.0, 1.0, {}
+
+    norm_primary = normalize_block_id(primary)
+    norm_vars = tuple(normalize_block_id(v) for v in variations)
+    base_members = [norm_primary, *norm_vars]
+    base_set = frozenset(base_members)
+
+    pair_lookup: dict[tuple[str, str], MixingCompatibilityResult] = {}
+    if mixing_report is not None:
+        for pr in mixing_report.pair_results:
+            if pr.block_a in base_set and pr.block_b in base_set:
+                key = (pr.block_a, pr.block_b) if pr.block_a <= pr.block_b else (pr.block_b, pr.block_a)
+                pair_lookup[key] = pr
+
+    pairs: list[MixingCompatibilityResult] = []
+    for i in range(len(base_members)):
+        for j in range(i + 1, len(base_members)):
+            a, b = base_members[i], base_members[j]
+            key = (a, b) if a <= b else (b, a)
+            pr = pair_lookup.get(key)
+            if pr is None:
+                pr = compute_mixing_compatibility(a, b, index)
+            pairs.append(pr)
+
+    delta_l_vals = [pr.lightness_diff for pr in pairs if pr.lightness_diff is not None]
+    delta_l_max = max(delta_l_vals) if delta_l_vals else 0.0
+    s_min = min((pr.score for pr in pairs), default=1.0)
+
+    primary_pair_map: dict[str, tuple[float, float]] = {}
+    for pr in pairs:
+        if pr.block_a == norm_primary:
+            primary_pair_map[pr.block_b] = (
+                pr.lightness_diff if pr.lightness_diff is not None else 0.0,
+                pr.score,
+            )
+        elif pr.block_b == norm_primary:
+            primary_pair_map[pr.block_a] = (
+                pr.lightness_diff if pr.lightness_diff is not None else 0.0,
+                pr.score,
+            )
+    return delta_l_max, s_min, primary_pair_map
+
+
+def _compute_auto_cluster_strength_cap(delta_l_max: float) -> float:
+    """高 ΔL 時の自動クラスタ強度上限 ``c_max(ΔL_max)`` を算出する。"""
+    return round(max(0.08, min(0.30, 0.30 - 1.50 * max(0.0, delta_l_max - 0.06))), 6)
+
+
+def _compute_adaptive_auto_mix_details(
     primary: str,
     variations: tuple[str, ...],
     weathering: float,
     *,
     index: BlockIndex | None = None,
-) -> tuple[tuple[str, float], ...]:
+    mixing_report: LayerGroupMixingReport | None = None,
+    target_var_slots: int | None = None,
+    auto_mix_override: float | None = None,
+) -> tuple[tuple[tuple[str, float], ...], float | None, float]:
+    """適応混合率・変化材別コントラスト減衰・高ΔLクラスタ上限を一括算出する。"""
     if not variations:
-        return ((primary, 1.0),)
+        return ((primary, 1.0),), None, 0.30
+
     idx = default_block_index() if index is None else index
     primary_prof = resolve_visual_profile(primary, idx)
     base_arg: str | VisualProfile = primary_prof if primary_prof is not None else primary
@@ -1843,18 +2029,69 @@ def _build_base_weights(
         compute_directional_accent_adjustment(base_arg, bid, idx).weight_multiplier
         for bid in variations
     ]
-    raw_weights = [mu * h for mu, h in zip(multipliers, harmonic_weights, strict=True)]
+    mu_harmonic = [mu * h for mu, h in zip(multipliers, harmonic_weights, strict=True)]
+    mean_multiplier = sum(mu_harmonic) / harmonic_sum
+
+    delta_l_max, s_min, primary_pair_map = _extract_base_pair_stats(
+        primary, variations, mixing_report, idx
+    )
+    auto_cluster_cap = _compute_auto_cluster_strength_cap(delta_l_max)
+
+    if auto_mix_override is not None:
+        m_auto = float(auto_mix_override)
+    else:
+        family = classify_material_freedom_family(primary, idx).family
+        m_max = float(FAMILY_MAX_AUTO_MIX_INTENSITY.get(family, 0.30))
+        v_base = min(0.48, 0.22 + 0.26 * weathering)
+        kappa_dl = max(0.45, min(1.0, 1.0 - 3.2 * max(0.0, delta_l_max - 0.07)))
+        kappa_s = max(0.55, min(1.0, 0.55 + 0.45 * max(0.0, s_min - 0.45) / 0.27))
+        if (
+            target_var_slots is not None
+            and target_var_slots >= 2
+            and len(variations) < target_var_slots
+        ):
+            kappa_scarcity = 0.72 + 0.28 * (len(variations) / float(target_var_slots))
+        else:
+            kappa_scarcity = 1.0
+        m_auto = max(0.05, min(m_max, v_base * mean_multiplier * kappa_dl * kappa_s * kappa_scarcity))
+
+    raw_weights: list[float] = []
+    for bid, mu, h in zip(variations, multipliers, harmonic_weights, strict=True):
+        norm_bid = normalize_block_id(bid)
+        dl_pk, s_pk = primary_pair_map.get(norm_bid, (0.0, 1.0))
+        d_k = max(0.35, min(1.0, 1.0 - 3.5 * max(0.0, dl_pk - 0.07))) * max(
+            0.50, min(1.0, 0.50 + 0.50 * max(0.0, s_pk - 0.45) / 0.27)
+        )
+        raw_weights.append(mu * h * d_k)
+
     raw_sum = sum(raw_weights)
-    mean_multiplier = raw_sum / harmonic_sum
-
-    v_base = min(0.48, 0.22 + 0.26 * weathering)
-    var_total = max(0.08, min(0.48, v_base * mean_multiplier))
-    primary_w = round(1.0 - var_total, 4)
-
+    primary_w = round(1.0 - m_auto, 4)
     layers: list[tuple[str, float]] = [(primary, primary_w)]
     for bid, rw in zip(variations, raw_weights, strict=True):
-        layers.append((bid, round(var_total * (rw / raw_sum), 4)))
-    return tuple(layers)
+        layers.append((bid, round(m_auto * (rw / raw_sum), 4)))
+    return tuple(layers), round(m_auto, 6), auto_cluster_cap
+
+
+def _build_base_weights(
+    primary: str,
+    variations: tuple[str, ...],
+    weathering: float,
+    *,
+    index: BlockIndex | None = None,
+    mixing_report: LayerGroupMixingReport | None = None,
+    target_var_slots: int | None = None,
+    auto_mix_override: float | None = None,
+) -> tuple[tuple[str, float], ...]:
+    layers, _, _ = _compute_adaptive_auto_mix_details(
+        primary,
+        variations,
+        weathering,
+        index=index,
+        mixing_report=mixing_report,
+        target_var_slots=target_var_slots,
+        auto_mix_override=auto_mix_override,
+    )
+    return layers
 
 
 def _build_secondary_weights(
@@ -2179,8 +2416,9 @@ class MaterialPaletteResolver:
             c
             for c in candidates
             if not self._missing_required_shapes(c.block_id, req_shapes)
-            and not _is_non_architectural_mixing_block(c.block_id)
-            and not _has_facing_property(self._index.get(c.block_id))
+            and (rec := self._index.get(c.block_id)) is not None
+            and not is_non_architectural_palette_candidate(rec)
+            and not _has_facing_property(rec)
         ]
         if not exact:
             raise PaletteResolutionError(
@@ -2408,8 +2646,7 @@ class MaterialPaletteResolver:
             if (
                 cand_rec is None
                 or is_functional_block(cand_id)
-                or _is_non_architectural_mixing_block(cand_id)
-                or cand_rec.sub_material == "glazed_terracotta"
+                or is_non_architectural_palette_candidate(cand_rec)
                 or _has_facing_property(cand_rec)
                 or cand_rec.texture == "chiseled"
                 or "chiseled" in path
@@ -2507,7 +2744,7 @@ class MaterialPaletteResolver:
                     cand_rec is None
                     or cand_rec.degradation_kind != "mossy"
                     or is_functional_block(c.block_id)
-                    or _is_non_architectural_mixing_block(c.block_id)
+                    or is_non_architectural_palette_candidate(cand_rec)
                     or _has_facing_property(cand_rec)
                     or "axis" in cand_rec.default_properties
                 ):
@@ -2552,6 +2789,22 @@ class MaterialPaletteResolver:
             face=slot_face,
         )
 
+        _, auto_mix_intensity, auto_cluster_cap = _compute_adaptive_auto_mix_details(
+            primary,
+            tuple(selected_variations),
+            intent.weathering,
+            index=self._index,
+            mixing_report=mixing_report,
+            target_var_slots=max_vars,
+        )
+        if (
+            eff_texturing is not None
+            and eff_texturing.mix_intensity is None
+            and not eff_texturing.cluster_strength_explicit
+            and eff_texturing.cluster_strength > auto_cluster_cap
+        ):
+            eff_texturing = eff_texturing.with_auto_cluster_strength(auto_cluster_cap)
+
         return ResolvedSlot(
             slot=slot,
             primary=primary,
@@ -2562,6 +2815,8 @@ class MaterialPaletteResolver:
             mixing_report=mixing_report,
             texturing=eff_texturing,
             resolved_tolerance=eff_tolerance,
+            auto_mix_intensity=auto_mix_intensity,
+            auto_cluster_strength_cap=auto_cluster_cap,
         )
 
     def _resolve_decor(
@@ -2694,6 +2949,8 @@ class MaterialPaletteResolver:
                 c
                 for c in trim_pool
                 if not self._missing_required_shapes(c.block_id, trim_req_shapes)
+                and (rec := self._index.get(c.block_id)) is not None
+                and not is_non_architectural_palette_candidate(rec)
             ]
             if not eligible_trims:
                 raise PaletteResolutionError(
@@ -2754,7 +3011,12 @@ class MaterialPaletteResolver:
                 )
             )
             for c in pillar_candidates:
-                if c.block_id != wall.primary:
+                cand_rec = self._index.get(c.block_id)
+                if (
+                    c.block_id != wall.primary
+                    and cand_rec is not None
+                    and not is_non_architectural_palette_candidate(cand_rec)
+                ):
                     pillar_id = c.block_id
                     break
         beam_id = pillar_id
@@ -2797,7 +3059,9 @@ class MaterialPaletteResolver:
                 (_score_decor_candidate(c, prefer_high_chroma=True)[0], c.block_id)
                 for c in accent_pool
                 if c.block_id not in (wall.primary, foundation.primary)
-                and self._index.get(c.block_id).sub_material == trim_rec.sub_material
+                and (cand_rec := self._index.get(c.block_id)) is not None
+                and not is_non_architectural_palette_candidate(cand_rec)
+                and cand_rec.sub_material == trim_rec.sub_material
             ]
             if scored_accents:
                 scored_accents.sort(key=lambda item: (-item[0], item[1]))

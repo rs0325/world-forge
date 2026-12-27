@@ -160,11 +160,14 @@ from worldforge.ir.distance_fields import (
     required_gradient_halo,
 )
 from worldforge.ir.palette_resolver import (
+    FAMILY_MAX_AUTO_MIX_INTENSITY,
     USAGE_LOCATIONS,
     DirectionalAccentAdjustment,
     VisualProfile,
     compute_directional_accent_adjustment,
     compute_information_scalar,
+    is_non_architectural_mixing_block,
+    is_non_architectural_palette_candidate,
     resolve_visual_profile,
 )
 from worldforge.ir.shaders import (
@@ -253,6 +256,7 @@ __all__ = [
     "DEFAULT_DISTRICT_PALETTE",
     "DEFAULT_HALO_MARGIN",
     "DEFAULT_TERRAIN_ROAD_PALETTE",
+    "FAMILY_MAX_AUTO_MIX_INTENSITY",
     "GRADIENT_DIRECTION_KINDS",
     "NORMALIZED_IR_VERSION",
     "SOURCE_ID_CUT_FILL",
@@ -420,6 +424,8 @@ __all__ = [
     "hash_grid_3d_unit",
     "inspect_shader_mixing",
     "is_block_excluded",
+    "is_non_architectural_mixing_block",
+    "is_non_architectural_palette_candidate",
     "is_shape_and_property_compatible",
     "is_solid_ground_block",
     "is_structural_solid_block",
