@@ -56,7 +56,10 @@ class SourceIdInterner:
 
 @dataclass(frozen=True, slots=True)
 class CellAttributes:
-    """最終配置の属性。owner は予約を書ける責務、source は入力の出典。"""
+    """最終配置の属性。owner は予約を書ける責務、source は入力の出典。
+
+    axis_auto は露出面に応じて軸を決める表面材を示す。
+    """
 
     role: str | None = None
     element: str | None = None
@@ -65,6 +68,7 @@ class CellAttributes:
     owner: str | None = None
     source: str | None = None
     operation: str | None = None
+    axis_auto: bool = False
 
 
 EMPTY_ATTRIBUTES = CellAttributes()

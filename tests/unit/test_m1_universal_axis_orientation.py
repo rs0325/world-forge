@@ -15,6 +15,7 @@ from worldforge.ir import (
 )
 from worldforge.ir.compiler import compile_authoring_ir
 from worldforge.ir.palette_resolver import PaletteIntent, SlotIntent, resolve_material_palette
+from worldforge.ir.schema import NormalizedIR
 from worldforge.ir.shaders import (
     MaterialLayerRule,
     MaterialShader,
@@ -315,6 +316,183 @@ def test_explicit_axis_takes_highest_priority_everywhere() -> None:
     assert palette.floor.primary == "minecraft:bone_block"
     assert palette.floor.primary_state == "minecraft:bone_block[axis=z]"
     assert palette.roles["floor"] == "minecraft:bone_block[axis=z]"
+    assert palette.floor.primary_axis_explicit
+    assert "floor" not in palette.auto_axis_roles
+
+
+@pytest.mark.parametrize("log", ("oak_log", "stripped_oak_log"))
+@pytest.mark.parametrize("density", (None, 0.3))
+def test_compiled_palette_orients_walls_and_protects_exposed_ends(log: str, density: float | None) -> None:
+    log_id = f"minecraft:{log}"
+    wood_id = log_id.removesuffix("_log") + "_wood"
+    palette = PaletteIntent(
+        theme="classical",
+        weathering=0.0,
+        max_variations=0,
+        wall=SlotIntent(fixed_block=log_id),
+        foundation=SlotIntent(fixed_block=log_id),
+        floor=SlotIntent(fixed_block="minecraft:bone_block"),
+    )
+    building = {
+        "id": "hall",
+        "origin": [0, 0],
+        "baseY": 0,
+        "size": [11, 7],
+        "facing": "south",
+        "stories": [{
+            "id": "ground",
+            "height": 5,
+            "parts": [{"host": "south", "type": "opening.slit_window", "u": 5, "v": 1}],
+        }],
+    }
+    ir = {"schemaVersion": "1.0", "style": "medieval_cottage", "buildings": [building]}
+    if density is None:
+        ir["palette"] = palette.to_dict()
+    else:
+        building["palette"] = palette.to_dict()
+        building["decorationDensity"] = density
+    volume = compile_authoring_ir(ir).volume
+
+    for pos, axis in (
+        (Vec3(3, 3, 0), "x"),
+        (Vec3(3, 3, 6), "x"),
+        (Vec3(0, 2, 4), "z"),
+        (Vec3(10, 2, 4), "z"),
+    ):
+        assert volume.attributes(pos).role == "wall"
+        assert volume.attributes(pos).axis_auto
+        assert volume.get(pos) == BlockState.of(log_id, axis=axis)
+
+    for pos, role in ((Vec3(0, 0, 0), "foundation"), (Vec3(4, 2, 6), "wall")):
+        assert volume.attributes(pos).role == role
+        state = volume.get(pos)
+        assert state is not None and state.id == wood_id
+    assert volume.get(Vec3(5, 0, 3)) == BlockState.of("minecraft:bone_block", axis="x")
+
+
+@pytest.mark.parametrize("roof_type", ("gable", "gable_multi"))
+def test_compiled_roof_and_gable_preserve_axis_provenance_on_ir_round_trip(roof_type: str) -> None:
+    palette = PaletteIntent(
+        theme="classical",
+        weathering=0.0,
+        max_variations=0,
+        wall=SlotIntent(fixed_block="minecraft:oak_log"),
+        roof=SlotIntent(fixed_block="minecraft:bone_block", required_family_shapes=()),
+    )
+    ir = {
+        "schemaVersion": "1.0",
+        "style": "medieval_cottage",
+        "palette": palette.to_dict(),
+        "buildings": [{
+            "id": "hall", "origin": [0, 0], "baseY": 0, "size": [9, 7],
+            "stories": [{"id": "ground", "height": 4}],
+            "roof": {"type": roof_type, "axis": "x", "roles": {"gable_wall": "minecraft:oak_log[axis=x]"}},
+        }],
+    }
+    result = compile_authoring_ir(ir)
+    restored = NormalizedIR.from_dict(result.normalized_ir.to_dict())
+    assert restored == result.normalized_ir
+    volume = compile_authoring_ir(restored).volume
+
+    gables = [(p, st) for p, st in volume if volume.attributes(p).role == "gable_wall"]
+    assert gables
+    assert all(st == BlockState.of("minecraft:oak_log", axis="x") for _, st in gables)
+    assert all(not volume.attributes(p).axis_auto for p, _ in gables)
+    roof_cells = [st for p, st in volume if st.id == "minecraft:bone_block" and volume.attributes(p).axis_auto]
+    assert roof_cells
+    assert all(st.get("axis") in ("x", "z") for st in roof_cells)
+
+
+@pytest.mark.parametrize("scope", ("root", "building", "story"))
+def test_compiled_palette_preserves_explicit_axis(scope: str) -> None:
+    palette = PaletteIntent(
+        theme="classical",
+        weathering=0.0,
+        max_variations=0,
+        floor=SlotIntent(fixed_block="minecraft:bone_block[axis=y]"),
+        wall=SlotIntent(fixed_block="minecraft:oak_log"),
+    )
+    story = {"id": "ground", "height": 4}
+    building = {"id": "hall", "origin": [0, 0], "baseY": 0, "size": [7, 7], "stories": [story]}
+    ir = {
+        "schemaVersion": "1.0",
+        "style": "medieval_cottage",
+        "palette": palette.to_dict(),
+        "buildings": [building],
+    }
+    {"root": ir, "building": building, "story": story}[scope]["roles"] = {
+        "wall": "minecraft:oak_log[axis=y]",
+    }
+    volume = compile_authoring_ir(ir).volume
+
+    for role, block_id in (("floor", "minecraft:bone_block"), ("wall", "minecraft:oak_log")):
+        cells = [(p, st) for p, st in volume if volume.attributes(p).role == role]
+        assert cells
+        assert all(st == BlockState.of(block_id, axis="y") for _, st in cells)
+        assert all(not volume.attributes(p).axis_auto for p, _ in cells)
+
+
+@pytest.mark.parametrize("pitch", ("standard", "shallow"))
+def test_compiled_gable_fallbacks_preserve_explicit_roof_axis(pitch: str) -> None:
+    bone = SlotIntent(fixed_block="minecraft:bone_block[axis=y]", required_family_shapes=())
+    palette = PaletteIntent(theme="classical", weathering=0.0, max_variations=0, roof=bone, foundation=bone)
+    resolved = resolve_material_palette(palette)
+    assert resolved.roles["door_step"] == "minecraft:bone_block[axis=y]"
+    assert "roof" not in resolved.auto_axis_roles
+    result = compile_authoring_ir({
+        "schemaVersion": "1.0",
+        "style": "medieval_cottage",
+        "palette": palette.to_dict(),
+        "buildings": [{
+            "id": "hall", "origin": [0, 0], "baseY": 0, "size": [9, 7],
+            "stories": [{"id": "ground", "height": 4}],
+            "roof": {"type": "gable", "axis": "x", "pitch": pitch},
+        }],
+    })
+    volume = result.volume
+    roof_cells = [
+        (pos, st) for pos, st in volume
+        if (volume.source_id_at(pos) or "").startswith("hall.roof.") and st.id == "minecraft:bone_block"
+    ]
+    assert roof_cells
+    assert all(st.get("axis") == "y" and not volume.attributes(pos).axis_auto for pos, st in roof_cells)
+
+
+@pytest.mark.parametrize("density", (None, 0.3))
+def test_compiled_gable_protects_ridge_cap_ends_and_preserves_beam(density: float | None) -> None:
+    palette = PaletteIntent(
+        theme="classical", weathering=0.0, max_variations=0,
+        roof=SlotIntent(fixed_block="minecraft:oak_log", required_family_shapes=()),
+    )
+    building = {
+        "id": "hall", "origin": [0, 0], "baseY": 0, "size": [9, 7],
+        "stories": [{"id": "ground", "height": 4}],
+        "roof": {
+            "type": "gable", "axis": "x", "ridgeStyle": "beam_and_cap",
+            "roles": {"roof_ridge_beam": "minecraft:oak_log"},
+        },
+    }
+    if density is not None:
+        building["decorationDensity"] = density
+    volume = compile_authoring_ir({
+        "schemaVersion": "1.0", "style": "medieval_cottage",
+        "palette": palette.to_dict(), "buildings": [building],
+    }).volume
+
+    ridge = [(pos, st) for pos, st in volume if volume.source_id_at(pos) == "hall.roof.ridge"]
+    assert ridge
+    top = max(pos.y for pos, _ in ridge)
+    caps = sorted(((pos, st) for pos, st in ridge if pos.y == top), key=lambda cell: cell[0].x)
+    for pos, st in (caps[0], caps[-1]):
+        assert st.id == "minecraft:oak_wood"
+        attr = volume.attributes(pos)
+        assert attr.role == "roof_ridge_cap" and attr.axis_auto
+    beams = [(pos, st) for pos, st in ridge if pos.y < top]
+    assert beams
+    for pos, st in beams:
+        assert st == BlockState.of("minecraft:oak_log", axis="x")
+        attr = volume.attributes(pos)
+        assert attr.role == "roof_ridge_beam" and not attr.axis_auto
 
 
 # ---------------------------------------------------------------------------
@@ -493,25 +671,30 @@ def test_long_horiz_axis_z_tie_break_wins_on_equal_scores() -> None:
     assert ev_z.resolved_state == BlockState.parse("minecraft:oak_wood[axis=z]")
 
 
-def test_structural_role_explicit_target_axis_takes_priority() -> None:
+@pytest.mark.parametrize(("role", "axis"), (("pillar", "y"), ("beam", "z"), ("trim", "y")))
+def test_structural_role_explicit_target_axis_takes_priority(role: str, axis: str) -> None:
     idx = default_block_index("26.4.1")
     bounds = AABB(Vec3(0, 0, 0), Vec3(3, 3, 3))
     vol = RegionVolume(bounds)
-    vol.set(
-        Vec3(1, 1, 1),
-        BlockState.parse("minecraft:oak_log[axis=y]"),
-        CellAttributes(role="pillar", face="south"),
-    )
+    pos = Vec3(1, 1, 1)
+    original = BlockState.of("minecraft:oak_log", axis=axis)
+    attr = CellAttributes(role=role, face="south")
+    vol.set(pos, original, attr)
+    for replacement in ("minecraft:oak_log", "minecraft:oak_planks"):
+        assert resolve_oriented_replacement_state(
+            original, replacement, pos=pos, volume=vol, world_bounds=bounds,
+            attr=attr, block_index=idx,
+        ) == original
     st = resolve_oriented_replacement_state(
-        BlockState.parse("minecraft:oak_log[axis=y]"),
-        "minecraft:bone_block[axis=z]",
-        pos=Vec3(1, 1, 1),
+        original,
+        "minecraft:bone_block[axis=x]",
+        pos=pos,
         volume=vol,
         world_bounds=bounds,
-        attr=CellAttributes(role="pillar", face="south"),
+        attr=attr,
         block_index=idx,
     )
-    assert st == BlockState.parse("minecraft:bone_block[axis=z]")
+    assert st == BlockState.of("minecraft:bone_block", axis="x")
 
 
 def test_axis_primary_floor_evaluates_different_axis_variation_by_exposed_faces() -> None:
@@ -637,7 +820,8 @@ def test_neighbor_axes_alignment_in_shader_placement() -> None:
     assert st_center == BlockState.parse("minecraft:bone_block[axis=z]")
 
 
-def test_e2e_multi_variation_axis_primary_state_and_region_tile_parity() -> None:
+@pytest.mark.parametrize("mix_intensity", (0.0, 0.60))
+def test_e2e_multi_variation_axis_primary_state_and_region_tile_parity(mix_intensity: float) -> None:
     idx = default_block_index("26.4.1")
     shader = MaterialShader(
         name="multi_var_axis_floor_parity",
@@ -651,7 +835,7 @@ def test_e2e_multi_variation_axis_primary_state_and_region_tile_parity() -> None
                     ("minecraft:smooth_quartz", 0.30),
                     ("minecraft:calcite_pillar", 0.30),
                 ),
-                texturing=TexturingParams(mix_intensity=0.60, cluster_strength=0.45),
+                texturing=TexturingParams(mix_intensity=mix_intensity, cluster_strength=0.45),
             ),
         ),
     )
@@ -666,7 +850,7 @@ def test_e2e_multi_variation_axis_primary_state_and_region_tile_parity() -> None
                 v.set(
                     Vec3(x, 1, z),
                     BlockState.parse("minecraft:bone_block[axis=x]"),
-                    CellAttributes(role="floor", face="up"),
+                    CellAttributes(role="floor", face="up", axis_auto=True),
                     source_id=f"bf.{x}.{z}",
                 )
         return v
@@ -682,11 +866,12 @@ def test_e2e_multi_variation_axis_primary_state_and_region_tile_parity() -> None
         for x in range(1, 11)
         if mono.get(Vec3(x, 1, z)) is not None
     }
-    assert placed_ids == {
-        "minecraft:bone_block",
-        "minecraft:smooth_quartz",
-        "minecraft:calcite_pillar",
-    }
+    if mix_intensity == 0.0:
+        assert placed_ids == {"minecraft:bone_block"}
+        assert mono.get(Vec3(10, 1, 3)) == BlockState.of("minecraft:bone_block", axis="z")
+        assert mono.get(Vec3(10, 1, 6)) == BlockState.of("minecraft:bone_block", axis="x")
+    else:
+        assert placed_ids == {"minecraft:bone_block", "minecraft:smooth_quartz", "minecraft:calcite_pillar"}
     # 無軸変化材 smooth_quartz に不正な axis プロパティが付いていないこと
     for z in range(1, 7):
         for x in range(1, 11):
