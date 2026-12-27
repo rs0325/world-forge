@@ -1148,10 +1148,17 @@ def test_regression_5_palette_resolver_propagates_texturing_params_to_shader() -
     assert rules_by_name["foundation_material"].texturing == global_tex
     assert rules_by_name["roof_material"].texturing == global_tex
 
-    # texturing 未指定時は従来通り None を維持
-    legacy_resolved = resolve_material_palette(PaletteIntent(theme="medieval"))
-    legacy_shader = legacy_resolved.to_material_shader()
-    assert all(r.texturing is None for r in legacy_shader.rules)
+    # texturing 未指定時は非銅全ルールへ既定マイクロパッチ TexturingParams を自動付与する
+    default_resolved = resolve_material_palette(PaletteIntent(theme="medieval"))
+    default_shader = default_resolved.to_material_shader()
+    for rule in default_shader.rules:
+        if rule.copper_oxidation is not None:
+            assert rule.texturing is None
+        else:
+            assert rule.texturing is not None
+            assert rule.texturing.cluster_size == 4.0
+            assert 0.08 <= rule.texturing.cluster_strength <= 0.30
+            assert rule.texturing.cluster_strength_explicit is False
 
 
 def test_regression_6_l_corner_wall_plane_split_and_non_pow2_edge_blotch_detection() -> None:

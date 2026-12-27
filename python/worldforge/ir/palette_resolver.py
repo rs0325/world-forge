@@ -1908,6 +1908,13 @@ class ResolvedPalette:
             )
             height_w = 0.22 if resolved_slot.slot == "wall" else 0.10
 
+            rule_texturing = (
+                resolved_slot.texturing
+                if resolved_slot.texturing is not None
+                else TexturingParams(cluster_size=4.0).with_auto_cluster_strength(
+                    min(0.30, resolved_slot.auto_cluster_strength_cap)
+                )
+            )
             rules.append(
                 MaterialLayerRule(
                     name=f"{resolved_slot.slot}_material",
@@ -1923,7 +1930,7 @@ class ResolvedPalette:
                     top_exposure_weight=top_w,
                     height_gradient_weight=height_w,
                     match_family_shapes=True,
-                    texturing=resolved_slot.texturing,
+                    texturing=rule_texturing,
                     mixing_tolerance=resolved_slot.resolved_tolerance,
                 )
             )

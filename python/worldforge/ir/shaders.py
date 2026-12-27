@@ -28,6 +28,7 @@ from worldforge.blockdata.classification import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags, _is_nether
 from worldforge.contracts.types import FACE_ORDER
+from worldforge.ir.blue_noise import sample_blue_noise_spatial_gaussian
 from worldforge.ir.distance_fields import (
     AIR_IDS as _AIR_IDS,
     NEIGHBORS as _NEIGHBORS,
@@ -284,77 +285,117 @@ def _compute_texturing_potential_field(
     clearances: Sequence[ClearanceReservation],
     exposure: np.ndarray | None,
     water_distances: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    has_damp: bool = False,
+    damp_only_env: bool = False,
+    ground_damp_weight: float = 0.0,
+    ground_damp_height: int = 0,
+    water_weight: float = 0.0,
+    water_radius: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """2 段階割当て用の第 1 潜在場 ``(phi_tie, u_tie_1)``、第 2 場 ``(upsilon_tie, u_tie_2)``、
-    および正規化勾配場 ``g_field``（無勾配時は ``None``）を返す。"""
+    正規化勾配場 ``g_field``（無勾配時は ``None``）、および湿潤独立クラスタ場 ``upsilon_damp``
+    （``has_damp=False`` 時は ``None``）を返す。"""
     core_size = core.size
     wy_i = (np.arange(core_size.y, dtype=np.int64) + int(core.min.y))[:, None, None]
     wz_i = (np.arange(core_size.z, dtype=np.int64) + int(core.min.z))[None, :, None]
     wx_i = (np.arange(core_size.x, dtype=np.int64) + int(core.min.x))[None, None, :]
 
-    ys = wy_i.astype(np.float32)
-    zs = wz_i.astype(np.float32)
-    xs = wx_i.astype(np.float32)
-
     rule_seed = int(seed) + rule_idx * 97
     c = float(tex.cluster_strength)
-    denom = math.hypot(c, 1.0 - c)
+    aniso = tex.anisotropy
 
-    # 第 1 場: 低周波クラスタ場 Z_low(x) + 高周波分散場 Z_high(x)
-    if c > 0.0:
-        z_low = (
-            fbm_3d(
-                xs,
-                ys,
-                zs,
-                seed=rule_seed + 0x51A7,
-                octaves=2,
-                wavelength=float(tex.cluster_size),
-            )
-            / np.float32(_FBM_3D_SIGMA)
-        ).astype(np.float64)
+    # 湿潤層（damp_layers）用独立有機クラスタ場: 通常変化層がマイクロパッチでも苔は有機塊を維持
+    upsilon_damp: np.ndarray | None = None
+    if has_damp:
+        c_damp = max(c, 0.70)
+        l_damp = max(float(tex.cluster_size), 7.0)
+        z_damp = sample_blue_noise_spatial_gaussian(
+            wx_i,
+            wy_i,
+            wz_i,
+            cluster_strength=c_damp,
+            cluster_size=l_damp,
+            seed=rule_seed + 0xD41B,
+            anisotropy=(1.0, 1.0, 1.0),
+        )
+        upsilon_damp = 0.5 * (1.0 + erf(z_damp / math.sqrt(2.0)))
+        upsilon_damp = np.clip(upsilon_damp, 0.0, np.nextafter(1.0, 0.0))
+
+    # 第 1 場: 3D Blue Noise＋マイクロ平滑化＋異方性＋低周波 fBm 空間潜在場
+    if damp_only_env and upsilon_damp is not None:
+        # 湿潤専用ルールでは Stage 1 マスク自体を有機湿潤クラスタ場（低い upsilon_damp 側）へ一致させる
+        u_noise = np.clip(1.0 - upsilon_damp, 0.0, np.nextafter(1.0, 0.0))
     else:
-        z_low = np.zeros((core_size.y, core_size.z, core_size.x), dtype=np.float64)
+        z_noise = sample_blue_noise_spatial_gaussian(
+            wx_i,
+            wy_i,
+            wz_i,
+            cluster_strength=c,
+            cluster_size=float(tex.cluster_size),
+            seed=rule_seed,
+            anisotropy=aniso,
+        )
+        u_noise = 0.5 * (1.0 + erf(z_noise / math.sqrt(2.0)))
+        u_noise = np.clip(u_noise, 0.0, np.nextafter(1.0, 0.0))
 
-    u1 = np.clip(
-        hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0xA1B2C3),
-        np.float32(1e-7),
-        np.float32(1.0),
-    ).astype(np.float64)
-    u2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, rule_seed, 0xD4E5F6).astype(np.float64)
-    z_high = np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * math.pi * u2)
+        # 通常変化層と damp_layers が混在するルールでは、湿潤環境帯 (damp_env > 0) のみ
+        # Stage 1 マスクを有機湿潤クラスタ場 (1 - upsilon_damp) へ連続遷移させ苔塊の穿孔を防ぐ
+        if has_damp and upsilon_damp is not None:
+            damp_env_arr = np.zeros((core_size.y, core_size.z, core_size.x), dtype=np.float64)
+            if ground_damp_weight > 0.0 and ground_damp_height > 0:
+                if isinstance(ground_height, Mapping):
+                    base_y_2d = np.empty((core_size.z, core_size.x), dtype=np.float64)
+                    fallback_y = float(world_bounds.min.y)
+                    for lz_idx in range(core_size.z):
+                        wz_val = int(core.min.z) + lz_idx
+                        for lx_idx in range(core_size.x):
+                            wx_val = int(core.min.x) + lx_idx
+                            base_y_2d[lz_idx, lx_idx] = float(
+                                ground_height.get((wx_val, wz_val), fallback_y)
+                            )
+                    dy = wy_i.astype(np.float64) - base_y_2d[None, :, :]
+                else:
+                    base_y_val = (
+                        float(world_bounds.min.y)
+                        if ground_height is None
+                        else float(ground_height)
+                    )
+                    dy = wy_i.astype(np.float64) - base_y_val
+                gf = np.where(
+                    dy <= 0.0,
+                    1.0,
+                    np.maximum(0.0, 1.0 - dy / float(ground_damp_height + 1)),
+                )
+                np.maximum(damp_env_arr, float(ground_damp_weight) * gf, out=damp_env_arr)
+            if water_distances is not None and water_weight > 0.0 and water_radius > 0:
+                core_lo = core.min - volume.region.min
+                wd_core = water_distances[
+                    core_lo.y : core_lo.y + core_size.y,
+                    core_lo.z : core_lo.z + core_size.z,
+                    core_lo.x : core_lo.x + core_size.x,
+                ].astype(np.float64)
+                wf = np.where(
+                    wd_core > float(water_radius),
+                    0.0,
+                    np.maximum(0.0, 1.0 - wd_core / float(water_radius + 1)),
+                )
+                np.maximum(damp_env_arr, float(water_weight) * wf, out=damp_env_arr)
+            damp_blend = np.clip(damp_env_arr, 0.0, 1.0)
+            u_noise = (1.0 - damp_blend) * u_noise + damp_blend * (1.0 - upsilon_damp)
+            u_noise = np.clip(u_noise, 0.0, np.nextafter(1.0, 0.0))
 
-    z_noise = (c * z_low + (1.0 - c) * z_high) / denom
-    u_noise = 0.5 * (1.0 + erf(z_noise / math.sqrt(2.0)))
-    u_noise = np.clip(u_noise, 0.0, np.nextafter(1.0, 0.0))
-
-    # 第 2 場: 独立シード (rule_seed + 0x9E37)・独立ハッシュ塩・波長 max(6.0, 1.4 * cluster_size)
+    # 第 2 場: 独立シード (rule_seed + 0x9E37)・波長 max(6.0, 1.4 * cluster_size)
     psi_seed = rule_seed + 0x9E37
     psi_wavelength = max(6.0, 1.4 * float(tex.cluster_size))
-    if c > 0.0:
-        z_low_2 = (
-            fbm_3d(
-                xs,
-                ys,
-                zs,
-                seed=psi_seed,
-                octaves=2,
-                wavelength=psi_wavelength,
-            )
-            / np.float32(_FBM_3D_SIGMA)
-        ).astype(np.float64)
-    else:
-        z_low_2 = np.zeros((core_size.y, core_size.z, core_size.x), dtype=np.float64)
-
-    u1_2 = np.clip(
-        hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x3C4D5E),
-        np.float32(1e-7),
-        np.float32(1.0),
-    ).astype(np.float64)
-    u2_2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x6F7081).astype(np.float64)
-    z_high_2 = np.sqrt(-2.0 * np.log(u1_2)) * np.cos(2.0 * math.pi * u2_2)
-
-    z_noise_2 = (c * z_low_2 + (1.0 - c) * z_high_2) / denom
+    z_noise_2 = sample_blue_noise_spatial_gaussian(
+        wx_i,
+        wy_i,
+        wz_i,
+        cluster_strength=c,
+        cluster_size=psi_wavelength,
+        seed=psi_seed,
+        anisotropy=aniso,
+    )
     psi = 0.5 * (1.0 + erf(z_noise_2 / math.sqrt(2.0)))
     psi = np.clip(psi, 0.0, np.nextafter(1.0, 0.0))
 
@@ -390,7 +431,9 @@ def _compute_texturing_potential_field(
     phi_tie = (1.0 - 1e-6) * phi + 1e-6 * u_tie_1
     u_tie_2 = hash_grid_3d_unit(wx_i, wy_i, wz_i, psi_seed, 0x82FCB5).astype(np.float64)
     upsilon_tie = (1.0 - 1e-6) * upsilon + 1e-6 * u_tie_2
-    return phi_tie, u_tie_1, upsilon_tie, u_tie_2, g_field
+    if upsilon_damp is not None:
+        upsilon_damp = (1.0 - 1e-6) * upsilon_damp + 1e-6 * u_tie_2
+    return phi_tie, u_tie_1, upsilon_tie, u_tie_2, g_field, upsilon_damp
 
 
 _OrderKey = tuple[float, float, int, int, int]
@@ -795,6 +838,7 @@ class _TexturingCellRecord:
     in_gradient_support: bool = True
     damp_env: float = 0.0
     top_env: float = 0.0
+    damp_u: float | None = None
 
 
 def _cell_can_place_non_primary(
@@ -822,11 +866,13 @@ def _select_env_variation_for_cell(
     *,
     allow_env_fallback: bool = False,
 ) -> BlockState | None:
-    """既存の空間相関場 ``psi_key[0]`` と環境強度 ``damp_env`` / ``top_env`` から環境層を優先選択する。
+    """湿潤独立クラスタ場 ``damp_u``（未設定時は ``psi_key[0]``）および ``psi_key[0]`` と
+    環境強度 ``damp_env`` / ``top_env`` から環境層を優先選択する。
 
     ``damp_env == 0`` / ``top_env == 0`` のセルへ環境材は絶対に割り当てない。
     """
-    u_env = cell.psi_key[0]
+    u_damp = cell.damp_u if cell.damp_u is not None else cell.psi_key[0]
+    u_top = cell.psi_key[0]
     avail_damp = (
         [(bid, w) for bid, w in damp_cands if bid in cell.placeable_vars]
         if (damp_cands and cell.damp_env > 0.0)
@@ -837,18 +883,18 @@ def _select_env_variation_for_cell(
         if (top_cands and cell.top_env > 0.0)
         else []
     )
-    if avail_damp and u_env < cell.damp_env:
-        chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_env / cell.damp_env))
+    if avail_damp and u_damp < cell.damp_env:
+        chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_damp / cell.damp_env))
         return cell.placeable_vars[chosen_bid]
-    if avail_top and u_env < cell.top_env:
-        chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_env / cell.top_env))
+    if avail_top and u_top < cell.top_env:
+        chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_top / cell.top_env))
         return cell.placeable_vars[chosen_bid]
     if allow_env_fallback:
         if avail_damp and (not avail_top or cell.damp_env >= cell.top_env):
-            chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_env))
+            chosen_bid = _select_weighted_layer(avail_damp, min(0.999999, u_damp))
             return cell.placeable_vars[chosen_bid]
         if avail_top:
-            chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_env))
+            chosen_bid = _select_weighted_layer(avail_top, min(0.999999, u_top))
             return cell.placeable_vars[chosen_bid]
     return None
 
@@ -1433,7 +1479,9 @@ class MaterialLayerRule:
             return True
         if self.match_family_shapes:
             src_shape = resolve_block_shape(state.id, block_index=block_index, block_data=block_data)
-            if src_shape != "full":
+            # 2 ブロック対構造（door / bed）はセル単位の独立置換で上下・前後ペアが分断されるため
+            # 明示 target_blocks 指定時のみ対象とし、family 自動展開からは除外する
+            if src_shape not in ("full", "door", "bed"):
                 for target in normalized_targets:
                     if derive_shape_variant_id(
                         target, src_shape, block_index=block_index, block_data=block_data,
@@ -2109,7 +2157,7 @@ def compute_rule_ratio_thresholds(
     nz_y, nz_z, nz_x = np.nonzero(core_blocks)
 
     potential_cache: dict[
-        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
     ] = {}
     layers_cache: dict[
         int,
@@ -2144,6 +2192,9 @@ def compute_rule_ratio_thresholds(
         tex = rule.texturing
         assert tex is not None
         if matched_idx not in potential_cache:
+            layers_entry = _resolve_rule_texturing_layers(rule, tex)
+            layers_cache[matched_idx] = layers_entry
+            base_layers_r, _, damp_cands_r, top_cands_r = layers_entry
             potential_cache[matched_idx] = _compute_texturing_potential_field(
                 tex,
                 volume,
@@ -2155,8 +2206,13 @@ def compute_rule_ratio_thresholds(
                 clearances=clearances,
                 exposure=exposure,
                 water_distances=water_distances_euclid,
+                has_damp=bool(damp_cands_r),
+                damp_only_env=(len(base_layers_r) <= 1 and bool(damp_cands_r) and not top_cands_r),
+                ground_damp_weight=rule.ground_damp_weight,
+                ground_damp_height=rule.ground_damp_height,
+                water_weight=rule.water_weight,
+                water_radius=rule.water_radius,
             )
-            layers_cache[matched_idx] = _resolve_rule_texturing_layers(rule, tex)
 
         _, resolution_layers, damp_cands, top_cands = layers_cache[matched_idx]
         vol_idx = volume._offset(pos)
@@ -2179,7 +2235,7 @@ def compute_rule_ratio_thresholds(
         if not has_compat:
             continue
 
-        phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr = potential_cache[matched_idx]
+        phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr, damp_arr = potential_cache[matched_idx]
         in_support = True
         if tex.confine_to_gradient and g_arr is not None:
             in_support = float(g_arr[ly_i, lz_i, lx_i]) > 0.0
@@ -2221,6 +2277,7 @@ def compute_rule_ratio_thresholds(
                 in_gradient_support=in_support,
                 damp_env=damp_env,
                 top_env=top_env,
+                damp_u=float(damp_arr[ly_i, lz_i, lx_i]) if damp_arr is not None else None,
             )
         )
 
@@ -2347,7 +2404,7 @@ def apply_material_shader(
 
     # TexturingParams 付きルールの潜在場・正規化層・セル収集キャッシュ
     texturing_potential_cache: dict[
-        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+        int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
     ] = {}
     texturing_layers_cache: dict[
         int,
@@ -2407,6 +2464,9 @@ def apply_material_shader(
             tex = rule.texturing
             assert tex is not None
             if matched_idx not in texturing_potential_cache:
+                layers_entry = _resolve_rule_texturing_layers(rule, tex)
+                texturing_layers_cache[matched_idx] = layers_entry
+                base_layers_r, _, damp_cands_r, top_cands_r = layers_entry
                 texturing_potential_cache[matched_idx] = _compute_texturing_potential_field(
                     tex,
                     volume,
@@ -2418,8 +2478,13 @@ def apply_material_shader(
                     clearances=clearances,
                     exposure=exposure,
                     water_distances=water_distances_euclid,
+                    has_damp=bool(damp_cands_r),
+                    damp_only_env=(len(base_layers_r) <= 1 and bool(damp_cands_r) and not top_cands_r),
+                    ground_damp_weight=rule.ground_damp_weight,
+                    ground_damp_height=rule.ground_damp_height,
+                    water_weight=rule.water_weight,
+                    water_radius=rule.water_radius,
                 )
-                texturing_layers_cache[matched_idx] = _resolve_rule_texturing_layers(rule, tex)
 
             _, resolution_layers, damp_cands, top_cands = texturing_layers_cache[matched_idx]
             exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
@@ -2450,7 +2515,9 @@ def apply_material_shader(
                 )
                 continue
 
-            phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr = texturing_potential_cache[matched_idx]
+            phi_arr, tie1_arr, upsilon_arr, tie2_arr, g_arr, damp_arr = texturing_potential_cache[
+                matched_idx
+            ]
             in_support = True
             if tex.confine_to_gradient and g_arr is not None:
                 in_support = float(g_arr[ly_i, lz_i, lx_i]) > 0.0
@@ -2492,6 +2559,7 @@ def apply_material_shader(
                     in_gradient_support=in_support,
                     damp_env=damp_env,
                     top_env=top_env,
+                    damp_u=float(damp_arr[ly_i, lz_i, lx_i]) if damp_arr is not None else None,
                 )
             )
             continue

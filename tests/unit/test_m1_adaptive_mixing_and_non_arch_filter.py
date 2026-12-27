@@ -384,15 +384,16 @@ def test_adaptive_auto_mix_formula_kappa_dl_kappa_s_kappa_scarcity_and_dk() -> N
 
 
 def test_texturing_params_cluster_strength_explicit_tracking_and_defaults_preserved() -> None:
-    # 既定値は Issue #58 では変更しない（cluster_strength=0.75, cluster_size=8.0）
+    # 既定値は Issue #59 でマイクロパッチ分散へ更新（cluster_strength=0.30, cluster_size=4.0）
     t_default = TexturingParams()
-    assert t_default.cluster_strength == 0.75
-    assert t_default.cluster_size == 8.0
+    assert t_default.cluster_strength == 0.30
+    assert t_default.cluster_size == 4.0
+    assert t_default.anisotropy == (1.0, 1.0, 1.0)
     assert t_default.cluster_strength_explicit is False
 
     # 既定値と同一の値でも明示指定なら True
-    t_explicit_same = TexturingParams(cluster_strength=0.75)
-    assert t_explicit_same.cluster_strength == 0.75
+    t_explicit_same = TexturingParams(cluster_strength=0.30)
+    assert t_explicit_same.cluster_strength == 0.30
     assert t_explicit_same.cluster_strength_explicit is True
     assert t_explicit_same == t_default  # compare=False により既存等価性契約を維持
 
@@ -403,7 +404,7 @@ def test_texturing_params_cluster_strength_explicit_tracking_and_defaults_preser
     # from_dict でもキー有無を正確に追跡
     assert TexturingParams.from_dict({}).cluster_strength_explicit is False
     assert TexturingParams.from_dict({"mix_intensity": 0.2}).cluster_strength_explicit is False
-    assert TexturingParams.from_dict({"cluster_strength": 0.75}).cluster_strength_explicit is True
+    assert TexturingParams.from_dict({"cluster_strength": 0.30}).cluster_strength_explicit is True
     assert TexturingParams.from_dict({"clusterStrength": 0.40}).cluster_strength_explicit is True
 
     # dataclasses.replace で cluster_strength を変更すると明示扱いに昇格し、他フィールド変更は未明示を維持
@@ -412,7 +413,7 @@ def test_texturing_params_cluster_strength_explicit_tracking_and_defaults_preser
     assert t_replaced_cs.cluster_strength_explicit is True
 
     t_replaced_other = replace(t_default, mix_intensity=0.2)
-    assert t_replaced_other.cluster_strength == 0.75
+    assert t_replaced_other.cluster_strength == 0.30
     assert t_replaced_other.cluster_strength_explicit is False
 
     # 自動クランプ専用ヘルパーは未明示フラグを維持する
@@ -424,13 +425,13 @@ def test_texturing_params_cluster_strength_explicit_tracking_and_defaults_preser
     default_dict = t_default.to_dict()
     assert "clusterStrength" not in default_dict
     roundtrip_default = TexturingParams.from_dict(default_dict)
-    assert roundtrip_default.cluster_strength == 0.75
+    assert roundtrip_default.cluster_strength == 0.30
     assert roundtrip_default.cluster_strength_explicit is False
 
     explicit_dict = t_explicit_same.to_dict()
-    assert explicit_dict["clusterStrength"] == 0.75
+    assert explicit_dict["clusterStrength"] == 0.30
     roundtrip_explicit = TexturingParams.from_dict(explicit_dict)
-    assert roundtrip_explicit.cluster_strength == 0.75
+    assert roundtrip_explicit.cluster_strength == 0.30
     assert roundtrip_explicit.cluster_strength_explicit is True
 
     # replace で明示変更した cluster_strength はパレット解決で自動クランプされない
@@ -515,7 +516,7 @@ def test_auto_cluster_strength_cap_applied_only_when_auto_mix_and_unexplicit_clu
         index=idx,
     )
     assert pal_explicit_mix.wall.texturing is not None
-    assert pal_explicit_mix.wall.texturing.cluster_strength == 0.75
+    assert pal_explicit_mix.wall.texturing.cluster_strength == 0.30
 
     # c_max(ΔL_max) 単調減少の数式検証
     assert _compute_auto_cluster_strength_cap(0.00) == pytest.approx(0.30)
