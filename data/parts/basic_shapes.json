@@ -1,0 +1,205 @@
+{
+  "catalogVersion": "worldforge.parts.v1",
+  "parts": {
+    "shape.arch": {
+      "shortType": "arch",
+      "category": "basic_shape",
+      "generator": "arch",
+      "propsSchema": "BasicShapeArch",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        5,
+        4
+      ],
+      "role": "wall",
+      "stage": "openings_trims",
+      "structural": false
+    },
+    "shape.cylinder_wall": {
+      "shortType": "cylinder_wall",
+      "category": "basic_shape",
+      "generator": "cylinder_wall",
+      "propsSchema": "BasicShapeCylinderWall",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        1,
+        3
+      ],
+      "role": "wall",
+      "stage": "envelope_roof",
+      "structural": true
+    },
+    "shape.disc_floor": {
+      "shortType": "disc_floor",
+      "category": "basic_shape",
+      "generator": "disc_floor",
+      "propsSchema": "BasicShapeDiscFloor",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        1,
+        1
+      ],
+      "role": "floor",
+      "stage": "structural_frame",
+      "structural": true
+    },
+    "shape.revolved_shell": {
+      "shortType": "revolved_shell",
+      "category": "basic_shape",
+      "generator": "revolved_shell",
+      "propsSchema": "BasicShapeRevolvedShell",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        1,
+        1
+      ],
+      "role": "wall",
+      "stage": "envelope_roof",
+      "structural": true
+    },
+    "shape.pitched_plane": {
+      "shortType": "pitched_plane",
+      "category": "basic_shape",
+      "generator": "pitched_plane",
+      "propsSchema": "BasicShapePitchedPlane",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        4,
+        4
+      ],
+      "role": "roof",
+      "stage": "envelope_roof",
+      "structural": true
+    },
+    "shape.pitched_join": {
+      "shortType": "pitched_join",
+      "category": "basic_shape",
+      "generator": "pitched_join",
+      "propsSchema": "BasicShapePitchedJoin",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        4,
+        4
+      ],
+      "role": "roof",
+      "stage": "envelope_roof",
+      "structural": true
+    },
+    "shape.depth_relief": {
+      "shortType": "depth_relief",
+      "category": "basic_shape",
+      "generator": "depth_relief",
+      "propsSchema": "BasicShapeDepthRelief",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        3,
+        3
+      ],
+      "role": "wall",
+      "stage": "props_weathering",
+      "structural": false
+    },
+    "shape.profile_extrusion": {
+      "shortType": "profile_extrusion",
+      "category": "basic_shape",
+      "generator": "profile_extrusion",
+      "propsSchema": "BasicShapeProfileExtrusion",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        1,
+        1
+      ],
+      "role": "wall",
+      "stage": "envelope_roof",
+      "structural": true
+    }
+  }
+}

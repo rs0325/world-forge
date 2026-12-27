@@ -310,8 +310,230 @@
         "surface_scale": { "$ref": "#/$defs/SurfaceScaleContext" }
       }
     },
+    "BasicShapeProps": {
+      "description": "基本形状の原点はホスト局所座標 (u, v, w) で指定し、省略時は各軸 0。ops の斜め角では原点を格子へ丸め、格子に沿う形状の軸は最寄りの90度方向を使用する。円筒開口の角度は指定した回転角を保持する。",
+      "allOf": [
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.arch" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeArch" } } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.cylinder_wall" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeCylinderWall" } }, "required": ["props"] }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.disc_floor" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeDiscFloor" } }, "required": ["props"] }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.revolved_shell" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeRevolvedShell" } }, "required": ["props"] }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.pitched_plane" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapePitchedPlane" } } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.pitched_join" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapePitchedJoin" } } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.depth_relief" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeDepthRelief" } } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.profile_extrusion" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeProfileExtrusion" } }, "required": ["props"] }
+        }
+      ]
+    },
+    "BasicShapeArch": {
+      "description": "原点は正面から見た開口の左下。normal 省略時は壁ホストの方位（水平ホストでは south）。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "span": {"type": "integer", "minimum": 3},
+        "height": {"type": "integer", "minimum": 2},
+        "thickness": {"type": "integer", "minimum": 1},
+        "arch_type": {"enum": ["semicircular", "pointed", "segmental", "convex", "concave"]},
+        "normal": {"enum": ["north", "south", "east", "west"]},
+        "spring_height": {"type": "integer", "minimum": 0},
+        "carve_opening": {"type": "boolean"},
+        "include_spandrel": {"type": "boolean"},
+        "smooth_intrados": {"type": "boolean"},
+        "smooth_extrados": {"type": "boolean"},
+        "stair_block": {"type": "string", "minLength": 1},
+        "slab_block": {"type": "string", "minLength": 1},
+        "keystone_block": {"type": "string", "minLength": 1},
+        "impost_block": {"type": "string", "minLength": 1}
+      }
+    },
+    "BasicShapeCylinderWall": {
+      "description": "原点は円筒底面の中心。開口の angle_deg は東=0、南=90。cells は中心からの [x, z]。y_start と y_end は底面からの相対高さ（両端を含む）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outer_radius"],
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "outer_radius": {"type": "number", "minimum": 2},
+        "thickness": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "openings": { "type": "array", "items": { "$ref": "#/$defs/BasicShapeCylinderOpening" } },
+        "carve_interior": {"type": "boolean"}
+      }
+    },
+    "BasicShapeCylinderOpening": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["y_start", "y_end"],
+      "oneOf": [
+        { "required": ["direction"] },
+        { "required": ["angle_deg"] },
+        { "required": ["cells"] }
+      ],
+      "properties": {
+        "y_start": { "type": "integer", "minimum": 0 },
+        "y_end": { "type": "integer", "minimum": 0 },
+        "direction": { "enum": ["north", "south", "east", "west"] },
+        "angle_deg": { "type": "number" },
+        "width": { "type": "integer", "minimum": 1 },
+        "cells": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/IntVec2" } }
+      }
+    },
+    "BasicShapeDiscFloor": {
+      "description": "原点は円盤の中心。cutouts は中心からの [x, z] と正方向へのセル数 [幅, 奥行き]。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["radius"],
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "radius": {"type": "number", "minimum": 1},
+        "inner_hole_radius": {"type": "number", "minimum": 0},
+        "cutouts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["origin", "size"],
+            "properties": {
+              "origin": { "$ref": "#/$defs/IntVec2" },
+              "size": { "$ref": "#/$defs/IntPair" }
+            }
+          }
+        },
+        "carve_cutouts": {"type": "boolean"}
+      }
+    },
+    "BasicShapeRevolvedShell": {
+      "description": "原点は最下層の中心。radii の要素数が高さ。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["radii"],
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "radii": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
+        "thickness": {"type": "integer", "minimum": 1},
+        "stair_block": {"type": "string", "minLength": 1},
+        "slab_block": {"type": "string", "minLength": 1},
+        "smooth_profile": {"type": "boolean"},
+        "backing": {"type": "boolean"},
+        "cap_top": {"type": "boolean"},
+        "cap_bottom": {"type": "boolean"}
+      }
+    },
+    "BasicShapeSlopeRatio": {
+      "oneOf": [
+        { "type": "number", "minimum": 0.3333333333333333, "maximum": 3 },
+        { "$ref": "#/$defs/IntPair" }
+      ]
+    },
+    "BasicShapePitchedPlane": {
+      "description": "原点は軒先の端。facing は下り方向。base_y は原点からの相対高さ。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "stair_block": {"type": "string", "minLength": 1},
+        "slab_block": {"type": "string", "minLength": 1},
+        "backing": {"type": "boolean"},
+        "backing_block": {"type": "string", "minLength": 1},
+        "slope_ratio": { "$ref": "#/$defs/BasicShapeSlopeRatio" },
+        "curve": {"enum": ["linear", "convex", "concave"]},
+        "curve_strength": {"type": "number", "minimum": 0, "maximum": 0.8},
+        "width": {"type": "integer", "minimum": 1},
+        "run": {"type": "integer", "minimum": 1},
+        "facing": {"enum": ["north", "south", "east", "west"]},
+        "fill_under": {"type": "boolean"},
+        "base_y": {"type": "integer", "maximum": 0}
+      }
+    },
+    "BasicShapePitchedJoin": {
+      "description": "原点は2面の接合点。run と cross_run はそれぞれ facing と cross_facing の逆方向への列数。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "stair_block": {"type": "string", "minLength": 1},
+        "slab_block": {"type": "string", "minLength": 1},
+        "backing": {"type": "boolean"},
+        "backing_block": {"type": "string", "minLength": 1},
+        "slope_ratio": { "$ref": "#/$defs/BasicShapeSlopeRatio" },
+        "curve": {"enum": ["linear", "convex", "concave"]},
+        "curve_strength": {"type": "number", "minimum": 0, "maximum": 0.8},
+        "run": {"type": "integer", "minimum": 1},
+        "cross_run": {"type": "integer", "minimum": 1},
+        "facing": {"enum": ["north", "south", "east", "west"]},
+        "cross_facing": {"enum": ["north", "south", "east", "west"]},
+        "joinType": {"enum": ["hip", "valley"]}
+      }
+    },
+    "BasicShapeDepthRelief": {
+      "description": "原点は壁面の左下。insets は壁面側から順に各段の左右・上下の縮小量。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "depth": {"type": "integer", "not": {"const": 0}},
+        "normal": {"enum": ["north", "south", "east", "west"]},
+        "stepped": {"type": "boolean"},
+        "auto_backing": {"type": "boolean"},
+        "backing_block": {"type": "string", "minLength": 1},
+        "insets": {"type": "array", "minItems": 1, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}}},
+        "edgeProfile": {"enum": ["square", "bevel"]}
+      }
+    },
+    "BasicShapeProfileExtrusion": {
+      "description": "path は原点からの相対 [x, y, z]。断面の s は進行方向に対して右を正、v は上を正とする。block の facing は東進時を基準に回転し、axis はワールド軸で指定する。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["section", "path"],
+      "properties": {
+        "block": {"type": "string", "minLength": 1},
+        "section": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["s", "v"],
+            "properties": {
+              "s": { "type": "integer" },
+              "v": { "type": "integer" },
+              "block": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "path": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/IntVec3"}},
+        "corner_mode": {"enum": ["miter", "none"]},
+        "closedLoop": {"type": "boolean"}
+      }
+    },
     "PartTemplateNode": {
       "type": "object",
+      "allOf": [{ "$ref": "#/$defs/BasicShapeProps" }],
       "additionalProperties": true,
       "not": {
         "required": ["op"]
@@ -336,6 +558,12 @@
       "required": ["op"],
       "additionalProperties": true,
       "properties": {
+        "target": {
+          "oneOf": [
+            { "$ref": "#/$defs/OpOrPartNode" },
+            { "type": "array", "items": { "$ref": "#/$defs/OpOrPartNode" } }
+          ]
+        },
         "op": {
           "enum": ["mirror", "rotate", "repeat", "radial", "instance", "variation", "override"]
         },
@@ -359,6 +587,7 @@
     },
     "PartNode": {
       "type": "object",
+      "allOf": [{ "$ref": "#/$defs/BasicShapeProps" }],
       "required": ["host", "type"],
       "additionalProperties": false,
       "properties": {
@@ -372,6 +601,23 @@
         "size": { "$ref": "#/$defs/IntPair" },
         "roles": { "$ref": "#/$defs/RoleOverrides" },
         "props": { "type": "object" },
+        "clearances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "bounds"],
+            "properties": {
+              "kind": { "type": "string" },
+              "bounds": {
+                "description": "ワールド座標で指定する予約範囲の両端。境界セルも含む。",
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "$ref": "#/$defs/IntVec3" }
+              }
+            }
+          }
+        },
         "minDensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
       }
     },

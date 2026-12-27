@@ -63,7 +63,10 @@ from worldforge.ir.schema import (
     NormalizedPart,
     NormalizedRoof,
     NormalizedStory,
+    basic_shape_args,
+    basic_shape_spec,
     load_parts_catalog,
+    validate_basic_shape_coordinates,
 )
 from worldforge.ir.shaders import (
     MaterialShader,
@@ -351,7 +354,7 @@ def _compile_story_parts(
             continue
         if part.clearances:
             clearances.extend(part.clearances)
-        if part.stage == "structural_frame":
+        if part.stage == "structural_frame" and basic_shape_spec(part.part_type) is None:
             if part.host != "floor" or is_top_story or part.u is None or part.v is None or part.w != 0:
                 raise WorldForgeError("階段には次階と下階の床上の開始位置 (u, v, w=0) が必要です")
             frame = make_horizontal_frame("floor", building.facing, building.origin, building.size, story.base_y + 1)
@@ -776,6 +779,16 @@ def compile_authoring_ir(
                 clearances.extend(c)
                 notices.extend(n)
             _propagate_exact_source_roles(volume, pending_stair_roles)
+            c, n = compile_roof_parts(
+                volume,
+                building_for_roof,
+                stage_filter="structural_frame",
+                catalog=resolved_catalog,
+                existing_clearances=clearances,
+                locked_stairs_out=locked_stairs,
+            )
+            clearances.extend(c)
+            notices.extend(n)
 
         if _should_stage_run("envelope_roof", resolved_stage):
             _build_walls(volume, building, outline)
@@ -803,10 +816,6 @@ def compile_authoring_ir(
             )
             _propagate_roof_role_attributes(volume, building_for_roof)
             clearances.extend(c)
-            if building_for_roof.roof is not None:
-                for rp in building_for_roof.roof.parts:
-                    if rp.stage == "envelope_roof" and rp.clearances:
-                        clearances.extend(rp.clearances)
             notices.extend(n)
             if has_masses_or_chimneys:
                 mass_tracker = _WriteTrackingVolume(volume)
@@ -843,10 +852,6 @@ def compile_authoring_ir(
                 locked_stairs_out=locked_stairs,
             )
             clearances.extend(c)
-            if building_for_roof.roof is not None:
-                for rp in building_for_roof.roof.parts:
-                    if rp.stage == "openings_trims" and rp.clearances:
-                        clearances.extend(rp.clearances)
             notices.extend(n)
 
         if _should_stage_run("props_weathering", resolved_stage):
@@ -873,10 +878,6 @@ def compile_authoring_ir(
                 locked_stairs_out=locked_stairs,
             )
             clearances.extend(c)
-            if building_for_roof.roof is not None:
-                for rp in building_for_roof.roof.parts:
-                    if rp.stage == "props_weathering" and rp.clearances:
-                        clearances.extend(rp.clearances)
             notices.extend(n)
             if resolved_decor is not None and resolved_decor.density > 0.0:
                 apply_building_decorations(
@@ -968,6 +969,10 @@ def _apply_part_patch(
         if raw_size is None:
             new_size = None
         else:
+            if basic_shape_spec(new_type) and (
+                not isinstance(raw_size, (list, tuple)) or any(type(v) is not int for v in raw_size)
+            ):
+                raise WorldForgeError(f"{part.source_id} の size は正の整数2要素が必要です")
             if len(raw_size) != 2 or int(raw_size[0]) < 1 or int(raw_size[1]) < 1:
                 raise WorldForgeError(f"size は正整数2要素または None が必要です: {raw_size!r}")
             new_size = (int(raw_size[0]), int(raw_size[1]))
@@ -979,8 +984,16 @@ def _apply_part_patch(
             new_roles[str(k)] = new_roles.get(val, val)
 
     new_props = dict(part.props)
+    if new_type != part.part_type and (basic_shape_spec(new_type) or basic_shape_spec(part.part_type)):
+        new_props.clear()
     if "props" in patch_fields and patch_fields["props"] is not None:
+        if basic_shape_spec(new_type) and not isinstance(patch_fields["props"], Mapping):
+            raise WorldForgeError(f"{part.source_id} の props はオブジェクトが必要です")
         new_props.update(patch_fields["props"])
+
+    if basic_shape_spec(new_type):
+        validate_basic_shape_coordinates(patch_fields, part.source_id)
+        basic_shape_args(new_type, new_props, new_size, new_host, part.source_id)
 
     new_min_density = part.min_density
     if "minDensity" in patch_fields or "min_density" in patch_fields:

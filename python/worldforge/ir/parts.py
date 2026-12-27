@@ -11,12 +11,14 @@ from worldforge.ir.schema import (
     CompileNotice,
     LocalFrame,
     NormalizedPart,
+    basic_shape_args,
+    basic_shape_spec,
     load_parts_catalog,
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
-from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.model.vec import AABB, Vec3
+from worldforge.storage.volume import BlockVolume, CellAttributes
 
 _AIR_BLOCK_IDS: frozenset[str] = frozenset(
     {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
@@ -2009,6 +2011,127 @@ def _expand_compound_cornice(
     return []
 
 
+def _expand_basic_shape(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    origin: Vec3,
+    existing_clearances: Sequence[ClearanceReservation],
+) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
+    from worldforge.ir.micro_ops import _ClearanceGuardedVolume
+    from worldforge.ir.primitives import (
+        CylinderOpening,
+        extrude_profile_section,
+        generate_arch,
+        generate_cylinder_wall,
+        generate_depth_relief,
+        generate_disc_floor,
+        generate_pitched_join,
+        generate_pitched_plane,
+        generate_revolved_shell,
+    )
+
+    spec = basic_shape_spec(part.part_type)
+    assert spec is not None
+    kind, role = spec["generator"], spec["role"]
+    args = basic_shape_args(part.part_type, part.props, part.size, part.host, part.source_id)
+    face = args.get("normal", args.get("facing", "up" if part.host in ("floor", "ceiling") else part.host))
+    fallback = "minecraft:spruce_planks" if role == "roof" else "minecraft:stone_bricks"
+    if "block" not in args:
+        args["block"] = resolve_role_block(part.roles, role, fallback)
+    args["source_id"] = part.source_id
+    if isinstance(args.get("slope_ratio"), list):
+        args["slope_ratio"] = tuple(args["slope_ratio"])
+
+    notices: list[CompileNotice] = []
+    clearances: list[ClearanceReservation] = []
+    if kind == "arch":
+        result = generate_arch(volume, origin, **args)
+        if result.clearances:
+            core = result.clearances[0].bounds
+            columns: dict[tuple[int, int], tuple[int, int]] = {}
+            for pos in result.carved_cells:
+                if not core.contains(pos):
+                    lo, hi = columns.get((pos.x, pos.z), (pos.y, pos.y))
+                    columns[pos.x, pos.z] = min(lo, pos.y), max(hi, pos.y)
+            clearances.extend(
+                ClearanceReservation(part.source_id, "arch_opening", AABB(Vec3(x, lo, z), Vec3(x, hi, z)))
+                for (x, z), (lo, hi) in columns.items()
+            )
+    elif kind == "cylinder_wall":
+        openings = []
+        for opening in args.pop("openings", ()):
+            if "cells" in opening:
+                opening = {**opening, "cells": frozenset(map(tuple, opening["cells"]))}
+            openings.append(CylinderOpening(**opening))
+        result = generate_cylinder_wall(volume, origin, openings=openings, **args)
+    elif kind == "disc_floor":
+        cutout_cells = set()
+        for cutout in args.pop("cutouts", ()):
+            x, z = cutout["origin"]
+            width, depth = cutout["size"]
+            cutout_cells.update(
+                (origin.x + dx, origin.z + dz)
+                for dx in range(x, x + width) for dz in range(z, z + depth)
+            )
+        result = generate_disc_floor(volume, origin, cutout_cells=cutout_cells, **args)
+    elif kind == "revolved_shell":
+        radii = args.pop("radii")
+        result = generate_revolved_shell(
+            volume, origin, len(radii), radii, auto_connect=False, mirrored=part.mirrored, **args,
+        )
+    elif kind == "pitched_plane":
+        if "base_y" in args:
+            args["base_y"] += origin.y
+        result = generate_pitched_plane(volume, origin, **args)
+    elif kind == "pitched_join":
+        args["join_type"] = args.pop("joinType", "hip")
+        result = generate_pitched_join(volume, origin, auto_connect=False, **args)
+    elif kind == "depth_relief":
+        args["edge_profile"] = args.pop("edgeProfile", "square")
+        guarded = _ClearanceGuardedVolume(volume, tuple(c.bounds for c in existing_clearances))
+        result = generate_depth_relief(guarded, origin, auto_connect=False, **args)
+        if guarded.skipped:
+            notices.append(CompileNotice(
+                "RELIEF_CLEARANCE_PROTECTED", part.source_id,
+                f"クリアランスに重なる {len(guarded.skipped)} セルの変更を省略しました。",
+            ))
+    else:
+        section = [
+            (cell["s"], cell["v"], cell["block"]) if "block" in cell else (cell["s"], cell["v"])
+            for cell in args.pop("section")
+        ]
+        path = [origin + Vec3.from_seq(point) for point in args.pop("path")]
+        result = extrude_profile_section(
+            volume, section, path=path, closed_loop=args.pop("closedLoop", False), auto_connect=False, **args,
+        )
+        notices.extend(CompileNotice("SECTION_CONTACT", part.source_id, n.reason) for n in result.notices)
+
+    for pos in set(result.placed_cells):
+        state = volume.get(pos)
+        if state is None or state.id in _AIR_BLOCK_IDS or volume.source_id_at(pos) != part.source_id:
+            continue
+        cell_face = face
+        if kind in ("cylinder_wall", "revolved_shell"):
+            dx, dz = pos.x - origin.x, pos.z - origin.z
+            if abs(dx) > abs(dz):
+                cell_face = "east" if dx > 0 else "west"
+            elif abs(dz) > abs(dx):
+                cell_face = "south" if dz > 0 else "north"
+            else:
+                cell_face = "up" if dx == dz == 0 else None
+        elif kind == "pitched_join":
+            facing = state.get("facing")
+            if facing in (args["facing"], args["cross_facing"]):
+                cell_face = facing
+        axis_auto = pos in result.auto_axis_cells or (
+            state.get("axis") is None and _block_supports_property(state.id, "axis")
+        )
+        volume.set(pos, state, CellAttributes(
+            role=role, element="basic_shape", face=cell_face, axis_auto=axis_auto,
+        ), source_id=part.source_id)
+    return [*result.clearances, *clearances], notices
+
+
 def compile_part(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -2026,6 +2149,14 @@ def compile_part(
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
+    if basic_shape_spec(part.part_type) is not None:
+        tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+        target = tracker if tracker is not None else volume
+        origin = frame.to_world(part.u or 0, part.v or 0, part.w)
+        result = _expand_basic_shape(target, part, origin, existing_clearances)
+        if locked_stairs_out is not None and tracker is not None:
+            locked_stairs_out.difference_update(tracker.written_positions)
+        return result
     chosen_type, eff_size, notices = resolve_part_template(part, host_span, resolved_catalog)
     spec = resolved_catalog["parts"][chosen_type]
     generator = str(spec["generator"])

@@ -1991,6 +1991,8 @@ def _evaluate_oriented_replacement_state(
     chosen_has_axis = _block_has_axis_property(
         norm_chosen, block_index=block_index, block_data=block_data
     )
+    if "axis" in orig_props and getattr(attr, "element", None) == "basic_shape" and not attr.axis_auto:
+        return (BlockState(norm_chosen, original.properties) if chosen_has_axis else original), 0.0
 
     # 要素 5（明示 axis 最優先）: 置換先側の明示 [axis=...] を構造ロール判定より先に最優先で維持する
     explicit_chosen_axis = chosen_parsed.get("axis")
