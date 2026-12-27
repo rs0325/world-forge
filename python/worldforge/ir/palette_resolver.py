@@ -46,6 +46,10 @@ from worldforge.blockdata.texture_metrics import (
     load_bundled_face_visual_attributes,
     load_bundled_visual_attributes,
 )
+from worldforge.ir.orientation import (
+    OrientationContext,
+    evaluate_axis_orientation,
+)
 from worldforge.ir.shaders import (
     CopperOxidationRule,
     MaterialLayerRule,
@@ -1749,6 +1753,14 @@ class ResolvedSlot:
     resolved_tolerance: AttributeTolerance | None = None
     auto_mix_intensity: float | None = None
     auto_cluster_strength_cap: float = 0.30
+    primary_state: str = ""
+    variation_states: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.primary_state:
+            object.__setattr__(self, "primary_state", self.primary)
+        if not self.variation_states and self.variations:
+            object.__setattr__(self, "variation_states", self.variations)
 
     @property
     def all_layer_blocks(self) -> tuple[str, ...]:
@@ -1762,7 +1774,9 @@ class ResolvedSlot:
         result: dict[str, Any] = {
             "slot": self.slot,
             "primary": self.primary,
+            "primaryState": self.primary_state,
             "variations": list(self.variations),
+            "variationStates": list(self.variation_states),
             "dampLayers": list(self.damp_layers),
             "topLayers": list(self.top_layers),
             "familyVariants": dict(self.family_variants),
@@ -1881,6 +1895,8 @@ class ResolvedPalette:
                 self.weathering,
                 mixing_report=resolved_slot.mixing_report,
                 auto_mix_override=resolved_slot.auto_mix_intensity,
+                primary_state=resolved_slot.primary_state,
+                variation_states=resolved_slot.variation_states,
             )
             damp_layers = _build_secondary_weights(resolved_slot.damp_layers, resolved_slot.primary)
             top_layers = _build_secondary_weights(resolved_slot.top_layers, resolved_slot.primary)
@@ -1961,15 +1977,25 @@ def _extract_base_pair_stats(
     variations: tuple[str, ...],
     mixing_report: LayerGroupMixingReport | None,
     index: BlockIndex,
+    *,
+    primary_state: str | None = None,
+    variation_states: tuple[str, ...] | None = None,
 ) -> tuple[float, float, dict[str, tuple[float, float]]]:
     """主材＋全採用変化材ペアから ``(ΔL_max, S_min, {var_id: (ΔL_{p,k}, S_{p,k})})`` を算出する。"""
     if not variations:
         return 0.0, 1.0, {}
 
-    norm_primary = normalize_block_id(primary)
-    norm_vars = tuple(normalize_block_id(v) for v in variations)
-    base_members = [norm_primary, *norm_vars]
-    base_set = frozenset(base_members)
+    norm_primary = normalize_block_id(primary.split("[", 1)[0])
+    norm_vars = tuple(normalize_block_id(v.split("[", 1)[0]) for v in variations)
+    eff_primary = primary_state if primary_state else primary
+    eff_vars = (
+        variation_states
+        if (variation_states is not None and len(variation_states) == len(variations))
+        else variations
+    )
+    base_ids = [norm_primary, *norm_vars]
+    base_states = [eff_primary, *eff_vars]
+    base_set = frozenset(base_ids)
 
     pair_lookup: dict[tuple[str, str], MixingCompatibilityResult] = {}
     if mixing_report is not None:
@@ -1979,13 +2005,13 @@ def _extract_base_pair_stats(
                 pair_lookup[key] = pr
 
     pairs: list[MixingCompatibilityResult] = []
-    for i in range(len(base_members)):
-        for j in range(i + 1, len(base_members)):
-            a, b = base_members[i], base_members[j]
+    for i in range(len(base_ids)):
+        for j in range(i + 1, len(base_ids)):
+            a, b = base_ids[i], base_ids[j]
             key = (a, b) if a <= b else (b, a)
             pr = pair_lookup.get(key)
             if pr is None:
-                pr = compute_mixing_compatibility(a, b, index)
+                pr = compute_mixing_compatibility(base_states[i], base_states[j], index)
             pairs.append(pr)
 
     delta_l_vals = [pr.lightness_diff for pr in pairs if pr.lightness_diff is not None]
@@ -2021,26 +2047,39 @@ def _compute_adaptive_auto_mix_details(
     mixing_report: LayerGroupMixingReport | None = None,
     target_var_slots: int | None = None,
     auto_mix_override: float | None = None,
+    primary_state: str | None = None,
+    variation_states: tuple[str, ...] | None = None,
 ) -> tuple[tuple[tuple[str, float], ...], float | None, float]:
     """適応混合率・変化材別コントラスト減衰・高ΔLクラスタ上限を一括算出する。"""
     if not variations:
         return ((primary, 1.0),), None, 0.30
 
     idx = default_block_index() if index is None else index
-    primary_prof = resolve_visual_profile(primary, idx)
-    base_arg: str | VisualProfile = primary_prof if primary_prof is not None else primary
+    eff_primary_state = primary_state if primary_state else primary
+    eff_var_states = (
+        variation_states
+        if (variation_states is not None and len(variation_states) == len(variations))
+        else variations
+    )
+    primary_prof = resolve_visual_profile(eff_primary_state, idx)
+    base_arg: str | VisualProfile = primary_prof if primary_prof is not None else eff_primary_state
 
     harmonic_weights = [1.0 / (k + 1.0) for k in range(len(variations))]
     harmonic_sum = sum(harmonic_weights)
     multipliers = [
-        compute_directional_accent_adjustment(base_arg, bid, idx).weight_multiplier
-        for bid in variations
+        compute_directional_accent_adjustment(base_arg, vst, idx).weight_multiplier
+        for vst in eff_var_states
     ]
     mu_harmonic = [mu * h for mu, h in zip(multipliers, harmonic_weights, strict=True)]
     mean_multiplier = sum(mu_harmonic) / harmonic_sum
 
     delta_l_max, s_min, primary_pair_map = _extract_base_pair_stats(
-        primary, variations, mixing_report, idx
+        primary,
+        variations,
+        mixing_report,
+        idx,
+        primary_state=eff_primary_state,
+        variation_states=eff_var_states,
     )
     auto_cluster_cap = _compute_auto_cluster_strength_cap(delta_l_max)
 
@@ -2088,6 +2127,8 @@ def _build_base_weights(
     mixing_report: LayerGroupMixingReport | None = None,
     target_var_slots: int | None = None,
     auto_mix_override: float | None = None,
+    primary_state: str | None = None,
+    variation_states: tuple[str, ...] | None = None,
 ) -> tuple[tuple[str, float], ...]:
     layers, _, _ = _compute_adaptive_auto_mix_details(
         primary,
@@ -2097,6 +2138,8 @@ def _build_base_weights(
         mixing_report=mixing_report,
         target_var_slots=target_var_slots,
         auto_mix_override=auto_mix_override,
+        primary_state=primary_state,
+        variation_states=variation_states,
     )
     return layers
 
@@ -2290,11 +2333,11 @@ class MaterialPaletteResolver:
         foundation_slab = foundation.family_variants.get("slab", foundation.primary)
 
         roles: dict[str, str] = {
-            "wall": wall.primary,
-            "gable_wall": wall.primary,
-            "foundation": foundation.primary,
-            "floor": floor.primary,
-            "roof": roof.primary,
+            "wall": wall.primary_state,
+            "gable_wall": wall.primary_state,
+            "foundation": foundation.primary_state,
+            "floor": floor.primary_state,
+            "roof": roof.primary_state,
             "roof_stairs": roof_stairs,
             "roof_backing": roof_stairs,
             "roof_slab": roof_slab,
@@ -2362,7 +2405,12 @@ class MaterialPaletteResolver:
         )
 
         if slot_intent.fixed_block is not None:
-            fixed_id = normalize_block_id(slot_intent.fixed_block)
+            raw_fixed = slot_intent.fixed_block.strip()
+            fixed_id = (
+                BlockState.parse(raw_fixed).id
+                if "[" in raw_fixed
+                else normalize_block_id(raw_fixed)
+            )
             if is_block_excluded(fixed_id, block_index=self._index, allow_fantasy=intent.allow_fantasy):
                 raise PaletteResolutionError(f"除外対象ブロックは主材質に指定できません: {fixed_id}")
             if self._index.get(fixed_id) is None:
@@ -2487,7 +2535,56 @@ class MaterialPaletteResolver:
             eff_tolerance = auto_tolerance
 
         eff_min_score: float | None = None if eff_tolerance is not None else self._min_mixing_score
-        slot_face = "up" if slot == "floor" else "side"
+        slot_face = "up" if slot == "floor" else ("down" if slot == "ceiling" else "side")
+
+        def _slot_orient_ctx(reference_partner: BlockState | str | None = None) -> OrientationContext:
+            if slot == "floor":
+                return OrientationContext(
+                    role="floor",
+                    primary_faces=("up",),
+                    exposed_areas={"up": 1.0},
+                    long_horiz_axis="x",
+                    reference_partner=reference_partner,
+                )
+            if slot == "ceiling":
+                return OrientationContext(
+                    role="ceiling",
+                    primary_faces=("down",),
+                    exposed_areas={"down": 1.0},
+                    long_horiz_axis="x",
+                    reference_partner=reference_partner,
+                )
+            if slot == "roof":
+                return OrientationContext(
+                    role="roof",
+                    primary_faces=("up",),
+                    exposed_areas={"up": 1.0},
+                    long_horiz_axis="x",
+                    reference_partner=reference_partner,
+                )
+            return OrientationContext(
+                role=slot,
+                primary_faces=("south",),
+                exposed_areas={"south": 1.0},
+                long_horiz_axis="x",
+                reference_partner=reference_partner,
+            )
+
+        primary_has_axis = (
+            "axis" in primary_rec.properties or "axis" in primary_rec.default_properties
+        )
+        if slot_intent.fixed_block is not None and "[" in slot_intent.fixed_block:
+            primary_input_state = BlockState.parse(slot_intent.fixed_block.strip())
+        else:
+            primary_input_state = BlockState.of(primary)
+
+        if primary_has_axis:
+            primary_orient = evaluate_axis_orientation(
+                primary_input_state, _slot_orient_ctx(), self._index
+            )
+            primary_state = primary_orient.resolved_state.to_string()
+        else:
+            primary_state = primary_input_state.to_string()
 
         # 銅系は 4 段階酸化連鎖の全ペア混合適性を検証し、不適合時は単一主材質へフォールバックする
         if primary_rec.oxidation_waxed_chain is not None:
@@ -2512,9 +2609,11 @@ class MaterialPaletteResolver:
                     copper_oxidation_enabled=True,
                     texturing=eff_texturing,
                     resolved_tolerance=eff_tolerance,
+                    primary_state=primary_state,
+                    variation_states=(),
                 )
             single_report = validate_layer_group_mixing(
-                (primary,),
+                (primary_state,),
                 self._index,
                 min_score=eff_min_score,
                 tolerance=eff_tolerance,
@@ -2533,10 +2632,12 @@ class MaterialPaletteResolver:
                 copper_oxidation_enabled=False,
                 texturing=eff_texturing,
                 resolved_tolerance=eff_tolerance,
+                primary_state=primary_state,
+                variation_states=(),
             )
 
         # 1. 変化材質候補を BlockIndex.select() から収集（floor は up 面 OKLab・面属性で評価）
-        primary_prof = resolve_visual_profile(primary, self._index, usage=slot, face=slot_face)
+        primary_prof = resolve_visual_profile(primary_state, self._index, usage=slot, face=slot_face)
         assert primary_prof is not None
         target_face_oklab = (
             primary_prof.target_oklab
@@ -2645,8 +2746,9 @@ class MaterialPaletteResolver:
             if c.score > prev:
                 best_select_score[c.block_id] = c.score
 
-        # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出
-        ranked_vars: list[tuple[float, str]] = []
+        # 2. 主材質と全既存採用候補のペアワイズ混合適性を通過する変化材質のみ選出（軸材は候補軸同時最適化）
+        ranked_vars: list[tuple[float, str, str]] = []
+        cand_orient_ctx = _slot_orient_ctx(reference_partner=primary_state)
         for cand_id, sel_score in best_select_score.items():
             cand_rec = self._index.get(cand_id)
             path = cand_id.partition(":")[2]
@@ -2671,44 +2773,79 @@ class MaterialPaletteResolver:
                 continue
             if theme == "industrial" and cand_rec.material != primary_rec.material:
                 continue
-            cand_prof = resolve_visual_profile(cand_id, self._index, usage=slot, face=slot_face)
-            if cand_prof is None:
+            cand_prof_base = resolve_visual_profile(cand_id, self._index, usage=slot, face=slot_face)
+            if cand_prof_base is None:
                 continue
             # 自動壁面変化材において、木材（material == "wood"）は同樹種限定
-            if primary_rec.material == "wood" and not _is_same_wood_species(primary_prof, cand_prof):
+            if primary_rec.material == "wood" and not _is_same_wood_species(primary_prof, cand_prof_base):
                 continue
             if theme in ("japanese", "desert", "red_sandstone") and cand_rec.sub_material != primary_rec.sub_material:
                 continue
-            # axis 付きブロックは同樹種木材のみ許可（石柱・玄武岩・骨・俵・異樹種原木は除外）
-            if "axis" in cand_rec.default_properties or "axis" in cand_rec.properties:
-                if not _is_same_wood_species(primary_prof, cand_prof):
-                    continue
-            mix = compute_mixing_compatibility(
-                primary,
-                cand_id,
-                self._index,
-                min_score=eff_min_score,
-                tolerance=eff_tolerance,
-                allow_fantasy=intent.allow_fantasy,
-                usage=slot,
-                face=slot_face,
+
+            cand_has_axis = (
+                "axis" in cand_rec.default_properties or "axis" in cand_rec.properties
             )
-            if not mix.compatible:
-                continue
-            adj = compute_directional_accent_adjustment(primary_prof, cand_prof, self._index)
-            combined = round(0.55 * mix.score + 0.45 * sel_score + adj.total_adjustment, 6)
-            ranked_vars.append((combined, cand_id))
+            if cand_has_axis:
+                orient_eval = evaluate_axis_orientation(cand_id, cand_orient_ctx, self._index)
+                cand_axes = cand_rec.properties.get("axis") or ("x", "y", "z")
+                best_cand_tuple: tuple[float, float, str] | None = None
+                for a in cand_axes:
+                    cand_st_a = BlockState.of(cand_id, axis=str(a))
+                    mix_a = compute_mixing_compatibility(
+                        primary_state,
+                        cand_st_a,
+                        self._index,
+                        min_score=eff_min_score,
+                        tolerance=eff_tolerance,
+                        allow_fantasy=intent.allow_fantasy,
+                        usage=slot,
+                        face=slot_face,
+                    )
+                    if not mix_a.compatible:
+                        continue
+                    prof_a = resolve_visual_profile(cand_st_a, self._index, usage=slot, face=slot_face)
+                    if prof_a is None:
+                        continue
+                    adj_a = compute_directional_accent_adjustment(primary_prof, prof_a, self._index)
+                    orient_s = orient_eval.axis_scores.get(str(a), 0.0)
+                    base_comb_a = round(
+                        0.55 * mix_a.score + 0.45 * sel_score + adj_a.total_adjustment,
+                        6,
+                    )
+                    axis_rank_a = round(base_comb_a + 0.15 * orient_s, 6)
+                    if best_cand_tuple is None or axis_rank_a > best_cand_tuple[0]:
+                        best_cand_tuple = (axis_rank_a, base_comb_a, cand_st_a.to_string())
+                if best_cand_tuple is None:
+                    continue
+                ranked_vars.append((best_cand_tuple[1], cand_id, best_cand_tuple[2]))
+            else:
+                mix = compute_mixing_compatibility(
+                    primary_state,
+                    cand_id,
+                    self._index,
+                    min_score=eff_min_score,
+                    tolerance=eff_tolerance,
+                    allow_fantasy=intent.allow_fantasy,
+                    usage=slot,
+                    face=slot_face,
+                )
+                if not mix.compatible:
+                    continue
+                adj = compute_directional_accent_adjustment(primary_prof, cand_prof_base, self._index)
+                combined = round(0.55 * mix.score + 0.45 * sel_score + adj.total_adjustment, 6)
+                ranked_vars.append((combined, cand_id, cand_id))
         ranked_vars.sort(key=lambda item: (-item[0], item[1]))
 
         selected_variations: list[str] = []
-        accepted_group: list[str] = [primary]
-        for _, cand_id in ranked_vars:
+        selected_variation_states: list[str] = []
+        accepted_group: list[str] = [primary_state]
+        for _, cand_id, cand_state_str in ranked_vars:
             if len(selected_variations) >= max_vars:
                 break
             if all(
                 compute_mixing_compatibility(
                     existing,
-                    cand_id,
+                    cand_state_str,
                     self._index,
                     min_score=eff_min_score,
                     tolerance=eff_tolerance,
@@ -2719,7 +2856,8 @@ class MaterialPaletteResolver:
                 for existing in accepted_group
             ):
                 selected_variations.append(cand_id)
-                accepted_group.append(cand_id)
+                selected_variation_states.append(cand_state_str)
+                accepted_group.append(cand_state_str)
 
         # 3. 湿潤層（damp_layers）: 全採用候補ペアワイズ混合適性を満たす苔/湿潤派生のみ採用
         selected_damp: list[str] = []
@@ -2803,6 +2941,8 @@ class MaterialPaletteResolver:
             index=self._index,
             mixing_report=mixing_report,
             target_var_slots=max_vars,
+            primary_state=primary_state,
+            variation_states=tuple(selected_variation_states),
         )
         if (
             eff_texturing is not None
@@ -2824,6 +2964,8 @@ class MaterialPaletteResolver:
             resolved_tolerance=eff_tolerance,
             auto_mix_intensity=auto_mix_intensity,
             auto_cluster_strength_cap=auto_cluster_cap,
+            primary_state=primary_state,
+            variation_states=tuple(selected_variation_states),
         )
 
     def _resolve_decor(

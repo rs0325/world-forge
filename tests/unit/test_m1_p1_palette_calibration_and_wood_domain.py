@@ -383,7 +383,8 @@ def test_direct_end_grain_derivation_enforces_strip_and_species_match() -> None:
     )
     assert st == BlockState.parse("minecraft:stripped_oak_wood[axis=x]")
 
-    # 制限 Index（stripped_oak_wood 不在）: 異剥皮 oak_wood や異樹種 stripped_spruce_wood へフォールバックせず元維持
+    # 制限 Index（stripped_oak_wood 不在）: 異剥皮 oak_wood や異樹種 stripped_spruce_wood へ不正昇格せず
+    # 正当な stripped_oak_log[axis=x] を返すこと
     restricted = BlockIndex(
         idx.version,
         tuple(
@@ -407,9 +408,10 @@ def test_direct_end_grain_derivation_enforces_strip_and_species_match() -> None:
         candidate_layers=(("minecraft:oak_wood", 0.5), ("minecraft:stripped_spruce_wood", 0.5)),
         block_index=restricted,
     )
-    assert st_res == BlockState.of("minecraft:oak_planks")
+    assert st_res == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
+    assert st_res.id not in ("minecraft:oak_wood", "minecraft:stripped_spruce_wood")
 
-    # 制限 Index に stripped_oak_wood が未収録なら、candidate_layers に含まれていても採用せず元板材を維持
+    # 制限 Index に stripped_oak_wood が未収録なら、candidate_layers に含まれていても不正昇格せず stripped_oak_log[axis=x] を返す
     st_cand_unverified = resolve_oriented_replacement_state(
         BlockState.of("minecraft:oak_planks"),
         "minecraft:stripped_oak_log",
@@ -420,9 +422,9 @@ def test_direct_end_grain_derivation_enforces_strip_and_species_match() -> None:
         candidate_layers=(("minecraft:stripped_oak_wood", 0.5),),
         block_index=restricted,
     )
-    assert st_cand_unverified == BlockState.of("minecraft:oak_planks")
+    assert st_cand_unverified == BlockState.parse("minecraft:stripped_oak_log[axis=x]")
 
-    # 制限 block_data 直接参照時にも未収録の stripped_oak_wood を採用せず元板材を維持
+    # 制限 block_data 直接参照時にも未収録の stripped_oak_wood へ不正昇格せず stripped_oak_log[axis=x] を返す
     raw_bd = load_full_blockdata_v3("26.4.1")
     restricted_bd = {
         **raw_bd,
@@ -442,4 +444,4 @@ def test_direct_end_grain_derivation_enforces_strip_and_species_match() -> None:
         candidate_layers=(("minecraft:stripped_oak_wood", 0.5),),
         block_data=restricted_bd,
     )
-    assert st_bd_unverified == BlockState.of("minecraft:oak_planks")
+    assert st_bd_unverified == BlockState.parse("minecraft:stripped_oak_log[axis=x]")

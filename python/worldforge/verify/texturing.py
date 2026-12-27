@@ -35,8 +35,12 @@ from worldforge.ir.palette_resolver import (
     oriented_directionality_diff,
     resolve_visual_profile,
 )
+from worldforge.ir.orientation import (
+    compute_end_face_discord,
+    find_six_sided_sibling,
+    is_six_face_uniform,
+)
 from worldforge.ir.shaders import (
-    _has_end_grain_wood,
     _to_region_tile,
     canonical_side_appearance_id,
     is_opaque_full_cube,
@@ -923,10 +927,17 @@ def evaluate_texturing_quality(
 
     # ---- ⑤ boundary_score ----
     end_grain_exposed: list[tuple[int, int, int]] = []
+    unprotected_end_discord_sum = 0.0
     for pos, st in zip(coords, states, strict=True):
-        if not _has_end_grain_wood(st.id):
+        rec_st = index.get(st.id)
+        if rec_st is None or not ("axis" in rec_st.properties or "axis" in rec_st.default_properties):
             continue
-        axis = st.get("axis") or "y"
+        if is_six_face_uniform(st.id, index):
+            continue
+        d_end = compute_end_face_discord(st.id, index)
+        if d_end <= 0.0:
+            continue
+        axis = st.get("axis") or rec_st.default_properties.get("axis") or "y"
         axis_offsets = (
             (Vec3(1, 0, 0), Vec3(-1, 0, 0))
             if axis == "x"
@@ -936,15 +947,21 @@ def evaluate_texturing_quality(
                 else (Vec3(0, 1, 0), Vec3(0, -1, 0))
             )
         )
+        exposed_end_count = 0
         for off in axis_offsets:
             nbr_pos = pos + off
             if not world_bounds.contains(nbr_pos) or not is_opaque_full_cube(
                 volume.get(nbr_pos), block_index=index, block_data=block_data
             ):
+                exposed_end_count += 1
+        if exposed_end_count > 0:
+            if find_six_sided_sibling(st.id, index) is not None:
                 end_grain_exposed.append((pos.x, pos.y, pos.z))
-                break
+            else:
+                unprotected_end_discord_sum += d_end * (exposed_end_count / 2.0)
 
     end_grain_rate = len(end_grain_exposed) / float(n)
+    unprotected_end_penalty = 0.85 * (unprotected_end_discord_sum / float(n))
     grain_conflict_rate = grain_conflict_edges / float(total_edges) if total_edges > 0 else 0.0
     het_mean_seam_diff = seam_diff_sum / float(het_edges) if het_edges > 0 else 0.0
     seam_penalty = 0.75 * max(0.0, het_mean_seam_diff - 0.15)
@@ -952,7 +969,11 @@ def evaluate_texturing_quality(
         0.0,
         min(
             1.0,
-            1.0 - 3.0 * end_grain_rate - 2.5 * grain_conflict_rate - seam_penalty,
+            1.0
+            - 3.0 * end_grain_rate
+            - unprotected_end_penalty
+            - 2.5 * grain_conflict_rate
+            - seam_penalty,
         ),
     )
 
