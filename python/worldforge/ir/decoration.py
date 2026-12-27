@@ -24,6 +24,7 @@ from worldforge.ir.micro_ops import (
     surface_pattern,
 )
 from worldforge.ir.normalizer import CARDINAL_HOSTS, make_wall_frame
+from worldforge.ir.orientation import find_six_sided_sibling
 from worldforge.ir.palette_resolver import (
     MaterialPaletteResolver,
     PaletteIntent,
@@ -2221,21 +2222,23 @@ def apply_building_density_shader_and_weather(
                             xs, ys, zs, seed=0xD3C0, wavelength=9.0, octaves=2
                         )
                         for pos, u_val in zip(diff_positions, blend_u.tolist(), strict=True):
-                            if u_val < eff_shader_mix:
-                                new_st = shader_vol.get(pos)
-                                if new_st is not None:
-                                    local_vol.set(
-                                        pos,
-                                        new_st,
-                                        local_vol.attributes(pos),
-                                        source_id=local_vol.source_id_at(pos),
-                                    )
-                                    volume.set(
-                                        pos,
-                                        new_st,
-                                        volume.attributes(pos),
-                                        source_id=volume.source_id_at(pos),
-                                    )
+                            new_st = shader_vol.get(pos)
+                            if new_st is None:
+                                continue
+                            orig_st = local_vol.get(pos)
+                            orig_attr = local_vol.attributes(pos)
+                            if u_val >= eff_shader_mix and not (
+                                orig_attr.axis_auto
+                                and orig_st is not None
+                                and (
+                                    new_st.id == orig_st.id
+                                    or find_six_sided_sibling(orig_st.id) == new_st.id
+                                )
+                            ):
+                                continue
+                            sid = local_vol.source_id_at(pos)
+                            local_vol.set(pos, new_st, orig_attr, source_id=sid)
+                            volume.set(pos, new_st, orig_attr, source_id=sid)
 
         # 2. 空間相関風化（missing_blocks=0.0 固定で外皮気密保証、対象棟のみ適用）
         if (

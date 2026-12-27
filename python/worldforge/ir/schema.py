@@ -252,6 +252,7 @@ class NormalizedStory:
     roles: dict[str, str]
     parts: tuple[NormalizedPart, ...] = ()
     ops: tuple[dict[str, Any], ...] = ()
+    auto_axis_roles: frozenset[str] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -262,6 +263,8 @@ class NormalizedStory:
             "roles": dict(self.roles),
             "parts": [p.to_dict() for p in self.parts],
         }
+        if self.auto_axis_roles:
+            result["autoAxisRoles"] = sorted(self.auto_axis_roles)
         if self.ops:
             result["ops"] = [copy.deepcopy(op) for op in self.ops]
         return result
@@ -276,6 +279,7 @@ class NormalizedStory:
             roles={str(k): str(v) for k, v in data.get("roles", {}).items()},
             parts=tuple(NormalizedPart.from_dict(p) for p in data.get("parts", ())),
             ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
+            auto_axis_roles=frozenset(data.get("autoAxisRoles", ())),
         )
 
 
@@ -450,6 +454,7 @@ class NormalizedRoof:
     profile: str = "linear"
     ridge_style: str = "auto"
     ops: tuple[dict[str, Any], ...] = ()
+    auto_axis_roles: frozenset[str] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -462,6 +467,8 @@ class NormalizedRoof:
             "roles": dict(self.roles),
             "parts": [p.to_dict() for p in self.parts],
         }
+        if self.auto_axis_roles:
+            result["autoAxisRoles"] = sorted(self.auto_axis_roles)
         if self.irimoya_hip_height is not None:
             result["irimoyaHipHeight"] = self.irimoya_hip_height
         if self.wings:
@@ -498,6 +505,7 @@ class NormalizedRoof:
             profile=str(data.get("profile", "linear")),
             ridge_style=str(raw_ridge_style),
             ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
+            auto_axis_roles=frozenset(data.get("autoAxisRoles", ())),
         )
 
 
@@ -523,6 +531,7 @@ class NormalizedBuilding:
     defs: dict[str, dict[str, Any]] = field(default_factory=dict)
     ops: tuple[dict[str, Any], ...] = ()
     palette: PaletteIntent | None = None
+    auto_axis_roles: frozenset[str] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -537,6 +546,8 @@ class NormalizedBuilding:
             "stories": [s.to_dict() for s in self.stories],
             "roof": self.roof.to_dict() if self.roof is not None else None,
         }
+        if self.auto_axis_roles:
+            result["autoAxisRoles"] = sorted(self.auto_axis_roles)
         if self.composition is not None:
             result["composition"] = self.composition.to_dict()
         if self.plinth is not None:
@@ -614,6 +625,7 @@ class NormalizedBuilding:
             defs=defs,
             ops=tuple(copy.deepcopy(dict(op)) for op in data.get("ops", ())),
             palette=palette,
+            auto_axis_roles=frozenset(data.get("autoAxisRoles", ())),
         )
 
 

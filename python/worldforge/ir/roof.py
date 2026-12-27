@@ -19,7 +19,7 @@ from worldforge.ir.schema import (
 )
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.storage.volume import BlockVolume, CellAttributes
 
 
 def _make_coord(axis: str, along: int, y: int, across: int) -> Vec3:
@@ -152,6 +152,8 @@ def compile_gable_roof(
     sid_bargeboard = f"{roof.source_id}.bargeboard"
     sid_backing = f"{roof.source_id}.backing"
     sid_ridge = f"{roof.source_id}.ridge"
+    ridge_cap_attr = CellAttributes(role="roof_ridge_cap", element="roof")
+    ridge_beam_attr = CellAttributes(role="roof_ridge_beam", element="roof")
 
     # 1. 妻壁（l_min, l_max）を屋根裏面直下まで隙間なく充填
     for l_pos in (l_min, l_max):
@@ -233,16 +235,28 @@ def compile_gable_roof(
                     target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
                 else:
                     target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), backing_full, source_id=sid_ridge)
-                    target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+                    target_vol.set(
+                        _make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, ridge_cap_attr,
+                        source_id=sid_ridge,
+                    )
             else:
-                target_vol.set(_make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, source_id=sid_ridge)
-                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, source_id=sid_ridge)
+                target_vol.set(
+                    _make_coord(axis, l_pos, y_ridge, s_mid), ridge_beam, ridge_beam_attr,
+                    source_id=sid_ridge,
+                )
+                target_vol.set(
+                    _make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, ridge_cap_attr,
+                    source_id=sid_ridge,
+                )
         else:
             s_mid_lo = lo_outer + steps - 1
             s_mid_hi = hi_outer - (steps - 1)
             if last_rk != "bottom_slab":
-                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_lo), ridge_cap, source_id=sid_ridge)
-                target_vol.set(_make_coord(axis, l_pos, y_ridge + 1, s_mid_hi), ridge_cap, source_id=sid_ridge)
+                for s_mid in (s_mid_lo, s_mid_hi):
+                    target_vol.set(
+                        _make_coord(axis, l_pos, y_ridge + 1, s_mid), ridge_cap, ridge_cap_attr,
+                        source_id=sid_ridge,
+                    )
 
     if locked_stairs_out is not None and tracker is not None:
         locked_stairs_out.difference_update(tracker.written_positions)

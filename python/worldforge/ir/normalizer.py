@@ -1148,13 +1148,16 @@ def normalize_authoring_ir(
     style_roles = style_preset.get("roles", {})
     root_palette = _parse_palette_intent(ir_data.get("palette"), "palette")
     palette_resolver = MaterialPaletteResolver() if root_palette is not None else None
+    root_auto_axis_roles: frozenset[str] = frozenset()
+    root_roles = ir_data.get("roles")
     if root_palette is not None:
         assert palette_resolver is not None
         resolved_root_palette = palette_resolver.resolve(root_palette)
         root_base_roles = _merge_roles(style_roles, resolved_root_palette.roles)
+        root_auto_axis_roles = resolved_root_palette.auto_axis_roles.difference(root_roles or ())
     else:
         root_base_roles = dict(style_roles)
-    global_roles = _merge_roles(root_base_roles, ir_data.get("roles"))
+    global_roles = _merge_roles(root_base_roles, root_roles)
     root_defs = _parse_defs(ir_data.get("defs"), "defs")
     seed_seq: dict[str, int] = {}
     existing_seq = (
@@ -1199,15 +1202,19 @@ def normalize_authoring_ir(
             raise WorldForgeError(f"建物 {b_id} の facing が不正です: {facing!r}")
 
         b_palette = _parse_palette_intent(raw_b.get("palette"), f"建物 {b_id} の palette")
+        b_role_overrides = raw_b.get("roles")
         if b_palette is not None:
             if palette_resolver is None:
                 palette_resolver = MaterialPaletteResolver()
             resolved_b_palette = palette_resolver.resolve(b_palette)
             b_base_roles = _merge_roles(style_roles, resolved_b_palette.roles)
-            b_with_root_explicit = _merge_roles(b_base_roles, ir_data.get("roles"))
-            b_roles = _merge_roles(b_with_root_explicit, raw_b.get("roles"))
+            b_with_root_explicit = _merge_roles(b_base_roles, root_roles)
+            b_roles = _merge_roles(b_with_root_explicit, b_role_overrides)
+            b_auto_axis_roles = resolved_b_palette.auto_axis_roles.difference(root_roles or ())
         else:
-            b_roles = _merge_roles(global_roles, raw_b.get("roles"))
+            b_roles = _merge_roles(global_roles, b_role_overrides)
+            b_auto_axis_roles = root_auto_axis_roles
+        b_auto_axis_roles = b_auto_axis_roles.difference(b_role_overrides or ())
         b_defs = _parse_defs(raw_b.get("defs"), f"{b_id}.defs")
         effective_defs: dict[str, dict[str, Any]] = {**root_defs, **b_defs}
         raw_b_ops = raw_b.get("ops", ())
@@ -1231,7 +1238,8 @@ def normalize_authoring_ir(
                 raise WorldForgeError(f"階層 {b_id}.{s_id} の height は 2 以上が必要です: {height}")
 
             story_source_id = f"{b_id}.{s_id}"
-            s_roles = _merge_roles(b_roles, raw_s.get("roles"))
+            s_role_overrides = raw_s.get("roles")
+            s_roles = _merge_roles(b_roles, s_role_overrides)
 
             # 先に既存 sourceId を観測してから新規発番する（途中挿入時の衝突防止）
             raw_parts = raw_s.get("parts", ())
@@ -1287,6 +1295,7 @@ def normalize_authoring_ir(
                     roles=s_roles,
                     parts=tuple(story_parts_list),
                     ops=tuple(copy.deepcopy(dict(op)) for op in raw_s_ops),
+                    auto_axis_roles=b_auto_axis_roles.difference(s_role_overrides or ()),
                 )
             )
             cursor_y += height
@@ -1406,7 +1415,8 @@ def normalize_authoring_ir(
                 normalized_dormers.append(dormer_entry)
 
             roof_source_id = f"{b_id}.roof"
-            r_roles = _merge_roles(b_roles, raw_roof.get("roles"))
+            r_role_overrides = raw_roof.get("roles")
+            r_roles = _merge_roles(b_roles, r_role_overrides)
             raw_roof_parts = raw_roof.get("parts", ())
             claimed_roof_ids: set[str] = set()
             for rp in raw_roof_parts:
@@ -1467,6 +1477,7 @@ def normalize_authoring_ir(
                 profile=roof_profile,
                 ridge_style=ridge_style,
                 ops=tuple(copy.deepcopy(dict(op)) for op in raw_roof_ops),
+                auto_axis_roles=b_auto_axis_roles.difference(r_role_overrides or ()),
             )
 
         # Building レベルの ops を対象 Story / Roof へ展開・配線
@@ -1693,6 +1704,7 @@ def normalize_authoring_ir(
                 defs=b_defs,
                 ops=b_ops_stored,
                 palette=b_palette,
+                auto_axis_roles=b_auto_axis_roles,
             )
         )
 

@@ -2007,11 +2007,11 @@ def _evaluate_oriented_replacement_state(
         return BlockState(norm_chosen, original.properties), 0.0
 
     # 元セルに明示 axis がある場合:
-    # - 同一ブロック維持 (original.id == norm_chosen) は明示指定を尊重（要素 5）
+    # - 同一ブロック維持時は明示軸を保持し、仮軸は実露出面で再評価する
     # - 無軸フルブロックへの置換は axis を除去して引き継ぐ
     # - 別種の軸付き変化材への置換は早期 return せず下の 5 要素実露出面評価へ進む
     if "axis" in orig_props:
-        if original.id == norm_chosen:
+        if original.id == norm_chosen and not getattr(attr, "axis_auto", False):
             return BlockState(norm_chosen, original.properties), 0.0
         if not chosen_has_axis:
             non_axis_props = tuple(sorted((k, v) for k, v in orig_props.items() if k != "axis"))
@@ -2037,7 +2037,7 @@ def _evaluate_oriented_replacement_state(
             exposed_areas[face_name] = 1.0
         if nbr_st is not None:
             nbr_axis = nbr_st.get("axis")
-            if nbr_axis in ("x", "y", "z"):
+            if nbr_axis in ("x", "y", "z") and not volume.attributes(nbr_pos).axis_auto:
                 if nbr_st.id == norm_chosen:
                     neighbor_axes.append(nbr_axis)
                 elif chosen_rec is not None:

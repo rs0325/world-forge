@@ -114,6 +114,8 @@ def _propagate_roof_role_attributes(
     prefix_dot = f"{roof.source_id}."
     sid_gable = f"{roof.source_id}.gable"
     gable_wall_block = resolve_role_block(roof.roles, "gable_wall", "minecraft:oak_planks")
+    roof_block = BlockState.parse(roof.roles["roof"]) if "roof" in roof.auto_axis_roles else None
+    sid_ridge = f"{roof.source_id}.ridge"
     ox, oz = building.origin
     width, depth = building.size
     x_min, x_max = ox, ox + width - 1
@@ -126,8 +128,8 @@ def _propagate_roof_role_attributes(
             continue
         attr = volume.attributes(pos)
         if attr.role is not None:
-            continue
-        if sid.endswith(".gable_wall"):
+            role = attr.role
+        elif sid.endswith(".gable_wall"):
             role = "gable_wall"
         elif sid == sid_gable and state == gable_wall_block and volume.source_id_at(pos + Vec3(0, 1, 0)) == sid_gable:
             on_eave_wall = (
@@ -138,7 +140,18 @@ def _propagate_roof_role_attributes(
             role = "gable_wall" if on_eave_wall else "roof"
         else:
             role = "roof"
-        updates.append((pos, state, replace(attr, role=role, element=attr.element or "roof"), sid))
+        axis_auto = role == "gable_wall" and "gable_wall" in roof.auto_axis_roles and state == gable_wall_block
+        if roof_block is not None and role in (
+            "roof", "roof_stairs", "roof_backing", "roof_surface_full", "roof_slab", "roof_ridge_cap",
+        ):
+            # 屋根の派生形状がない主材は軸のない ID で配置される。
+            axis_auto = (
+                state.id == roof_block.id and state.get("axis") is None
+                and (role == "roof_ridge_cap" or sid != sid_ridge)
+            )
+        if attr.role is None or axis_auto:
+            new_attr = replace(attr, role=role, element=attr.element or "roof", axis_auto=axis_auto)
+            updates.append((pos, state, new_attr, sid))
     for pos, state, new_attr, sid in updates:
         volume.set(pos, state, new_attr, source_id=sid)
 
@@ -173,8 +186,9 @@ def _build_structural_frame(
     beam_x = resolve_role_block(building.roles, "beam", "minecraft:oak_log", axis="x")
     beam_z = resolve_role_block(building.roles, "beam", "minecraft:oak_log", axis="z")
 
-    foundation_attr = CellAttributes(role="foundation", element="foundation")
-    floor_attr = CellAttributes(role="floor", element="floor")
+    foundation_attr = CellAttributes(
+        role="foundation", element="foundation", axis_auto="foundation" in building.auto_axis_roles,
+    )
     pillar_attr = CellAttributes(role="pillar", element="pillar")
     beam_attr = CellAttributes(role="beam", element="beam")
 
@@ -186,6 +200,9 @@ def _build_structural_frame(
 
     for story in building.stories:
         floor_block = resolve_role_block(story.roles, "floor", "minecraft:oak_planks")
+        floor_attr = CellAttributes(
+            role="floor", element="floor", axis_auto="floor" in story.auto_axis_roles,
+        )
         sid_floor = f"{story.source_id}.floor"
         sid_pillars = f"{story.source_id}.frame.pillars"
         sid_beams = f"{story.source_id}.frame.beams"
@@ -210,7 +227,9 @@ def _build_walls(
         wall = resolve_role_block(story.roles, "wall", "minecraft:oak_planks")
         for (x, z), faces in outline.items():
             if len(faces) == 1:
-                wall_attr = CellAttributes(role="wall", element="wall", face=faces[0])
+                wall_attr = CellAttributes(
+                    role="wall", element="wall", face=faces[0], axis_auto="wall" in story.auto_axis_roles,
+                )
                 for y in range(story.base_y + 1, story.base_y + story.height):
                     volume.set(
                         Vec3(x, y, z),
@@ -1035,6 +1054,7 @@ def patch_part(
                     roles=dict(story.roles),
                     parts=tuple(new_parts),
                     ops=story.ops,
+                    auto_axis_roles=story.auto_axis_roles,
                 )
             )
 
@@ -1069,6 +1089,7 @@ def patch_part(
                 profile=building.roof.profile,
                 ridge_style=building.roof.ridge_style,
                 ops=building.roof.ops,
+                auto_axis_roles=building.roof.auto_axis_roles,
             )
 
         new_buildings.append(
@@ -1091,6 +1112,7 @@ def patch_part(
                 defs=copy.deepcopy(building.defs),
                 ops=building.ops,
                 palette=building.palette,
+                auto_axis_roles=building.auto_axis_roles,
             )
         )
 

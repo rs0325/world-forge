@@ -1755,6 +1755,7 @@ class ResolvedSlot:
     auto_cluster_strength_cap: float = 0.30
     primary_state: str = ""
     variation_states: tuple[str, ...] = ()
+    primary_axis_explicit: bool = False
 
     def __post_init__(self) -> None:
         if not self.primary_state:
@@ -1840,6 +1841,22 @@ class ResolvedPalette:
     decor: ResolvedDecorPalette
     roles: Mapping[str, str]
 
+    @property
+    def auto_axis_roles(self) -> frozenset[str]:
+        """配置先の露出面で主材の軸を再評価する表面ロールを返す。"""
+        return frozenset(
+            role
+            for role, slot in (
+                ("wall", self.wall),
+                ("gable_wall", self.wall),
+                ("foundation", self.foundation),
+                ("floor", self.floor),
+                ("roof", self.roof),
+            )
+            if not slot.primary_axis_explicit
+            and BlockState.parse(slot.primary_state).get("axis") is not None
+        )
+
     def to_material_shader(
         self,
         *,
@@ -1854,7 +1871,7 @@ class ResolvedPalette:
         slot_role_map: dict[str, tuple[str, ...]] = {
             "wall": ("wall", "gable_wall"),
             "foundation": ("foundation", "plinth"),
-            "roof": ("roof", "roof_stairs", "roof_backing", "roof_slab"),
+            "roof": ("roof", "roof_stairs", "roof_backing", "roof_slab", "roof_ridge_cap"),
             "floor": ("floor",),
         }
 
@@ -1864,10 +1881,13 @@ class ResolvedPalette:
             primary_counts[s.primary] = primary_counts.get(s.primary, 0) + 1
 
         rules: list[MaterialLayerRule] = []
+        auto_axis_roles = self.auto_axis_roles
         for resolved_slot in ordered_slots:
             # 同一主材質が複数部位に跨る場合は target_roles で区別し、部位別の湿潤・上面設定を保持する
             needs_role_scope = use_target_roles or primary_counts[resolved_slot.primary] > 1
             target_roles = slot_role_map[resolved_slot.slot] if needs_role_scope else ()
+            if target_roles and resolved_slot.slot == "roof" and "roof" in auto_axis_roles:
+                target_roles += ("roof_surface_full",)
             if resolved_slot.copper_oxidation_enabled:
                 rules.append(
                     MaterialLayerRule(
@@ -1895,7 +1915,11 @@ class ResolvedPalette:
                 self.weathering,
                 mixing_report=resolved_slot.mixing_report,
                 auto_mix_override=resolved_slot.auto_mix_intensity,
-                primary_state=resolved_slot.primary_state,
+                primary_state=(
+                    resolved_slot.primary
+                    if resolved_slot.slot in auto_axis_roles
+                    else resolved_slot.primary_state
+                ),
                 variation_states=resolved_slot.variation_states,
             )
             damp_layers = _build_secondary_weights(resolved_slot.damp_layers, resolved_slot.primary)
@@ -2328,9 +2352,11 @@ class MaterialPaletteResolver:
         floor = self._resolve_surface_slot("floor", parsed.floor, theme, parsed, default_req_shapes=())
         decor = self._resolve_decor(wall, roof, foundation, parsed.decor, theme, parsed)
 
-        roof_stairs = roof.family_variants.get("stairs", roof.primary)
-        roof_slab = roof.family_variants.get("slab", roof.primary)
-        foundation_slab = foundation.family_variants.get("slab", foundation.primary)
+        # 自動軸の屋根材は軸なしで配置し、明示軸は派生形状がない場合にも引き継ぐ。
+        roof_fallback = roof.primary_state if roof.primary_axis_explicit else roof.primary
+        roof_stairs = roof.family_variants.get("stairs", roof_fallback)
+        roof_slab = roof.family_variants.get("slab", roof_fallback)
+        foundation_slab = foundation.family_variants.get("slab", foundation.primary_state)
 
         roles: dict[str, str] = {
             "wall": wall.primary_state,
@@ -2577,6 +2603,7 @@ class MaterialPaletteResolver:
             primary_input_state = BlockState.parse(slot_intent.fixed_block.strip())
         else:
             primary_input_state = BlockState.of(primary)
+        primary_axis_explicit = primary_input_state.get("axis") is not None
 
         if primary_has_axis:
             primary_orient = evaluate_axis_orientation(
@@ -2610,6 +2637,7 @@ class MaterialPaletteResolver:
                     texturing=eff_texturing,
                     resolved_tolerance=eff_tolerance,
                     primary_state=primary_state,
+                    primary_axis_explicit=primary_axis_explicit,
                     variation_states=(),
                 )
             single_report = validate_layer_group_mixing(
@@ -2633,6 +2661,7 @@ class MaterialPaletteResolver:
                 texturing=eff_texturing,
                 resolved_tolerance=eff_tolerance,
                 primary_state=primary_state,
+                primary_axis_explicit=primary_axis_explicit,
                 variation_states=(),
             )
 
@@ -2966,6 +2995,7 @@ class MaterialPaletteResolver:
             auto_cluster_strength_cap=auto_cluster_cap,
             primary_state=primary_state,
             variation_states=tuple(selected_variation_states),
+            primary_axis_explicit=primary_axis_explicit,
         )
 
     def _resolve_decor(
