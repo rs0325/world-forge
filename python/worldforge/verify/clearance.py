@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from worldforge.contracts.types import BlockPhysicalShape, ViolationItem
+from worldforge.ir.schema import ClearanceReservation as IRClearanceReservation
 from worldforge.model.block import BlockState
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import Volume
@@ -28,12 +29,14 @@ class ClearanceReservation:
     excluded_cells: frozenset[Vec3] = frozenset()
 
 
-ClearanceInput = AABB | tuple[str | None, str, AABB] | ClearanceReservation
+ClearanceInput = AABB | tuple[str | None, str, AABB] | ClearanceReservation | IRClearanceReservation
 
 
 def _normalize_clearance(entry: ClearanceInput) -> ClearanceReservation:
     if isinstance(entry, ClearanceReservation):
         return entry
+    if isinstance(entry, IRClearanceReservation):
+        return ClearanceReservation(bounds=entry.bounds, owner_id=entry.owner_id, kind=entry.kind)
     if isinstance(entry, AABB):
         return ClearanceReservation(bounds=entry)
     owner_id, kind, bounds = entry

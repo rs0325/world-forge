@@ -378,6 +378,7 @@ def generate_cylinder_wall(
     carved: list[Vec3] = []
     sorted_wall = sorted(wall_offsets, key=lambda p: (p[1], p[0]))
     sorted_inner = sorted(inner_set, key=lambda p: (p[1], p[0]))
+    clearances: list[ClearanceReservation] = []
 
     for dy in range(height):
         y = center.y + dy
@@ -387,6 +388,7 @@ def generate_cylinder_wall(
             if (dx, dz) in opened_offsets:
                 volume.set(pos, _AIR, source_id=source_id)
                 carved.append(pos)
+                clearances.append(ClearanceReservation(source_id, "opening", AABB(pos, pos)))
             else:
                 volume.set(pos, state, source_id=source_id)
                 placed.append(pos)
@@ -400,6 +402,7 @@ def generate_cylinder_wall(
         source_id=source_id,
         placed_cells=tuple(placed),
         carved_cells=tuple(carved),
+        clearances=tuple(clearances),
     )
 
 
