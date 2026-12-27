@@ -455,21 +455,6 @@ def generate_disc_floor(
     )
 
 
-def _arch_curve_height(
-    u: int,
-    span: int,
-    arch_rise: int,
-    arch_type: str,
-) -> int:
-    """開口スパン位置 ``u`` におけるアーチ曲線高さ（``1..arch_rise``）を返す。"""
-    if arch_type not in ("semicircular", "pointed", "segmental", "convex", "concave"):
-        raise WorldForgeError(
-            "arch_type は semicircular / pointed / segmental / convex / concave のいずれかが必要です: "
-            f"{arch_type!r}"
-        )
-    return sample_curve_profile_2d(span, arch_rise, arch_type, symmetric=True)[u]
-
-
 def generate_arch(
     volume: Volume,
     origin: Vec3,
@@ -485,6 +470,7 @@ def generate_arch(
     carve_opening: bool = True,
     include_spandrel: bool = False,
     smooth_intrados: bool = False,
+    smooth_extrados: bool = False,
     stair_block: BlockState | str | None = None,
     slab_block: BlockState | str | None = None,
     keystone_block: BlockState | str | None = None,
@@ -496,6 +482,9 @@ def generate_arch(
     ``v=+Y``, ``w=normal``, ``u = v × w``、厚み方向は ``-w`` 方向へ ``thickness`` マス展開する。
     開口マスクの 8近傍境界をアーチリングとして配置するため、斜め上がり部でも必ず
     4連結（6近傍面接触）となり擬似浮遊が生じない。
+    ``smooth_intrados`` は内周を逆さ階段とクラウンの上付きスラブで整える。
+    ``smooth_extrados`` はスパンドレルのないアーチの外周に下付き材を付加する。
+    通行予約は階段やスラブを含まない空気セルを対象とする。
     """
     if span < 3:
         raise WorldForgeError(f"arch の span は 3 以上が必要です: {span}")
@@ -509,6 +498,11 @@ def generate_arch(
         )
     if normal not in HORIZONTAL:
         raise WorldForgeError(f"normal は north/south/east/west のいずれかが必要です: {normal!r}")
+    if arch_type not in ("semicircular", "pointed", "segmental", "convex", "concave"):
+        raise WorldForgeError(
+            "arch_type は semicircular / pointed / segmental / convex / concave のいずれかが必要です: "
+            f"{arch_type!r}"
+        )
 
     state = _to_block_state(block)
     keystone_state = _to_block_state(keystone_block) if keystone_block is not None else None
@@ -518,16 +512,60 @@ def generate_arch(
     u_axis = _cross(v_axis, w_axis)
 
     arch_rise = height - spring_height
-    opening_2d: set[tuple[int, int]] = set()
-    max_open_v = 0
-    min_open_h = height
-    for u in range(span):
-        curve_h = _arch_curve_height(u, span, arch_rise, arch_type)
-        col_h = min(height, spring_height + curve_h)
-        max_open_v = max(max_open_v, col_h - 1)
-        min_open_h = min(min_open_h, col_h)
-        for v in range(col_h):
-            opening_2d.add((u, v))
+    intrados_cells: dict[tuple[int, int], BlockState] = {}
+    extrados_cells: dict[tuple[int, int], BlockState] = {}
+    smooth_extrados = smooth_extrados and not include_spandrel
+    if smooth_intrados or smooth_extrados:
+        resolved_stair = (
+            _to_block_state(stair_block)
+            if stair_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
+        ).with_property("shape", "straight")
+        resolved_slab = (
+            _to_block_state(slab_block)
+            if slab_block is not None
+            else BlockState.of(_derive_variant_id(state.id, "slab", "minecraft:stone_brick_slab"))
+        )
+        dir_neg_u = _vec_to_direction(u_axis * -1)
+        dir_pos_u = _vec_to_direction(u_axis)
+
+    mid = (span - 1) / 2
+    if smooth_intrados:
+        # 各列の左右半マスの中心で曲線を評価する。
+        min_open = max(1, spring_height)
+        samples = [
+            max(min_open, spring_height + arch_rise * eval_curve_profile((span - i - 0.5) / span, arch_type))
+            for i in range(span)
+        ]
+        heights = [0] * span
+        previous = min_open
+        for u in range((span + 1) // 2):
+            mirror = span - 1 - u
+            low = samples[2 * u]
+            high = samples[min(2 * u + 1, span - 1)]
+            mean = (low + high) / 2
+            # 直前列の内側半マスより低い候補を除き、反対側へ鏡映する。
+            inner_height = max(math.ceil(previous), math.floor(mean + 0.5))
+            base = math.floor(mean)
+            half_step = base + 0.5
+            if mirror - u <= 1 and height - low <= 0.5:
+                if half_step >= previous and abs(mean - half_step) < abs(mean - inner_height):
+                    inner_height = half_step
+                    intrados_cells[(u, base)] = intrados_cells[(mirror, base)] = (
+                        resolved_slab.with_property("type", "top")
+                    )
+            elif base >= previous and high >= half_step and (low < half_step or high - low >= 0.5):
+                inner_height = half_step
+                stair = resolved_stair.with_property("half", "top")
+                intrados_cells[(u, base)] = stair.with_property("facing", dir_neg_u)
+                intrados_cells[(mirror, base)] = stair.with_property("facing", dir_pos_u)
+            heights[u] = heights[mirror] = math.ceil(inner_height)
+            previous = inner_height
+    else:
+        heights = [spring_height + value for value in sample_curve_profile_2d(span, arch_rise, arch_type)]
+
+    opening_2d = {(u, v) for u, col_h in enumerate(heights) for v in range(col_h)}
+    crown_v = max(heights)
 
     # 8近傍境界をアーチリングとすることで全アーチ部材が必ず 4連結（面接触）になる
     ring_2d: set[tuple[int, int]] = set()
@@ -539,14 +577,26 @@ def generate_arch(
                     ring_2d.add(cand)
 
     if include_spandrel:
-        top_v = max_open_v + 1
         for u in range(-1, span + 1):
-            for v in range(0, top_v + 1):
+            for v in range(crown_v + 1):
                 if (u, v) not in opening_2d:
                     ring_2d.add((u, v))
 
+    if smooth_extrados:
+        tops: dict[int, int] = {}
+        for u, v in ring_2d:
+            tops[u] = max(tops.get(u, 0), v + 1)
+        for u, top in tops.items():
+            toward_center = 1 if u < mid else -1
+            if (u + toward_center, top) in ring_2d:
+                facing = dir_pos_u if toward_center == 1 else dir_neg_u
+                extrados_cells[(u, top)] = (
+                    resolved_stair.with_property("facing", facing).with_property("half", "bottom")
+                )
+            elif abs(u - mid) <= 0.5:
+                extrados_cells[(u, top)] = resolved_slab.with_property("type", "bottom")
+
     # 要石（クラウン頂点）と起拱受け（spring_height - 1 の左右脚部）座標集合
-    crown_v = max_open_v + 1
     keystone_coords: set[tuple[int, int]] = set()
     if keystone_state is not None:
         if span % 2 == 1:
@@ -560,43 +610,7 @@ def generate_arch(
         impost_coords.add((-1, impost_v))
         impost_coords.add((span, impost_v))
 
-    # 内周曲線平滑化（逆さ階段＋クラウン直下上付きスラブ）
-    intrados_cells: dict[tuple[int, int], BlockState] = {}
-    if smooth_intrados:
-        resolved_stair = (
-            _to_block_state(stair_block)
-            if stair_block is not None
-            else BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
-        )
-        resolved_slab = (
-            _to_block_state(slab_block)
-            if slab_block is not None
-            else BlockState.of(_derive_variant_id(state.id, "slab", "minecraft:stone_brick_slab"))
-        )
-        dir_neg_u = _vec_to_direction(Vec3(-u_axis.x, 0, -u_axis.z))
-        dir_pos_u = _vec_to_direction(Vec3(u_axis.x, 0, u_axis.z))
-        min_smooth_v = max(1, spring_height)
-        for u, v in sorted(opening_2d, key=lambda p: (p[1], p[0])):
-            if v < min_smooth_v:
-                continue
-            if (u, v + 1) not in ring_2d:
-                continue
-            left_ring = (u - 1, v) in ring_2d
-            right_ring = (u + 1, v) in ring_2d
-            if left_ring and not right_ring:
-                intrados_cells[(u, v)] = (
-                    resolved_stair.with_property("facing", dir_neg_u)
-                    .with_property("half", "top")
-                    .with_property("shape", "straight")
-                )
-            elif right_ring and not left_ring:
-                intrados_cells[(u, v)] = (
-                    resolved_stair.with_property("facing", dir_pos_u)
-                    .with_property("half", "top")
-                    .with_property("shape", "straight")
-                )
-            elif not left_ring and not right_ring and v == max_open_v:
-                intrados_cells[(u, v)] = resolved_slab.with_property("type", "top")
+    smooth_cells = intrados_cells | extrados_cells
 
     placed: list[Vec3] = []
     carved: list[Vec3] = []
@@ -612,7 +626,7 @@ def generate_arch(
                 cell_state = impost_state
             volume.set(pos, cell_state, source_id=source_id)
             placed.append(pos)
-        for (u, v), smooth_state in sorted(intrados_cells.items(), key=lambda item: (item[0][1], item[0][0])):
+        for (u, v), smooth_state in sorted(smooth_cells.items(), key=lambda item: (item[0][1], item[0][0])):
             pos = origin + (u_axis * u) + (v_axis * v) + w_offset
             volume.set(pos, smooth_state, source_id=source_id)
             placed.append(pos)
@@ -625,18 +639,18 @@ def generate_arch(
                 carved.append(pos)
 
     clearances: tuple[ClearanceReservation, ...] = ()
-    if carved and min_open_h > 0:
-        rect_opening_cells = [
-            origin + (u_axis * u) + (v_axis * v) + (w_axis * (-depth_idx))
-            for depth_idx in range(thickness)
-            for u in range(span)
-            for v in range(min_open_h)
-        ]
+    if carved:
+        frame = LocalFrame(normal, origin, u_axis, v_axis, w_axis, Transform.identity())
+        back = w_axis * (1 - thickness)
+        if smooth_intrados:
+            front = _compute_archway_clearance_aabb(frame, 0, 0, 0, span, height, set(carved))
+        else:
+            front = frame.to_world_aabb((0, span - 1), (0, min(heights) - 1), (0, 0))
         clearances = (
             ClearanceReservation(
                 owner_id=source_id,
                 kind="arch_opening",
-                bounds=AABB.from_points(rect_opening_cells),
+                bounds=front.union(AABB(front.min + back, front.max + back)),
             ),
         )
 
@@ -1551,16 +1565,60 @@ def expand_large_building_part(
 
 def _inward_direction(dx: int, dz: int, target_set: set[tuple[int, int]]) -> str | None:
     """外周段差セル ``(dx, dz)`` から ``target_set`` へ 4近傍面接触する内向き方位を返す。"""
-    candidates: list[tuple[int, str]] = []
-    for name, (ox, oz) in (("east", (1, 0)), ("west", (-1, 0)), ("south", (0, 1)), ("north", (0, -1))):
-        nx, nz = dx + ox, dz + oz
+    candidates = []
+    for name in HORIZONTAL:
+        delta = DIRECTIONS[name]
+        nx, nz = dx + delta.x, dz + delta.z
         if (nx, nz) in target_set:
-            dist_sq = nx * nx + nz * nz
-            candidates.append((dist_sq, name))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    return candidates[0][1]
+            # 距離が等しいときは半径ベクトルとの外積で選び、90° 回転後も同じ側を優先する。
+            candidates.append((nx * nx + nz * nz, dx * delta.z - dz * delta.x, name))
+    return min(candidates)[2] if candidates else None
+
+
+def _revolved_step_states(
+    step: set[tuple[int, int]],
+    inner_shell: set[tuple[int, int]],
+    stair: BlockState,
+    slab: BlockState,
+    half: str,
+) -> dict[tuple[int, int], BlockState]:
+    facings: dict[tuple[int, int], str] = {}
+    for dx, dz in step:
+        facing = _inward_direction(dx, dz, inner_shell)
+        if facing is not None:
+            facings[(dx, dz)] = facing
+
+    states: dict[tuple[int, int], BlockState] = {}
+    for dx, dz in step:
+        facing = facings.get((dx, dz))
+        if facing is not None:
+            # 背後の階段と直交接続できる場合は、凹角に沿う内向きを優先する。
+            inner_corner = set()
+            for direction in HORIZONTAL:
+                delta = DIRECTIONS[direction]
+                forward = (dx + delta.x, dz + delta.z)
+                behind = facings.get((dx - delta.x, dz - delta.z))
+                if forward in inner_shell and behind in (_CW[direction], _CCW[direction]):
+                    inner_corner.add(forward)
+            facing = _inward_direction(dx, dz, inner_corner) or facing
+        else:
+            neighbors = {
+                direction: facings.get((dx + DIRECTIONS[direction].x, dz + DIRECTIONS[direction].z))
+                for direction in HORIZONTAL
+            }
+            # 凸外角の両側の階段が、共通する対角の殻セルへ向く。
+            corner = {
+                direction for direction, other in neighbors.items()
+                if other is not None and neighbors[other] == direction
+            }
+            if corner:
+                facing = min(corner, key=lambda name: dx * DIRECTIONS[name].z - dz * DIRECTIONS[name].x)
+
+        if facing is not None:
+            states[(dx, dz)] = stair.with_property("facing", facing).with_property("half", half)
+        elif any((dx + ox, dz + oz) in inner_shell for ox in (-1, 1) for oz in (-1, 1)):
+            states[(dx, dz)] = slab.with_property("type", half)
+    return states
 
 
 def generate_revolved_shell(
@@ -1577,6 +1635,7 @@ def generate_revolved_shell(
     backing: bool = True,
     cap_top: bool = False,
     cap_bottom: bool = False,
+    auto_connect: bool = True,
     source_id: str = "primitive.revolved_shell",
 ) -> PrimitiveResult:
     """半径関数 ``r(t)``（``t in [0, 1]``）または半径列から 8 セクタ連続の回転体シェルを生成する。
@@ -1584,6 +1643,7 @@ def generate_revolved_shell(
     各段で ``_disc_offsets`` と ``_morphological_inner_disc`` を共用し、さらに隣接段との
     垂直・斜め段差を裏打ち保護（``backing=True``）することで 4連結気密ラスタライズを保証する。
     ``smooth_profile=True`` では気密殻の外側段差に面接触する階段/スラブを付加して輪郭を平滑化する。
+    ``auto_connect=True`` は周囲の状態を参照し、配置したセルの接続状態を更新する。
     """
     if height < 1:
         raise WorldForgeError(f"height は 1 以上が必要です: {height}")
@@ -1618,17 +1678,23 @@ def generate_revolved_shell(
     ]
 
     if backing:
-        # 隣接段の水平気密空洞との共通部分のみを空洞として残すことで、
-        # 急な半径段差（例: [5, 5, 2, 2]）でも上下段の外周壁同士が必ず面接触し気密を保つ。
-        sealed_inner: list[set[tuple[int, int]]] = []
+        # 上下段との共有面・共有辺に外気が来ないセルだけを空洞にする。
+        # 同一段は内側円板の 8 近傍条件で保護される。
+        neighbors = tuple((DIRECTIONS[d].x, DIRECTIONS[d].z) for d in HORIZONTAL)
+        backing_layers = [
+            {
+                (x, z)
+                for x, z in outer
+                if math.hypot(x, z) < radius - thickness + 1
+                and all((x + dx, z + dz) in outer for dx, dz in neighbors)
+            }
+            for outer, radius in zip(outer_layers, radii, strict=True)
+        ]
         for dy in range(height):
-            cand = set(inner_layers[dy])
             if dy > 0:
-                cand &= inner_layers[dy - 1]
+                inner_layers[dy] &= backing_layers[dy - 1]
             if dy + 1 < height:
-                cand &= inner_layers[dy + 1]
-            sealed_inner.append(cand)
-        inner_layers = sealed_inner
+                inner_layers[dy] &= backing_layers[dy + 1]
 
     if cap_bottom:
         inner_layers[0] = set()
@@ -1650,62 +1716,25 @@ def generate_revolved_shell(
             _to_block_state(stair_block)
             if stair_block is not None
             else BlockState.of(_derive_variant_id(state.id, "stairs", "minecraft:stone_brick_stairs"))
-        )
+        ).with_property("shape", "straight")
         resolved_slab = (
             _to_block_state(slab_block)
             if slab_block is not None
             else BlockState.of(_derive_variant_id(state.id, "slab", "minecraft:stone_brick_slab"))
         )
         for dy in range(height - 1):
-            lower_outer = outer_layers[dy]
-            upper_outer = outer_layers[dy + 1]
-            # 上段へ絞り込む段差: 下段フルブロック直上 (dy + 1) に下付き階段またはスラブを配置
-            step_in = lower_outer - upper_outer
-            for dx, dz in sorted(step_in, key=lambda p: (p[1], p[0])):
-                if (dx, dz) not in shell_layers[dy]:
-                    continue
-                pos = Vec3(center.x + dx, center.y + dy + 1, center.z + dz)
-                if pos in placed_map:
-                    continue
-                inward = _inward_direction(dx, dz, shell_layers[dy + 1])
-                if inward is not None:
-                    placed_map[pos] = (
-                        resolved_stair.with_property("facing", inward)
-                        .with_property("half", "bottom")
-                        .with_property("shape", "straight")
-                    )
-                elif any(
-                    (dx + ox, dz + oz) in shell_layers[dy + 1]
-                    for ox in (-1, 1)
-                    for oz in (-1, 1)
-                ):
-                    placed_map[pos] = resolved_slab.with_property("type", "bottom")
-
-            # 上段へ広がるオーバーハング段差: 上段フルブロック直下 (dy) に逆さ階段または上付きスラブを配置
-            step_out = upper_outer - lower_outer
-            for dx, dz in sorted(step_out, key=lambda p: (p[1], p[0])):
-                if (dx, dz) not in shell_layers[dy + 1]:
-                    continue
-                pos = Vec3(center.x + dx, center.y + dy, center.z + dz)
-                if pos in placed_map:
-                    continue
-                inward = _inward_direction(dx, dz, shell_layers[dy])
-                if inward is not None:
-                    placed_map[pos] = (
-                        resolved_stair.with_property("facing", inward)
-                        .with_property("half", "top")
-                        .with_property("shape", "straight")
-                    )
-                elif any(
-                    (dx + ox, dz + oz) in shell_layers[dy]
-                    for ox in (-1, 1)
-                    for oz in (-1, 1)
-                ):
-                    placed_map[pos] = resolved_slab.with_property("type", "top")
+            for support, trim, half in ((dy, dy + 1, "bottom"), (dy + 1, dy, "top")):
+                step = shell_layers[support] - outer_layers[trim]
+                states = _revolved_step_states(step, shell_layers[trim], resolved_stair, resolved_slab, half)
+                for (dx, dz), trim_state in states.items():
+                    pos = Vec3(center.x + dx, center.y + trim, center.z + dz)
+                    placed_map.setdefault(pos, trim_state)
 
     placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
     for pos in placed_cells:
         volume.set(pos, placed_map[pos], source_id=source_id)
+    if auto_connect:
+        AutoStateLinker().apply(volume, target_positions=placed_cells)
 
     return PrimitiveResult(
         source_id=source_id,
