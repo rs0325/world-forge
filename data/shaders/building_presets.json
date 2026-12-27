@@ -35,7 +35,12 @@
             "water_weight": 0.75,
             "water_radius": 4,
             "height_gradient_weight": 0.25,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.30,
+              "cluster_size": 4.0,
+              "anisotropy": [1.5, 0.85, 1.5]
+            }
           },
           {
             "name": "rough_stone_masonry",
@@ -56,7 +61,12 @@
             "water_weight": 0.75,
             "water_radius": 4,
             "height_gradient_weight": 0.25,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.32,
+              "cluster_size": 4.0,
+              "anisotropy": [1.2, 1.0, 1.2]
+            }
           }
         ]
       },
@@ -105,7 +115,12 @@
             "ground_damp_weight": 0.45,
             "ground_damp_height": 2,
             "height_gradient_weight": 0.20,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.28,
+              "cluster_size": 4.0,
+              "anisotropy": [1.8, 0.8, 1.8]
+            }
           },
           {
             "name": "timber_foundation_brick",
@@ -123,7 +138,12 @@
             "ground_damp_height": 2,
             "water_weight": 0.65,
             "water_radius": 3,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.30,
+              "cluster_size": 4.0,
+              "anisotropy": [1.5, 0.85, 1.5]
+            }
           },
           {
             "name": "timber_foundation_rough",
@@ -139,7 +159,11 @@
             "ground_damp_height": 2,
             "water_weight": 0.65,
             "water_radius": 3,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.32,
+              "cluster_size": 4.0
+            }
           }
         ]
       },
@@ -245,7 +269,11 @@
             "ground_damp_weight": 0.30,
             "ground_damp_height": 2,
             "height_gradient_weight": 0.18,
-            "match_family_shapes": false
+            "match_family_shapes": false,
+            "texturing": {
+              "cluster_strength": 0.22,
+              "cluster_size": 3.5
+            }
           },
           {
             "name": "cedar_woodwork",
@@ -256,7 +284,12 @@
             ],
             "ground_damp_weight": 0.40,
             "ground_damp_height": 2,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.28,
+              "cluster_size": 4.0,
+              "anisotropy": [1.8, 0.8, 1.8]
+            }
           }
         ]
       },
@@ -316,7 +349,12 @@
             "water_weight": 0.80,
             "water_radius": 5,
             "height_gradient_weight": 0.30,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.34,
+              "cluster_size": 4.5,
+              "anisotropy": [1.5, 0.85, 1.5]
+            }
           },
           {
             "name": "castle_deepslate_brick_wall",
@@ -339,7 +377,12 @@
             "water_weight": 0.80,
             "water_radius": 5,
             "height_gradient_weight": 0.30,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.34,
+              "cluster_size": 4.5,
+              "anisotropy": [1.5, 0.85, 1.5]
+            }
           },
           {
             "name": "castle_rough_foundation",
@@ -360,7 +403,11 @@
             "water_weight": 0.80,
             "water_radius": 5,
             "height_gradient_weight": 0.30,
-            "match_family_shapes": true
+            "match_family_shapes": true,
+            "texturing": {
+              "cluster_strength": 0.35,
+              "cluster_size": 4.5
+            }
           }
         ]
       },

@@ -624,11 +624,12 @@ def evaluate_texturing_quality(
         has_local_exp_prob = True
 
     # ---- ② local_density_score ----
-    cluster_c = float(eff_tex.cluster_strength) if eff_tex is not None else 0.75
-    cluster_sz = float(eff_tex.cluster_size) if eff_tex is not None else 8.0
+    cluster_c = float(eff_tex.cluster_strength) if eff_tex is not None else 0.30
+    cluster_sz = float(eff_tex.cluster_size) if eff_tex is not None else 4.0
+    aniso_scale = max(eff_tex.anisotropy) if eff_tex is not None else 1.0
     grad_s = float(eff_tex.gradient_strength) if eff_tex is not None else 0.0
 
-    delta_allow = 0.15 + 0.22 * cluster_c * min(1.0, cluster_sz / 8.0)
+    delta_allow = 0.15 + 0.22 * cluster_c * min(1.0, (cluster_sz * max(1.0, aniso_scale)) / 8.0)
     if not has_local_exp_prob and grad_s > 0.0:
         delta_allow += 0.30 * grad_s
 

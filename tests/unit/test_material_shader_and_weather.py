@@ -13,6 +13,7 @@ from worldforge.ir.shaders import (
     MaterialLayerRule,
     MaterialShader,
     apply_material_shader,
+    compute_rule_ratio_thresholds,
     derive_shape_variant_id,
     is_block_excluded,
     is_shape_and_property_compatible,
@@ -104,6 +105,8 @@ def test_material_shader_spatial_autocorrelation_beats_white_noise() -> None:
         dtype=np.int32,
     )
     shader_corr = _adjacency_match_rate(grid)
+    corr_x = float(np.mean(grid[:, :-1] == grid[:, 1:]))
+    corr_y = float(np.mean(grid[:-1, :] == grid[1:, :]))
 
     # 同一頻度分布の独立ホワイトノイズ（シャッフル）と比較
     rng = np.random.default_rng(12345)
@@ -111,10 +114,25 @@ def test_material_shader_spatial_autocorrelation_beats_white_noise() -> None:
     rng.shuffle(flat)
     white_corr = _adjacency_match_rate(flat.reshape(grid.shape))
 
-    assert shader_corr >= 0.72, f"空間自己相関が低すぎます（ゴマ塩ノイズの疑い）: {shader_corr:.3f}"
-    assert shader_corr - white_corr >= 0.30, (
+    assert shader_corr - white_corr >= 0.06, (
         f"ホワイトノイズを有意に上回る必要があります: shader={shader_corr:.3f}, white={white_corr:.3f}"
     )
+    assert corr_x > corr_y, (
+        f"水平コース異方性 (corr_x > corr_y) が維持される必要があります: corr_x={corr_x:.3f}, corr_y={corr_y:.3f}"
+    )
+
+    # 過大ブロブ不在（5x5 窓局所密度標準偏差 <= 0.16）
+    primary_int = id_to_int["minecraft:stone_bricks"]
+    non_primary = (grid != primary_int).astype(np.float64)
+    win_means = np.lib.stride_tricks.sliding_window_view(non_primary, (5, 5)).mean(axis=(2, 3))
+    local_density_std = float(win_means.std())
+    assert local_density_std <= 0.16, (
+        f"5x5 窓局所密度標準偏差が大きすぎます（過大ブロブの疑い）: {local_density_std:.3f}"
+    )
+
+    # 16 マス周期非反復
+    shift16_match = float(np.mean(grid[:, :-16] == grid[:, 16:]))
+    assert shift16_match < 0.85, f"16 マス周期反復が検出されました: {shift16_match:.3f}"
 
 
 def test_weather_spatial_autocorrelation_beats_white_noise() -> None:
@@ -515,9 +533,19 @@ def test_material_shader_tiled_matches_monolithic_bit_exact() -> None:
     halo = shader_required_halo(combined)
     assert halo >= 4
 
+    # (a) compute_rule_ratio_thresholds 共有時: 一括＝タイル分割ビット完全一致（銅酸化併用含む）
     mono = _build_complex_scene()
     bounds = mono.region
-    apply_material_shader(RegionTile(bounds, mono, bounds), combined, seed=2026, ground_height=0)
+    thresholds = compute_rule_ratio_thresholds(
+        RegionTile(bounds, mono, bounds), combined, seed=2026, ground_height=0
+    )
+    apply_material_shader(
+        RegionTile(bounds, mono, bounds),
+        combined,
+        seed=2026,
+        ground_height=0,
+        ratio_thresholds=thresholds,
+    )
     expected = _snapshot_cells(mono, bounds)
 
     for step_x, step_y, step_z in ((6, 5, 5), (9, 12, 7)):
@@ -535,9 +563,35 @@ def test_material_shader_tiled_matches_monolithic_bit_exact() -> None:
                     combined,
                     seed=2026,
                     ground_height=0,
+                    ratio_thresholds=thresholds,
                 )
                 merged.update(_snapshot_cells(sub_vol, core))
             assert merged == expected
+
+    # (b) ratio_thresholds=None 単一パスストリーミング時: 異なるタイル分割間でビット完全一致
+    def _run_streaming(
+        step_x: int, step_y: int, step_z: int, *, reverse: bool = False
+    ) -> dict[Vec3, tuple[BlockState | None, CellAttributes, str | None]]:
+        source = _build_complex_scene()
+        merged: dict[Vec3, tuple[BlockState | None, CellAttributes, str | None]] = {}
+        for core in _iter_tiles_3d(bounds, step_x, step_y, step_z, reverse=reverse):
+            padded = AABB(
+                Vec3.max(core.min - Vec3(halo, halo, halo), bounds.min),
+                Vec3.min(core.max + Vec3(halo, halo, halo), bounds.max),
+            )
+            sub_vol = source.crop(padded)
+            apply_material_shader(
+                RegionTile(core, sub_vol, bounds),
+                combined,
+                seed=2026,
+                ground_height=0,
+            )
+            merged.update(_snapshot_cells(sub_vol, core))
+        return merged
+
+    stream_a = _run_streaming(6, 5, 5, reverse=False)
+    stream_b = _run_streaming(9, 12, 7, reverse=True)
+    assert stream_a == stream_b
 
 
 def test_weather_tiled_with_required_halo_matches_monolithic_bit_exact() -> None:

@@ -254,10 +254,10 @@
       "properties": {
         "mixIntensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
         "mix_intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "clusterStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
-        "cluster_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.75 },
-        "clusterSize": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
-        "cluster_size": { "type": "number", "exclusiveMinimum": 0.0, "default": 8.0 },
+        "clusterStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.30 },
+        "cluster_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.30 },
+        "clusterSize": { "type": "number", "exclusiveMinimum": 0.0, "default": 4.0 },
+        "cluster_size": { "type": "number", "exclusiveMinimum": 0.0, "default": 4.0 },
         "gradientStrength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
         "gradient_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
         "gradientLength": { "type": "number", "exclusiveMinimum": 0.0, "default": 6.0 },
@@ -273,7 +273,18 @@
         "attributeTolerance": { "$ref": "#/$defs/AttributeTolerance" },
         "attribute_tolerance": { "$ref": "#/$defs/AttributeTolerance" },
         "confineToGradient": { "type": "boolean", "default": false },
-        "confine_to_gradient": { "type": "boolean", "default": false }
+        "confine_to_gradient": { "type": "boolean", "default": false },
+        "anisotropy": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "number", "exclusiveMinimum": 0.0 },
+            { "type": "number", "exclusiveMinimum": 0.0 },
+            { "type": "number", "exclusiveMinimum": 0.0 }
+          ],
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [1.0, 1.0, 1.0]
+        }
       }
     },
     "Palette": {

@@ -7,6 +7,14 @@ from worldforge.ir.auto_state import (
     apply_auto_state,
     expand_region_with_halo,
 )
+from worldforge.ir.blue_noise import (
+    BLUE_NOISE_3D_RANK_16,
+    BLUE_NOISE_3D_SEED,
+    BLUE_NOISE_3D_SIGMA,
+    BLUE_NOISE_3D_SIZE,
+    generate_void_and_cluster_3d_ranks,
+    sample_blue_noise_spatial_gaussian,
+)
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
 from worldforge.ir.compound_roof import (
     AxisKind,
@@ -251,6 +259,10 @@ from worldforge.ir.weather import (
 
 __all__ = [
     "AUTHORING_IR_VERSION",
+    "BLUE_NOISE_3D_RANK_16",
+    "BLUE_NOISE_3D_SEED",
+    "BLUE_NOISE_3D_SIGMA",
+    "BLUE_NOISE_3D_SIZE",
     "CAUSAL_GRADIENT_KINDS",
     "DECORATION_ANCHORS",
     "DEFAULT_DISTRICT_PALETTE",
@@ -418,6 +430,7 @@ __all__ = [
     "generate_spiral_stairs",
     "generate_stairs",
     "generate_tree",
+    "generate_void_and_cluster_3d_ranks",
     "grade_site",
     "gradient_noise_2d",
     "gradient_noise_3d",
@@ -457,6 +470,7 @@ __all__ = [
     "resolve_visual_profile",
     "ridged_fbm_2d",
     "route_contour_road",
+    "sample_blue_noise_spatial_gaussian",
     "select_grading_strategy",
     "shader_required_halo",
     "validate_decoration_density",

@@ -64,11 +64,20 @@ def _get_field(data: Mapping[str, Any], snake: str, camel: str, default: Any = N
     return default
 
 
-def _parse_vec3_tuple(raw: Any, field_name: str) -> tuple[float, float, float] | None:
+def _parse_vec3_tuple(
+    raw: Any,
+    field_name: str,
+    *,
+    allow_none: bool = True,
+) -> tuple[float, float, float] | None:
     if raw is None:
-        return None
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} に None は指定できません")
     if not isinstance(raw, (list, tuple)) or len(raw) != 3:
         raise ValueError(f"{field_name} は長さ 3 の数値列である必要があります: {raw!r}")
+    if any(isinstance(v, bool) for v in raw):
+        raise ValueError(f"{field_name} に bool は指定できません: {raw!r}")
     vals = (float(raw[0]), float(raw[1]), float(raw[2]))
     if not all(math.isfinite(v) for v in vals):
         raise ValueError(f"{field_name} は有限値である必要があります: {raw!r}")
@@ -259,11 +268,11 @@ _UNSET: Any = object()
 
 @dataclass(frozen=True, slots=True, init=False)
 class TexturingParams:
-    """テクスチャリング 10 パラメータ仕様。"""
+    """テクスチャリング パラメータ仕様（3D Blue Noise マイクロパッチ＋異方性スケール対応）。"""
 
     mix_intensity: float | None = None
-    cluster_strength: float = 0.75
-    cluster_size: float = 8.0
+    cluster_strength: float = 0.30
+    cluster_size: float = 4.0
     gradient_strength: float = 0.0
     gradient_length: float = 6.0
     gradient_direction: GradientDirectionSpec = field(default_factory=GradientDirectionSpec)
@@ -272,13 +281,15 @@ class TexturingParams:
     material_diversity: int | None = None
     attribute_tolerance: float | AttributeTolerance | None = None
     confine_to_gradient: bool = False
+    anisotropy: tuple[float, float, float] = (1.0, 1.0, 1.0)
     cluster_strength_explicit: bool = field(default=False, repr=False, compare=False)
+    _auto_cluster_strength: float | None = field(default=None, repr=False, compare=False)
 
     def __init__(
         self,
         mix_intensity: float | None = None,
         cluster_strength: float = _UNSET,  # type: ignore[assignment]
-        cluster_size: float = 8.0,
+        cluster_size: float = 4.0,
         gradient_strength: float = 0.0,
         gradient_length: float = 6.0,
         gradient_direction: GradientDirectionSpec = _UNSET,  # type: ignore[assignment]
@@ -287,24 +298,40 @@ class TexturingParams:
         material_diversity: int | None = None,
         attribute_tolerance: float | AttributeTolerance | None = None,
         confine_to_gradient: bool = False,
+        anisotropy: tuple[float, float, float] = (1.0, 1.0, 1.0),
         cluster_strength_explicit: bool = _UNSET,  # type: ignore[assignment]
+        _auto_cluster_strength: float | None = _UNSET,  # type: ignore[assignment]
     ) -> None:
+        raw_auto_cs: float | None = (
+            None if _auto_cluster_strength is _UNSET else _auto_cluster_strength
+        )
         if cluster_strength is _UNSET:
-            eff_cs = 0.75
+            eff_cs = 0.30
             eff_explicit = (
                 False if cluster_strength_explicit is _UNSET else bool(cluster_strength_explicit)
             )
+            eff_auto_cs = None
         else:
             eff_cs = float(cluster_strength)
             if cluster_strength_explicit is _UNSET:
                 eff_explicit = True
-            elif not cluster_strength_explicit and eff_cs != 0.75:
-                # dataclasses.replace(TexturingParams(), cluster_strength=0.9) 等で
-                # 既定値から変更された場合は明示指定扱いに昇格する
-                eff_explicit = True
+                eff_auto_cs = None
+            elif not cluster_strength_explicit:
+                # dataclasses.replace で無関係なフィールドを変更した場合は未明示状態を維持し、
+                # cluster_strength 自体が既定値（または自動クランプ値）から変更された場合のみ明示昇格する
+                expected_unexplicit = 0.30 if raw_auto_cs is None else float(raw_auto_cs)
+                if eff_cs != expected_unexplicit:
+                    eff_explicit = True
+                    eff_auto_cs = None
+                else:
+                    eff_explicit = False
+                    eff_auto_cs = raw_auto_cs
             else:
-                eff_explicit = bool(cluster_strength_explicit)
+                eff_explicit = True
+                eff_auto_cs = None
         eff_gd = GradientDirectionSpec() if gradient_direction is _UNSET else gradient_direction
+        parsed_aniso = _parse_vec3_tuple(anisotropy, "anisotropy", allow_none=False)
+        assert parsed_aniso is not None
         object.__setattr__(self, "mix_intensity", mix_intensity)
         object.__setattr__(self, "cluster_strength", eff_cs)
         object.__setattr__(self, "cluster_size", cluster_size)
@@ -316,14 +343,17 @@ class TexturingParams:
         object.__setattr__(self, "material_diversity", material_diversity)
         object.__setattr__(self, "attribute_tolerance", attribute_tolerance)
         object.__setattr__(self, "confine_to_gradient", confine_to_gradient)
+        object.__setattr__(self, "anisotropy", parsed_aniso)
         object.__setattr__(self, "cluster_strength_explicit", eff_explicit)
+        object.__setattr__(self, "_auto_cluster_strength", eff_auto_cs)
         self.__post_init__()
 
     def with_auto_cluster_strength(self, value: float) -> TexturingParams:
         """未明示フラグを維持したまま自動クランプ後の cluster_strength を適用した複製を返す。"""
+        clamped = float(value)
         obj = object.__new__(TexturingParams)
         object.__setattr__(obj, "mix_intensity", self.mix_intensity)
-        object.__setattr__(obj, "cluster_strength", float(value))
+        object.__setattr__(obj, "cluster_strength", clamped)
         object.__setattr__(obj, "cluster_size", self.cluster_size)
         object.__setattr__(obj, "gradient_strength", self.gradient_strength)
         object.__setattr__(obj, "gradient_length", self.gradient_length)
@@ -333,7 +363,9 @@ class TexturingParams:
         object.__setattr__(obj, "material_diversity", self.material_diversity)
         object.__setattr__(obj, "attribute_tolerance", self.attribute_tolerance)
         object.__setattr__(obj, "confine_to_gradient", self.confine_to_gradient)
+        object.__setattr__(obj, "anisotropy", self.anisotropy)
         object.__setattr__(obj, "cluster_strength_explicit", False)
+        object.__setattr__(obj, "_auto_cluster_strength", clamped)
         obj.__post_init__()
         return obj
 
@@ -376,6 +408,12 @@ class TexturingParams:
                 raise ValueError(
                     f"attribute_tolerance は 0..1 である必要があります: {self.attribute_tolerance}"
                 )
+        if len(self.anisotropy) != 3 or not all(
+            math.isfinite(v) and v > 0.0 for v in self.anisotropy
+        ):
+            raise ValueError(
+                f"anisotropy は全成分が正の有限値である 3 要素タプルである必要があります: {self.anisotropy!r}"
+            )
 
     def resolved_tolerance(self) -> AttributeTolerance | None:
         """設定された attribute_tolerance を ``AttributeTolerance`` へ正規化する。"""
@@ -389,8 +427,8 @@ class TexturingParams:
     def from_dict(cls, data: Mapping[str, Any]) -> TexturingParams:
         raw_mix = _get_field(data, "mix_intensity", "mixIntensity")
         has_cs = "cluster_strength" in data or "clusterStrength" in data
-        raw_cs = _get_field(data, "cluster_strength", "clusterStrength", 0.75)
-        raw_cz = _get_field(data, "cluster_size", "clusterSize", 8.0)
+        raw_cs = _get_field(data, "cluster_strength", "clusterStrength", 0.30)
+        raw_cz = _get_field(data, "cluster_size", "clusterSize", 4.0)
         raw_gs = _get_field(data, "gradient_strength", "gradientStrength", 0.0)
         raw_gl = _get_field(data, "gradient_length", "gradientLength", 6.0)
         raw_gd = _get_field(data, "gradient_direction", "gradientDirection")
@@ -399,6 +437,7 @@ class TexturingParams:
         raw_div = _get_field(data, "material_diversity", "materialDiversity")
         raw_tol = _get_field(data, "attribute_tolerance", "attributeTolerance")
         raw_confine = _get_field(data, "confine_to_gradient", "confineToGradient", False)
+        aniso_arg: Any = data["anisotropy"] if "anisotropy" in data else (1.0, 1.0, 1.0)
 
         tol: float | AttributeTolerance | None = None
         if isinstance(raw_tol, AttributeTolerance):
@@ -424,10 +463,16 @@ class TexturingParams:
             material_diversity=int(raw_div) if raw_div is not None else None,
             attribute_tolerance=tol,
             confine_to_gradient=bool(raw_confine),
+            anisotropy=aniso_arg,
             cluster_strength_explicit=has_cs,
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """JSON Schema（``additionalProperties: false``）準拠の辞書へ変換する。
+
+        未明示の既定値（``0.30``）では ``clusterStrength`` を省略し、
+        明示指定値または自動クランプ値（``!= 0.30``）では値を保持するため出力する。
+        """
         result: dict[str, Any] = {
             "clusterSize": float(self.cluster_size),
             "gradientStrength": float(self.gradient_strength),
@@ -437,8 +482,14 @@ class TexturingParams:
             "gradientWaveLength": float(self.gradient_wave_length),
             "confineToGradient": bool(self.confine_to_gradient),
         }
-        if self.cluster_strength_explicit or self.cluster_strength != 0.75:
+        if self.cluster_strength_explicit or self.cluster_strength != 0.30:
             result["clusterStrength"] = float(self.cluster_strength)
+        if self.anisotropy != (1.0, 1.0, 1.0):
+            result["anisotropy"] = [
+                float(self.anisotropy[0]),
+                float(self.anisotropy[1]),
+                float(self.anisotropy[2]),
+            ]
         if self.mix_intensity is not None:
             result["mixIntensity"] = float(self.mix_intensity)
         if self.material_diversity is not None:
