@@ -197,22 +197,82 @@ def test_depth_relief_bevel_edges_corners_seal_and_connections(normal, depth):
 
     result = generate_depth_relief(local, origin, 5, 5, depth, edge_profile="bevel", **args)
     generate_depth_relief(deferred, origin, 5, 5, depth, edge_profile="bevel", auto_connect=False, **args)
-    w = 1 if depth > 0 else 0
-    for v, half in ((0, "top" if depth > 0 else "bottom"), (4, "bottom" if depth > 0 else "top")):
-        center = origin + lateral * 2 + Vec3(0, v, 0) + normal_vec * w
-        state = local.get(center)
-        assert state.id == _STAIR_ID and state.get("half") == half
-        assert state.get("facing") == OPPOSITE_FACE[normal]
-        assert square.get(center) != state
-        for u in (0, 4):
-            corner = local.get(center + lateral * (u - 2))
-            assert corner.get("shape").startswith("outer_")
+    side = next(face for face in _FACES if DIRECTIONS[face] == lateral)
+    corner_shapes = ("outer_left", "outer_right") if depth > 0 else ("inner_right", "inner_left")
+    for layer in range(abs(depth)):
+        w = layer + 1 if depth > 0 else -layer
+        for v in (layer, 4 - layer):
+            half = "bottom" if (v == 4 - layer) == (depth > 0) else "top"
+            center = origin + lateral * 2 + Vec3(0, v, 0) + normal_vec * w
+            state = local.get(center)
+            assert state.id == _STAIR_ID and state.get("half") == half
+            assert state.get("facing") == OPPOSITE_FACE[normal]
+            assert square.get(center) != state
+            corners = ((layer, OPPOSITE_FACE[side]), (4 - layer, side))
+            for (u, wall_face), shape in zip(corners, corner_shapes):
+                corner = local.get(center + lateral * (u - 2))
+                assert corner.id == _STAIR_ID and corner.get("half") == half
+                assert corner.get("shape") == shape
+                if depth < 0:
+                    geometry = visual_shape_for_state(corner)
+                    assert geometry.face_pixel_count(wall_face) == 256
+                    assert geometry.face_pixel_count(OPPOSITE_FACE[normal]) == 256
+                    assert geometry.face_pixel_count("up" if half == "bottom" else "down") == 192
 
     if depth < 0:
         assert local.get(sentinel) == _STONE
+        assert all(
+            local.get(pos).get("shape") not in ("outer_left", "outer_right")
+            for pos in result.placed_cells
+        )
     _assert_local_connections(local, deferred, result.placed_cells, untouched, original)
 
     report = _evaluate_basic_shape(local, build_id="issue68.bevel", check_envelope=True, interior_seed=seed)
+    assert report.envelope_gaps == 0 and not report.shell_breach, report
+
+
+@pytest.mark.parametrize("normal", _FACES)
+@pytest.mark.parametrize("width,height,inset", ((8, 3, (2, 0)), (4, 7, (0, 2))))
+@pytest.mark.parametrize("depth", (-2, 2))
+def test_depth_relief_bevel_has_no_groove_between_layers(normal, width, height, inset, depth):
+    volume, origin, seed = _build_sealed_wall_box_for_relief(width, height, normal=normal)
+    generate_depth_relief(
+        volume, origin, width, height, depth, normal=normal,
+        insets=[(0, 0), inset], edge_profile="bevel",
+    )
+
+    forward = DIRECTIONS[normal]
+    lateral = Vec3(forward.z, 0, -forward.x)
+    du, dv = inset
+    for u, v in product(range(width), range(height)):
+        pos = origin + lateral * u + Vec3(0, v, 0)
+        in_second_layer = du <= u < width - du and dv <= v < height - dv
+        on_edge = v in (0, height - 1)
+        if depth > 0:
+            rear = volume.get(pos + forward)
+            if on_edge and not in_second_layer:
+                assert rear.id == _STAIR_ID
+            else:
+                assert rear == _STONE
+            if in_second_layer and v in (dv, height - dv - 1):
+                assert volume.get(pos + forward * 2).id == _STAIR_ID
+        elif on_edge:
+            front = volume.get(pos)
+            assert front.id == _STAIR_ID
+            assert visual_shape_for_state(front).face_pixel_count(OPPOSITE_FACE[normal]) == 256
+            rear = volume.get(pos - forward)
+            if in_second_layer:
+                assert rear.id == _STAIR_ID
+            else:
+                assert rear == _STONE
+        elif in_second_layer and v in (dv, height - dv - 1):
+            rear = volume.get(pos - forward)
+            assert rear.id == _STAIR_ID
+            wall_face = "down" if v == dv else "up"
+            assert visual_shape_for_state(rear).face_pixel_count(wall_face) == 256
+            assert volume.get(pos - forward + DIRECTIONS[wall_face]) == _STONE
+
+    report = _evaluate_basic_shape(volume, build_id="issue77.bevel_layers", check_envelope=True, interior_seed=seed)
     assert report.envelope_gaps == 0 and not report.shell_breach, report
 
 
