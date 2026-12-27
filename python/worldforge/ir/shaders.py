@@ -1532,7 +1532,11 @@ def inspect_shader_mixing(
     block_index: BlockIndex | None = None,
 ) -> tuple[MixingNotice, ...]:
     """MaterialShader 全ルールの層グループ・銅酸化連鎖を全ペア検査し、混合不適合の警告一覧を返す。"""
-    from worldforge.ir.palette_resolver import validate_layer_group_mixing
+    from worldforge.ir.palette_resolver import (
+        FAMILY_MAX_AUTO_MIX_INTENSITY,
+        classify_material_freedom_family,
+        validate_layer_group_mixing,
+    )
 
     index = default_block_index() if block_index is None else block_index
     notices: list[MixingNotice] = []
@@ -1566,6 +1570,52 @@ def inspect_shader_mixing(
                         ),
                     )
                 )
+
+        if (
+            _uses_texturing_pipeline(rule)
+            and rule.texturing is not None
+            and rule.texturing.mix_intensity is not None
+        ):
+            active_layers = _canonicalize_active_layers(rule, rule.texturing)
+            if len(active_layers) >= 2:
+                m_val = float(rule.texturing.mix_intensity)
+                primary_id = active_layers[0][0]
+                family = classify_material_freedom_family(primary_id, index).family
+                m_max = float(FAMILY_MAX_AUTO_MIX_INTENSITY.get(family, 0.30))
+                base_report = validate_layer_group_mixing(
+                    [bid for bid, _ in active_layers],
+                    index,
+                    tolerance=eff_tolerance,
+                    allow_fantasy=shader.allow_fantasy,
+                )
+                delta_l_max = 0.0
+                worst_pair = base_report.pair_results[0] if base_report.pair_results else None
+                for pr in base_report.pair_results:
+                    pr_dl = pr.lightness_diff if pr.lightness_diff is not None else 0.0
+                    if pr_dl > delta_l_max:
+                        delta_l_max = pr_dl
+                        worst_pair = pr
+                    elif pr_dl == delta_l_max and worst_pair is not None and pr.score < worst_pair.score:
+                        worst_pair = pr
+                if m_val > m_max + 0.10 or (delta_l_max > 0.10 and m_val > 0.25):
+                    block_a = worst_pair.block_a if worst_pair is not None else primary_id
+                    block_b = worst_pair.block_b if worst_pair is not None else active_layers[1][0]
+                    pair_score = worst_pair.score if worst_pair is not None else 0.0
+                    notices.append(
+                        MixingNotice(
+                            rule_name=rule.name,
+                            block_a=block_a,
+                            block_b=block_b,
+                            score=pair_score,
+                            reasons=("high_contrast_mix_intensity",),
+                            message=(
+                                f"ルール {rule.name!r} の明示 mix_intensity={m_val:.3f} は "
+                                f"材質系統 {family!r} の推奨上限 ({m_max:.2f}) または最大明度差 "
+                                f"(ΔL_max={delta_l_max:.3f}) に対して過剰です"
+                            ),
+                            severity="warning",
+                        )
+                    )
 
         if rule.copper_oxidation is not None:
             seen_chains: set[tuple[str, str, str, str]] = set()
@@ -2231,10 +2281,27 @@ def apply_material_shader(
     if warnings_out is not None and mixing_warnings:
         warnings_out.extend(mixing_warnings)
 
+    high_contrast_diags: list[dict[str, Any]] = [
+        {
+            "code": "MIX_HIGH_CONTRAST_INTENSITY_WARNING",
+            "rule": notice.rule_name,
+            "block_a": notice.block_a,
+            "block_b": notice.block_b,
+            "score": notice.score,
+            "reasons": list(notice.reasons),
+            "severity": notice.severity,
+            "message": notice.message,
+        }
+        for notice in mixing_warnings
+        if "high_contrast_mix_intensity" in notice.reasons
+    ]
+
     tile, source_block_vol = _to_region_tile(target)
     volume = tile.volume
     if len(volume) == 0:
-        return ShaderApplyReport(0, 0, 0, warnings=mixing_warnings)
+        return ShaderApplyReport(
+            0, 0, 0, diagnostics=tuple(high_contrast_diags), warnings=mixing_warnings
+        )
 
     bounds = volume.region
     core = tile.core
@@ -2299,7 +2366,7 @@ def apply_material_shader(
     # 従来経路用候補解決キャッシュ（(original_state, rule_idx, layer_kind) -> (valid_layers, skipped)）
     compat_cache: dict[tuple[BlockState, int, str], tuple[list[tuple[str, float]], int]] = {}
     updates: list[tuple[Vec3, BlockState, Any, str | None]] = []
-    diagnostics: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = list(high_contrast_diags)
     evaluated = 0
     skipped_incompatible = 0
 
