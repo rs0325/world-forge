@@ -171,6 +171,8 @@ def basic_shape_args(
     args = dict(props)
     width, height = size if size is not None else spec["defaultSize"]
     kind = spec["generator"]
+    if "defaultSolver" in spec:
+        args.setdefault("solver", spec["defaultSolver"])
     normal = host if host in ("north", "south", "east", "west") else "south"
     if kind == "geometry":
         from worldforge.ir.geometry_field import build_geometry_field

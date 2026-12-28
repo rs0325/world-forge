@@ -5,6 +5,7 @@
       "shortType": "arch",
       "category": "basic_shape",
       "generator": "arch",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeArch",
       "allowedHosts": [
         "north",
@@ -30,6 +31,7 @@
       "shortType": "cylinder_wall",
       "category": "basic_shape",
       "generator": "cylinder_wall",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeCylinderWall",
       "allowedHosts": [
         "north",
@@ -55,6 +57,7 @@
       "shortType": "disc_floor",
       "category": "basic_shape",
       "generator": "disc_floor",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeDiscFloor",
       "allowedHosts": [
         "north",
@@ -80,6 +83,7 @@
       "shortType": "revolved_shell",
       "category": "basic_shape",
       "generator": "revolved_shell",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeRevolvedShell",
       "allowedHosts": [
         "north",
@@ -105,6 +109,7 @@
       "shortType": "pitched_plane",
       "category": "basic_shape",
       "generator": "pitched_plane",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapePitchedPlane",
       "allowedHosts": [
         "north",
@@ -130,6 +135,7 @@
       "shortType": "pitched_join",
       "category": "basic_shape",
       "generator": "pitched_join",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapePitchedJoin",
       "allowedHosts": [
         "north",
@@ -155,6 +161,7 @@
       "shortType": "depth_relief",
       "category": "basic_shape",
       "generator": "depth_relief",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeDepthRelief",
       "allowedHosts": [
         "north",
@@ -192,6 +199,7 @@
       "shortType": "profile_extrusion",
       "category": "basic_shape",
       "generator": "profile_extrusion",
+      "defaultSolver": "legacy",
       "propsSchema": "BasicShapeProfileExtrusion",
       "allowedHosts": [
         "north",

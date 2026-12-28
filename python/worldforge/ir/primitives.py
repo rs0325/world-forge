@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
+from itertools import product
 from typing import Literal
+
+import numpy as np
 
 from worldforge.blockdata.geometry import visual_shape_for_state
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.contracts.types import OPPOSITE_FACE
 from worldforge.ir.auto_state import AutoStateLinker
+from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.geometry_field import BoxField, CylinderField, GeometryField, Point, RevolvedField, TransformedField
 from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation
 from worldforge.ir.parts import (
     _compute_mullion_columns,
@@ -122,6 +128,157 @@ def _to_block_state(block: BlockState | str) -> BlockState:
     return BlockState.parse(block) if isinstance(block, str) else block
 
 
+def _uses_surface(solver: str) -> bool:
+    if solver not in ("legacy", "surface"):
+        raise WorldForgeError(f"solver は legacy / surface のいずれかが必要です: {solver!r}")
+    return solver == "surface"
+
+
+class _SurfaceField(GeometryField):
+    def __init__(
+        self, minimum: Point, maximum: Point, evaluate: Callable[[np.ndarray], np.ndarray], *,
+        role_at: Callable[[np.ndarray], str] | None = None,
+        cavity: Callable[[np.ndarray], np.ndarray] | None = None, seeds: tuple[Point, ...] = (),
+    ) -> None:
+        box = BoxField(minimum, maximum)
+        self.bounds, self.extent = box.bounds, box.extent
+        self._evaluate = evaluate
+        self._role_at = role_at
+        self._cavity = cavity
+        self._seeds = seeds
+        self.is_closed_shell = bool(seeds)
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        return self._evaluate(points)
+
+    def material_roles(self, points: np.ndarray, default: str) -> np.ndarray:
+        if self._role_at is None:
+            return super().material_roles(points, default)
+        return np.asarray([self._role_at(point) for point in points], dtype=object)
+
+    def protected_interior_points(self) -> tuple[Point, ...]:
+        return self._seeds
+
+    def eval_interior_cavity(self, points: np.ndarray) -> np.ndarray | None:
+        return self._cavity(points) if self._cavity is not None else None
+
+
+def _local_surface(
+    origin: Vec3, axes: tuple[Vec3, Vec3, Vec3], minimum: Point, maximum: Point,
+    evaluate: Callable[[np.ndarray], np.ndarray], *, role_at: Callable[[np.ndarray], str] | None = None,
+) -> GeometryField:
+    matrix = np.asarray([tuple(axis) for axis in axes], dtype=float).T
+    shift = np.asarray(tuple(origin)) + (1 - matrix.sum(axis=1)) / 2
+    return TransformedField(
+        _SurfaceField(minimum, maximum, evaluate, role_at=role_at), matrix, tuple(shift),
+    )
+
+
+def _box_distance(points: np.ndarray, minimum: Point, maximum: Point) -> np.ndarray:
+    return np.maximum(np.asarray(minimum) - points, points - maximum).max(axis=1)
+
+
+def _surface_material(
+    state: BlockState | str, constraints: PlacementConstraints, index: BlockIndex, source_id: str,
+) -> BlockState:
+    material = replace(constraints, normal_placement_only=False, survival_state_only=False, respect_physics=False)
+    try:
+        return material.resolve_explicit(_to_block_state(state), index)
+    except WorldForgeError as exc:
+        raise WorldForgeError(f"{source_id}: {exc}") from exc
+
+
+def _cell_surface(
+    states: Mapping[Vec3, BlockState], *, connected: Mapping[Vec3, BlockState] | None = None,
+) -> GeometryField:
+    geometry = states if connected is None else connected
+
+    @cache
+    def boxes_for(state):
+        return np.asarray(visual_shape_for_state(state).vis_boxes16, dtype=float).reshape(-1, 6) / 16
+
+    def evaluate(points):
+        cells = np.floor(points)
+        local = points - cells
+        distances = np.ones(len(points))
+        for coords in np.unique(cells, axis=0):
+            state = geometry.get(Vec3(*map(int, coords)))
+            if state is None:
+                continue
+            selected = np.all(cells == coords, axis=1)
+            for box in boxes_for(state):
+                distances[selected] = np.minimum(
+                    distances[selected], _box_distance(local[selected], box[:3], box[3:]),
+                )
+        return distances
+
+    coords = np.asarray([tuple(pos) for pos in states])
+    return _SurfaceField(
+        coords.min(axis=0), coords.max(axis=0) + 1, evaluate,
+        role_at=lambda point: str(state) if (state := states.get(Vec3(*map(math.floor, point)))) else "wall",
+    )
+
+
+def _solve_surface(
+    volume: Volume, field: GeometryField, block: BlockState | str, source_id: str,
+    constraints: PlacementConstraints | None, *,
+    palette: Sequence[BlockState | str | None] = (),
+    role_blocks: Mapping[str, BlockState | str] | None = None,
+    excluded: Collection[Vec3] = (), carve: Sequence[Vec3] = (),
+    clearances: Sequence[ClearanceReservation] = (), editable: Collection[str] = (),
+    carve_only: bool = False, exact: bool = False, role: str = "wall", preserve_host: bool = False,
+) -> PrimitiveResult:
+    from worldforge.ir.shape_solver import VoxelShapeSolver, _is_protected_block
+
+    class _PrimitiveSurfaceSolver(VoxelShapeSolver):
+        def _palette(self, block, palette):
+            if exact:
+                return (_to_block_state(block),)
+            candidates = super()._palette
+            explicit = tuple(
+                candidate for state in palette for candidate in candidates(state, ())
+                if candidate.id == state.id
+            )
+            return tuple(dict.fromkeys((*explicit, *candidates(block, ()))))
+
+    solver = _PrimitiveSurfaceSolver(constraints=constraints or PlacementConstraints())
+
+    def material(state: BlockState | str) -> BlockState:
+        return _surface_material(state, solver.constraints, solver.index, source_id)
+
+    base = material(block)
+    palette = tuple(material(state) for state in palette if state is not None)
+    role_blocks = {name: material(state) for name, state in (role_blocks or {}).items()}
+    protected = getattr(volume, "geometry_clearances", ())
+    exclusions = tuple(ClearanceReservation(source_id, "opening", AABB(pos, pos)) for pos in excluded)
+    result = solver.solve(
+        field, volume, base, source_id=source_id, palette=palette, role=role, role_blocks=role_blocks,
+        clearances=(*protected, *clearances, *exclusions),
+        locked_positions=getattr(volume, "geometry_locked_positions", ()),
+        editable_source_ids=editable, carve_only=carve_only, preserve_host=preserve_host,
+        require_placement=not carve_only,
+    )
+    carved = list(result.carved_cells)
+    carve_sources = {*editable, source_id}
+    for pos in carve:
+        existing = volume.get(pos)
+        if (_is_protected_block(existing) or volume.attributes(pos).reserved
+                or any(c.bounds.contains(pos) for c in protected)):
+            continue
+        if (preserve_host and existing is not None and existing.id not in _AIR_IDS
+                and volume.source_id_at(pos) not in carve_sources):
+            continue
+        volume.set(pos, _AIR, source_id=source_id)
+        carved.append(pos)
+    positions = result.replaced_cells if carve_only else result.placed_cells
+    placed = tuple(pos for pos in positions if carve_only or volume.source_id_at(pos) == source_id)
+    return PrimitiveResult(
+        source_id, placed, tuple(carved), tuple(clearances),
+        auto_axis_cells=frozenset(pos for pos in placed if volume.attributes(pos).axis_auto),
+        locked_stair_positions=result.locked_stair_positions,
+    )
+
+
 def _cross(a: Vec3, b: Vec3) -> Vec3:
     return Vec3(
         a.y * b.z - a.z * b.y,
@@ -187,6 +344,15 @@ def _morphological_inner_disc(
             for ox in (-1, 0, 1)
             for oz in (-1, 0, 1)
         )
+    }
+
+
+def _radial_surface_offsets(outer: float, inner: float = 0) -> set[tuple[int, int]]:
+    limit = math.ceil(outer + 0.5) - 1
+    return {
+        (x, z) for x, z in product(range(-limit, limit + 1), repeat=2)
+        if math.hypot(max(0, abs(x) - 0.5), max(0, abs(z) - 0.5)) < outer
+        and math.hypot(abs(x) + 0.5, abs(z) + 0.5) > inner
     }
 
 
@@ -343,6 +509,8 @@ def generate_cylinder_wall(
     source_id: str = "primitive.cylinder_wall",
     openings: Sequence[CylinderOpening] = (),
     carve_interior: bool = False,
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """ピンホール・対角のみ接触を生まない 4連結以上の連続壁厚円筒を生成する。
 
@@ -358,11 +526,12 @@ def generate_cylinder_wall(
     if height < 1:
         raise WorldForgeError(f"height は 1 以上が必要です: {height}")
 
+    surface = _uses_surface(solver)
     state = _to_block_state(block)
     outer_set = _disc_offsets(r_out)
     r_in = max(0.0, r_out - float(thickness))
     inner_set = _morphological_inner_disc(outer_set, r_in)
-    wall_offsets = outer_set - inner_set
+    wall_offsets = _radial_surface_offsets(r_out, r_in) if surface else outer_set - inner_set
 
     # 開口セル表: y_offset -> set[(dx, dz)]
     carve_by_y: dict[int, set[tuple[int, int]]] = {}
@@ -374,6 +543,23 @@ def generate_cylinder_wall(
         op_offsets = _resolve_opening_offsets(wall_offsets, r_out, opening)
         for dy in range(max(0, opening.y_start), min(height - 1, opening.y_end) + 1):
             carve_by_y.setdefault(dy, set()).update(op_offsets)
+
+    if surface:
+        axis_center = (center.x + 0.5, center.y + height / 2, center.z + 0.5)
+        field = CylinderField(axis_center, r_out, height, inner_radius=r_in)
+        opened = tuple(
+            Vec3(center.x + dx, center.y + dy, center.z + dz)
+            for dy, offsets in carve_by_y.items() for dx, dz in sorted(offsets)
+        )
+        interior = tuple(
+            Vec3(center.x + dx, center.y + dy, center.z + dz)
+            for dy in range(height) for dx, dz in sorted(inner_set)
+        ) if carve_interior else ()
+        reservations = tuple(ClearanceReservation(source_id, "opening", AABB(pos, pos)) for pos in opened)
+        return _solve_surface(
+            volume, field, block, source_id, constraints, clearances=reservations,
+            excluded=interior, carve=(*opened, *interior),
+        )
 
     placed: list[Vec3] = []
     carved: list[Vec3] = []
@@ -417,6 +603,8 @@ def generate_disc_floor(
     inner_hole_radius: float = 0.0,
     cutout_cells: Collection[Vec3 | tuple[int, int]] = (),
     carve_cutouts: bool = True,
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """円筒壁と完全面接触する充填円盤床を生成する（中央開口・階段吹抜け穴対応）。"""
     r_out = float(radius)
@@ -436,6 +624,22 @@ def generate_disc_floor(
             cutout_xz.add((int(item[0]), int(item[1])))
 
     hole_sq = inner_hole_radius * inner_hole_radius - 1e-9
+    if _uses_surface(solver):
+        offsets = _radial_surface_offsets(r_out)
+        hole_covers_floor = inner_hole_radius >= r_out
+        cutouts = tuple(
+            Vec3(center.x + dx, center.y, center.z + dz)
+            for dx, dz in sorted(offsets)
+            if hole_covers_floor or (center.x + dx, center.z + dz) in cutout_xz or dx * dx + dz * dz < hole_sq
+        )
+        field = CylinderField(
+            tuple(v + 0.5 for v in center), r_out, 1,
+            inner_radius=0.0 if hole_covers_floor else inner_hole_radius,
+        )
+        return _solve_surface(
+            volume, field, block, source_id, constraints, excluded=cutouts,
+            carve=cutouts if carve_cutouts else (), role="floor",
+        )
     placed: list[Vec3] = []
     carved: list[Vec3] = []
 
@@ -478,6 +682,8 @@ def generate_arch(
     slab_block: BlockState | str | None = None,
     keystone_block: BlockState | str | None = None,
     impost_block: BlockState | str | None = None,
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """半円・尖頭・欠円アーチを生成し、全アーチ部材の面接触と内側開口の自動 carve を保証する。
 
@@ -515,6 +721,53 @@ def generate_arch(
     u_axis = _cross(v_axis, w_axis)
 
     arch_rise = height - spring_height
+    if _uses_surface(solver):
+        ratio = np.vectorize(lambda t: eval_curve_profile(t, arch_type), otypes=[float])
+
+        def opening(distance):
+            return np.maximum(1, spring_height + arch_rise * ratio(distance / (span / 2)))
+
+        minimum, maximum = (-1, 0, 1 - thickness), (span + 1, height + 1, 1)
+
+        def evaluate(points):
+            u, v, _ = points.T
+            distance = np.abs(u - span / 2)
+            inner = np.maximum(distance - span / 2, v - opening(distance))
+            outer = _box_distance(points, minimum, maximum)
+            if not include_spandrel:
+                outer = np.maximum(outer, v - opening(np.maximum(0, distance - 1)) - 1)
+            return np.maximum(outer, -inner)
+
+        def role_at(point):
+            u, v, _ = np.floor(point)
+            if keystone_state is not None and v == height and abs(u - (span - 1) / 2) <= 0.5:
+                return "keystone"
+            if impost_state is not None and u in (-1, span) and v == max(0, spring_height - 1):
+                return "impost"
+            return "wall"
+
+        field = _local_surface(origin, (u_axis, v_axis, w_axis), minimum, maximum, evaluate, role_at=role_at)
+        field.symmetry_transforms = ("mirror_x" if u_axis.x else "mirror_z",)
+        reservations = []
+        carved = []
+        if carve_opening:
+            frame = LocalFrame(normal, origin, u_axis, v_axis, w_axis, Transform.identity())
+            tops = [math.floor(opening(max(abs(u - span / 2), abs(u + 1 - span / 2)))) for u in range(span)]
+            core = min(tops)
+            bounds = frame.to_world_aabb((0, span - 1), (0, core - 1), (1 - thickness, 0))
+            reservations.append(ClearanceReservation(source_id, "arch_opening", bounds))
+            for u, top in enumerate(tops):
+                if top > core:
+                    bounds = frame.to_world_aabb((u, u), (core, top - 1), (1 - thickness, 0))
+                    reservations.append(ClearanceReservation(source_id, "arch_opening", bounds))
+                carved.extend(frame.to_world(u, v, w) for v in range(top) for w in range(1 - thickness, 1))
+        return _solve_surface(
+            volume, field, state, source_id, constraints, clearances=reservations, carve=carved,
+            palette=(stair_block, slab_block),
+            role_blocks={key: value for key, value in (("keystone", keystone_state), ("impost", impost_state))
+                         if value is not None},
+            editable=getattr(volume, "geometry_host_sources", None) or (), preserve_host=True,
+        )
     intrados_cells: dict[tuple[int, int], BlockState] = {}
     extrados_cells: dict[tuple[int, int], BlockState] = {}
     smooth_extrados = smooth_extrados and not include_spandrel
@@ -1646,6 +1899,8 @@ def generate_revolved_shell(
     auto_connect: bool = True,
     mirrored: bool = False,
     source_id: str = "primitive.revolved_shell",
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """半径関数 ``r(t)``（``t in [0, 1]``）または半径列から 8 セクタ連続の回転体シェルを生成する。
 
@@ -1680,6 +1935,44 @@ def generate_revolved_shell(
             radii.append(r_val)
 
     state = _to_block_state(block)
+    if _uses_surface(solver):
+        x, y, z = center.x + 0.5, center.y, center.z + 0.5
+        knots = np.arange(height) + y + 0.5
+        samples = np.maximum(radii, 0.5)
+
+        def radius(ys):
+            return np.interp(ys, knots, samples)
+
+        outer = RevolvedField((x, y, z), y, y + height, profile=radius, max_radius=float(samples.max()))
+        bottom, top = y + int(cap_bottom), y + height - int(cap_top)
+
+        def cavity(points):
+            xx, yy, zz = points.T
+            radial = np.hypot(xx - x, zz - z) - radius(yy) + thickness
+            if cap_bottom:
+                radial = np.maximum(radial, bottom - yy)
+            if cap_top:
+                radial = np.maximum(radial, yy - top)
+            return radial
+
+        seeds = []
+        if bottom < top and (cap_bottom or radii[0] <= thickness) and (cap_top or radii[-1] <= thickness):
+            heights = np.unique(np.clip(np.r_[bottom, knots, top], bottom, top))
+            inside = radius(heights) > thickness
+            starts = np.flatnonzero(inside & ~np.r_[False, inside[:-1]])
+            stops = np.flatnonzero(inside & ~np.r_[inside[1:], False])
+            for start, stop in zip(starts, stops, strict=True):
+                middle = float((heights[start] + heights[stop]) / 2)
+                seeds.append((x, middle, z))
+        field = _SurfaceField(
+            *outer.extent, lambda points: np.maximum(outer.eval_signed(points), -cavity(points)),
+            cavity=cavity, seeds=tuple(seeds),
+        )
+        field.symmetry_transforms = outer.symmetry_transforms
+        return _solve_surface(
+            volume, field, state, source_id, constraints,
+            palette=(stair_block, slab_block) if smooth_profile else (), exact=not smooth_profile,
+        )
     outer_layers: list[set[tuple[int, int]]] = [_disc_offsets(r) for r in radii]
     inner_layers: list[set[tuple[int, int]]] = [
         _morphological_inner_disc(outer_layers[dy], max(0.0, radii[dy] - float(thickness)))
@@ -1870,6 +2163,51 @@ def _place_pitched_surface(
     return placed_cells
 
 
+def _pitched_surface_field(
+    origin, across, up, width, run, slope_ratio, curve, curve_strength, backing,
+    *, base_y=None, join_type=None, backing_block=None,
+):
+    ratio = _resolve_slope_ratio(slope_ratio)
+    strength = {"linear": 0.0, "convex": curve_strength, "concave": -curve_strength}[curve]
+
+    def rise(coordinate, length):
+        if length == 1:
+            return np.zeros_like(coordinate)
+        distance = np.clip(coordinate - 0.5, 0, length - 1)
+        return ratio * distance * (1 + strength * (1 - distance / (length - 1)))
+
+    def roof(u, r):
+        primary = rise(r, run) + 1
+        if join_type is None:
+            return primary
+        cross = rise(u, width) + 1
+        return np.minimum(primary, cross) if join_type == "hip" else np.maximum(primary, cross)
+
+    bottom = base_y - origin.y if base_y is not None else 0
+    minimum = (0, bottom, 0)
+    maximum = (width, float(roof(width, run)), run)
+    thickness = 1 + ratio * (1 + abs(strength)) if backing else 0.5
+
+    def evaluate(points):
+        u, v, r = points.T
+        top = roof(u, r)
+        distance = np.maximum(_box_distance(points, minimum, maximum), v - top)
+        return distance if base_y is not None else np.maximum(distance, top - thickness - v)
+
+    def role_at(point):
+        u, v, r = np.floor(point)
+        covered = roof(u - 0.5 if join_type is not None else u + 0.5, r - 0.5)
+        return "backing" if r > 0 and v + 1 <= covered and v + 1 < roof(u + 0.5, r + 0.5) else "roof"
+
+    field = _local_surface(
+        origin, (across, Vec3(0, 1, 0), up), minimum, maximum, evaluate,
+        role_at=role_at if backing and backing_block is not None else None,
+    )
+    if join_type is None:
+        field.symmetry_transforms = ("mirror_x" if across.x else "mirror_z",)
+    return field
+
+
 def generate_pitched_plane(
     volume: Volume,
     origin: Vec3,
@@ -1888,6 +2226,8 @@ def generate_pitched_plane(
     fill_under: bool = False,
     base_y: int | None = None,
     source_id: str = "primitive.pitched_plane",
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """軒先の左端から登る斜面を、半ブロック精度で volume に配置する。
 
@@ -1906,6 +2246,17 @@ def generate_pitched_plane(
     profile = _pitched_profile(run, slope_ratio, curve, curve_strength)
     up = DIRECTIONS[_OPPOSITE[facing]]
     lateral = DIRECTIONS[_CW[facing]]
+    if _uses_surface(solver):
+        field = _pitched_surface_field(
+            origin, lateral, up, width, run, slope_ratio, curve, curve_strength, backing,
+            base_y=(origin.y if base_y is None else base_y) if fill_under else None, backing_block=backing_block,
+        )
+        result = _solve_surface(
+            volume, field, block, source_id, constraints, palette=(stair_block, slab_block),
+            role_blocks={"backing": backing_block} if backing_block is not None else None, role="roof",
+        )
+        end_pos = origin + up * (run - 1) + Vec3(0, (profile[-1][0] - 1) // 2, 0)
+        return replace(result, end_pos=end_pos)
     columns = {
         origin + up * r + lateral * u: (height, delta, facing)
         for r, (height, delta) in enumerate(profile)
@@ -1941,6 +2292,8 @@ def generate_pitched_join(
     backing_block: BlockState | str | None = None,
     auto_connect: bool = True,
     source_id: str = "primitive.pitched_join",
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """共通の軒先 origin から直交する二方向に登る矩形の接合斜面を配置する。
 
@@ -1957,6 +2310,15 @@ def generate_pitched_join(
     cross_profile = _pitched_profile(cross_run, slope_ratio, curve, curve_strength)
     up = DIRECTIONS[_OPPOSITE[facing]]
     cross_up = DIRECTIONS[_OPPOSITE[cross_facing]]
+    if _uses_surface(solver):
+        field = _pitched_surface_field(
+            origin, cross_up, up, cross_run, run, slope_ratio, curve, curve_strength, backing,
+            join_type=join_type, backing_block=backing_block,
+        )
+        return _solve_surface(
+            volume, field, block, source_id, constraints, palette=(stair_block, slab_block),
+            role_blocks={"backing": backing_block} if backing_block is not None else None, role="roof",
+        )
     choose = min if join_type == "hip" else max
     columns: dict[Vec3, tuple[int, int, str]] = {}
     for r, (height, delta) in enumerate(profile):
@@ -2014,6 +2376,8 @@ def generate_depth_relief(
     edge_profile: Literal["square", "bevel"] = "square",
     auto_connect: bool = True,
     source_id: str = "primitive.depth_relief",
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """壁の左下の origin を基準に、正の depth で張り出し、負の depth で彫り込む。
 
@@ -2092,6 +2456,68 @@ def generate_depth_relief(
                 if auto_backing and w == 1:
                     backing_local.add((u, v, 0))
 
+    if auto_backing and depth < 0:
+        for u, v, w in layers:
+            for du in (-1, 0, 1):
+                for dv in (-1, 0, 1):
+                    for dw in (-1, 0):
+                        neighbor = (u + du, v + dv, w + dw)
+                        if neighbor not in layers:
+                            backing_local.add(neighbor)
+
+    if _uses_surface(solver):
+        if backing_block is not None:
+            back_state = _surface_material(back_state, constraints or PlacementConstraints(),
+                                           default_block_index(), source_id)
+        if (skipped := getattr(volume, "geometry_skipped_positions", None)) is not None:
+            reservations = getattr(volume, "geometry_clearances", ())
+            for local in layers.keys() | backing_local:
+                pos = _to_world(*local)
+                if any(clearance.bounds.contains(pos) for clearance in reservations):
+                    skipped.add(pos)
+        w_min, w_max = (1, depth + 1) if depth > 0 else (depth + 1, 1)
+
+        def evaluate(points):
+            _, v, w = points.T
+            distance = np.full(len(points), np.inf)
+            for layer, (u0, v0) in enumerate(insets):
+                front = layer + 1 if depth > 0 else -layer
+                lo, hi = (u0, v0, front), (width - u0, height - v0, front + 1)
+                edge = _box_distance(points, lo, hi)
+                if bevel and height - 2 * v0 > 1:
+                    taper = (w - front) / 2 if depth > 0 else (front + 1 - w) / 2
+                    edge = np.maximum(edge, np.maximum(v0 - v, v - (height - v0)) + taper)
+                distance = np.minimum(distance, edge)
+            return distance
+
+        field = _local_surface(
+            origin, (u_axis, v_axis, w_axis), (0, 0, w_min), (width, height, w_max), evaluate,
+        )
+        editable = ()
+        if depth < 0:
+            editable = getattr(volume, "geometry_host_sources", None)
+            if editable is None:
+                editable = {volume.source_id_at(_to_world(*cell)) for cell in layers}
+        result = _solve_surface(
+            volume, field, state, source_id, constraints, editable=editable, carve_only=depth < 0,
+        )
+        backing_cells = {
+            pos: back_state for local in backing_local
+            if not _is_full_opaque_cell(volume, pos := _to_world(*local))
+        }
+        if backing_cells:
+            backing_result = _solve_surface(
+                volume, _cell_surface(backing_cells), back_state, source_id, constraints,
+                role_blocks={str(back_state): back_state}, exact=True,
+            )
+            result = replace(
+                result, placed_cells=(*result.placed_cells, *backing_result.placed_cells),
+                locked_stair_positions=result.locked_stair_positions | backing_result.locked_stair_positions,
+            )
+        return replace(result, clearances=tuple(
+            ClearanceReservation(source_id, "opening", AABB(pos, pos)) for pos in result.carved_cells
+        ))
+
     order = sorted(layers, key=lambda c: (c[2], c[1], c[0])) if depth < 0 else layers
     for u, v, w in order:
         pos = _to_world(u, v, w)
@@ -2102,15 +2528,6 @@ def generate_depth_relief(
         else:
             volume.set(pos, cell, source_id=source_id)
             placed.append(pos)
-
-    if auto_backing and depth < 0:
-        for u, v, w in layers:
-            for du in (-1, 0, 1):
-                for dv in (-1, 0, 1):
-                    for dw in (-1, 0):
-                        neighbor = (u + du, v + dv, w + dw)
-                        if neighbor not in layers:
-                            backing_local.add(neighbor)
 
     for u, v, w in sorted(backing_local, key=lambda c: (c[2], c[1], c[0])):
         pos = _to_world(u, v, w)
@@ -2238,6 +2655,8 @@ def extrude_profile_section(
     closed_loop: bool = False,
     auto_connect: bool = True,
     source_id: str = "primitive.section_extrusion",
+    solver: Literal["legacy", "surface"] = "legacy",
+    constraints: PlacementConstraints | None = None,
 ) -> PrimitiveResult:
     """2D 断面セル列 ``(s, v[, block])`` を指定軸または直交折れ線パスに沿って押し出す。
 
@@ -2254,6 +2673,7 @@ def extrude_profile_section(
     if corner_mode not in ("miter", "none"):
         raise WorldForgeError(f"corner_mode は miter / none のいずれかが必要です: {corner_mode!r}")
 
+    surface = _uses_surface(solver)
     default_state = _to_block_state(block)
     parsed_section: dict[tuple[int, int], BlockState] = {}
     for item in section_cells:
@@ -2363,6 +2783,28 @@ def extrude_profile_section(
             "outer_left", "outer_right", "inner_left", "inner_right",
         )
     )
+    if surface:
+        if not placed_map:
+            return PrimitiveResult(source_id, (), (), end_pos=segments[-1][1], notices=notices)
+
+        def read(pos: Vec3) -> BlockState | None:
+            return placed_map[pos] if pos in placed_map else volume.get(pos)
+
+        fixed = locked_stairs if not constraints or not (
+            constraints.normal_placement_only or constraints.survival_state_only
+        ) else frozenset()
+        connected = {
+            pos: linker.resolve_local_state(pos, state, read, locked_positions=fixed)
+            for pos, state in placed_map.items()
+        }
+        result = _solve_surface(
+            volume, _cell_surface(placed_map, connected=connected), default_state, source_id, constraints,
+            role_blocks={str(state): state for state in placed_map.values()}, exact=True,
+        )
+        auto_axes = frozenset(axis_directions.keys() & set(result.placed_cells))
+        for pos in auto_axes:
+            volume.set(pos, volume.get(pos), replace(volume.attributes(pos), axis_auto=True), source_id=source_id)
+        return replace(result, end_pos=segments[-1][1], notices=notices, auto_axis_cells=auto_axes)
     for pos in placed_cells:
         volume.set(pos, placed_map[pos], source_id=source_id)
     if auto_connect:
