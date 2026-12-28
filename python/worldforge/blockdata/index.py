@@ -8,9 +8,10 @@ BlockData v3 統合インデックスと NumPy ベクトル化 6 面 OKLab 知�
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
+from itertools import islice
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -1080,9 +1081,9 @@ class BlockIndex:
         return tuple(self._build_candidate(int(idx), eff_face, None) for idx in indices[: q.limit])
 
     def select(
-        self, query: BlockSelectionQuery | None = None
+        self, query: BlockSelectionQuery | None = None, *, allowed: Callable[[str], bool] | None = None,
     ) -> tuple[ScoredBlockCandidate, ...]:
-        """必須条件（Hard Constraints）で絞り込み、重み付き評価条件（Soft Constraints）で順位付けする。"""
+        """必須条件で絞り込み、重み付き評価で順位付けする。allowed は件数上限の適用前に評価する。"""
         q = BlockSelectionQuery() if query is None else query
         hard = q.hard
         soft = q.soft
@@ -1449,7 +1450,8 @@ class BlockIndex:
             scored.append((-score, rec.block_id, candidate))
 
         scored.sort(key=lambda item: (item[0], item[1]))
-        return tuple(item[2] for item in scored[: q.limit])
+        candidates = (item[2] for item in scored if allowed is None or allowed(item[1]))
+        return tuple(islice(candidates, q.limit))
 
     def _provides_required_support(
         self,

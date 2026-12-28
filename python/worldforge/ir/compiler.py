@@ -75,6 +75,7 @@ from worldforge.ir.shaders import (
 )
 from worldforge.ir.symmetry_ops import is_derived_source_id, parent_source_id
 from worldforge.ir.weather import apply_weather
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
@@ -510,6 +511,7 @@ def _apply_stage4_shader_and_weather(
     normalized: NormalizedIR,
     physical_shapes: Mapping[str, BlockPhysicalShape],
     clearances: Sequence[ClearanceReservation] = (),
+    constraints: PlacementConstraints | None = None,
 ) -> None:
     """Stage 4 マテリアルシェーダ・風化を絶対世界座標ベースで適用する。
 
@@ -545,6 +547,7 @@ def _apply_stage4_shader_and_weather(
             seed=shader_seed,
             ground_height=ground_y,
             clearances=clearances,
+            constraints=constraints,
         )
 
     if normalized.weathering is not None:
@@ -558,6 +561,7 @@ def _apply_stage4_shader_and_weather(
             ground_height=ground_y,
             randomness=w_randomness,
             physical_shapes=physical_shapes,
+            constraints=constraints,
         )
 
 
@@ -664,6 +668,7 @@ def compile_authoring_ir(
     target_stage: str | None = None,
     catalog: Mapping[str, Any] | None = None,
     existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> CompileResult:
     """Authoring IR または正規化 IR をコンパイルし、不変 sourceId 付き BlockVolume 等を返す。"""
     from worldforge.verify.traversal import first_traversal_entry, story_targets
@@ -680,6 +685,7 @@ def compile_authoring_ir(
         state_store=state_store,
         catalog=resolved_catalog,
         existing_ir=existing_ir,
+        constraints=constraints,
     )
 
     volume = BlockVolume()
@@ -889,11 +895,12 @@ def compile_authoring_ir(
                     resolved_decor,
                     clearances,
                     locked_stairs_out=locked_stairs,
+                    constraints=constraints,
                 )
 
     if _should_stage_run("props_weathering", resolved_stage):
         _apply_stage4_shader_and_weather(
-            volume, normalized, physical_shapes, clearances=clearances
+            volume, normalized, physical_shapes, clearances=clearances, constraints=constraints,
         )
         palette_shaders_by_building: dict[str, MaterialShader] = {}
         if normalized.material_shader is None:
@@ -902,8 +909,8 @@ def compile_authoring_ir(
                 eff_palette = building.palette if building.palette is not None else normalized.palette
                 if eff_palette is not None:
                     if palette_resolver is None:
-                        palette_resolver = MaterialPaletteResolver()
-                    resolved_palette = palette_resolver.resolve(eff_palette)
+                        palette_resolver = MaterialPaletteResolver(constraints=constraints)
+                    resolved_palette = palette_resolver.resolve(eff_palette, source_id=building.source_id)
                     palette_shaders_by_building[building.id] = resolved_palette.to_material_shader(
                         use_target_roles=True
                     )
@@ -915,6 +922,7 @@ def compile_authoring_ir(
                 clearances,
                 physical_shapes,
                 palette_shaders_by_building=palette_shaders_by_building,
+                constraints=constraints,
             )
 
     final_locked_stairs = filter_locked_stair_positions(volume, locked_stairs)

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from itertools import islice, product
-from math import sqrt
+from math import floor, sqrt
 
 import numpy as np
+from scipy.ndimage import label
 
 from worldforge.blockdata.geometry import (
     occupancy_xor_counts,
@@ -19,7 +21,7 @@ from worldforge.blockdata.geometry import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.store import load_full_visual_shapes
 from worldforge.bridge.diff import AIR, is_block_entity
-from worldforge.contracts.types import BlockPhysicalShape
+from worldforge.contracts.types import OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker, _auto_kind, _is_air
 from worldforge.ir.constraints import PlacementConstraints, _has_support
 from worldforge.ir.geometry_field import GeometryField, _CELL_CENTERS, sample_cell_occupancy_mask
@@ -27,8 +29,18 @@ from worldforge.ir.schema import ClearanceReservation
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, HORIZONTAL
-from worldforge.model.vec import Vec3
+from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import CellAttributes, RegionVolume, Volume
+from worldforge.verify.contact import VisualShapeCache, analyze_contacts, is_valid_structural_contact
+from worldforge.verify.pinhole import (
+    _EDGE_AXIS_PAIRS,
+    _intentional_openings,
+    _is_air_cell,
+    _segment_air_spaces,
+    _verify_partial_block_subvoxel,
+    _verify_unbacked_seam_subvoxel,
+    detect_envelope_pinholes,
+)
 
 _EMPTY = np.zeros(64, dtype=np.uint64)
 _FULL = np.full(64, np.iinfo(np.uint64).max, dtype=np.uint64)
@@ -44,6 +56,7 @@ _CONNECTION_OFFSETS = frozenset(
     a + b + vertical for a in _HORIZONTAL_STEPS for b in _HORIZONTAL_STEPS
     for vertical in (Vec3(0, 0, 0), DIRECTIONS["down"])
 )
+_REPAIR_NEIGHBORS = _CONNECTION_OFFSETS | {offset * -1 for offset in _CONNECTION_OFFSETS} | set(DIRECTIONS.values())
 _STATE_AXES = {
     "slab": ("type",),
     "stairs": ("facing", "half", "shape"),
@@ -56,6 +69,61 @@ _COARSE = _SUBCELLS[np.ix_((1, 5, 10, 14), (1, 5, 10, 14), (1, 5, 10, 14))].rave
 _MEDIUM_AXES = (1, 2, 5, 6, 9, 10, 13, 14)
 _MEDIUM = _SUBCELLS[np.ix_(_MEDIUM_AXES, _MEDIUM_AXES, _MEDIUM_AXES)].ravel()
 _FINE = _SUBCELLS.ravel()
+_FACE_SLICES = {
+    "up": (15, slice(None), slice(None)), "down": (0, slice(None), slice(None)),
+    "south": (slice(None), 15, slice(None)), "north": (slice(None), 0, slice(None)),
+    "east": (slice(None), slice(None), 15), "west": (slice(None), slice(None), 0),
+}
+
+
+class _AirConnectivity:
+    """16³ のセル内空気成分を節点とし、共有面の画素一致を辺とする 6 近傍 BFS。"""
+
+    def __init__(self, masks: _VisualMasks) -> None:
+        self.masks = masks
+        self.labels: dict[bytes, np.ndarray] = {}
+        self.links: dict[tuple[bytes, int, str, bytes], tuple[int, ...]] = {}
+
+    def components(self, key: bytes) -> np.ndarray:
+        if key not in self.labels:
+            self.labels[key] = label(~unpack_occupancy16(self.masks.masks[key]))[0]
+        return self.labels[key]
+
+    def face(self, key: bytes, face: str) -> np.ndarray:
+        return self.components(key)[_FACE_SLICES[face]]
+
+    def across(self, key: bytes, region: int, face: str, other: bytes) -> tuple[int, ...]:
+        edge = key, region, face, other
+        if edge not in self.links:
+            reached = np.unique(self.face(other, OPPOSITE_FACE[face])[self.face(key, face) == region])
+            self.links[edge] = tuple(int(value) for value in reached if value)
+        return self.links[edge]
+
+    def leak_path(
+        self, bounds: AABB, seeds: Collection[Vec3], keys: Mapping[Vec3, bytes],
+    ) -> list[tuple[Vec3, int, str | None]]:
+        # 経路は無向なので保護空洞から探索する。境界外への到達が外気との連結を証明する。
+        queue = deque((pos, 1) for pos in sorted(seeds, key=tuple))
+        previous = dict.fromkeys(queue)
+        while queue:
+            node = queue.popleft()
+            pos, region = node
+            key = keys.get(pos, _AIR_KEY)
+            for face, step in DIRECTIONS.items():
+                other = pos + step
+                if not bounds.contains(other) and self.across(key, region, face, _AIR_KEY):
+                    path = [(other, 1, None), (pos, region, face)]
+                    while (parent := previous[node]) is not None:
+                        node, parent_face = parent
+                        path.append((*node, parent_face))
+                    path.reverse()
+                    return path
+                for adjacent in self.across(key, region, face, keys.get(other, _AIR_KEY)):
+                    next_node = other, adjacent
+                    if next_node not in previous:
+                        previous[next_node] = node, face
+                        queue.append(next_node)
+        return []
 
 
 def _is_protected_block(state: BlockState | None) -> bool:
@@ -131,21 +199,34 @@ class _Target:
         self.errors: dict[bytes, int] = {}
         self.frames: tuple[int, ...] = ()
         self.ranks: dict[bytes, tuple[int, bytes]] = {}
+        self.symmetry_costs: dict[bytes, int] = {}
 
-    def best(self, candidates: dict[bytes, BlockState], masks: _VisualMasks) -> BlockState:
+    def best(
+        self, candidates: dict[bytes, BlockState], masks: _VisualMasks,
+        rotation_penalty: Callable[[bytes], int] | None = None,
+        *,
+        prefer_symmetry: bool = False,
+    ) -> BlockState:
         missing = candidates.keys() - self.errors.keys()
         if missing:
             keys = tuple(missing)
             errors = occupancy_xor_counts(self.mask, np.stack([masks.masks[key] for key in keys]))
             self.errors.update(zip(keys, map(int, errors), strict=True))
-        minimum = min(self.errors[key] for key in candidates)
-        tied = [key for key in candidates if self.errors[key] == minimum]
+        if prefer_symmetry:
+            self._find_frames()
+            for key in candidates.keys() - self.symmetry_costs.keys():
+                views = masks.views(key)
+                first = int.from_bytes(views[self.frames[0]])
+                self.symmetry_costs[key] = max(
+                    (first ^ int.from_bytes(views[frame])).bit_count() for frame in self.frames
+                ) // 2
+        costs = {key: self.errors[key] + (self.symmetry_costs.get(key, 0) if prefer_symmetry else 0)
+                 + (rotation_penalty(key) if rotation_penalty else 0) for key in candidates}
+        minimum = min(costs.values())
+        tied = [key for key in candidates if costs[key] == minimum]
         if len(tied) == 1:
             return candidates[tied[0]]
-        if not self.frames:
-            views = _symmetry_views(self.mask)
-            canonical = min(views)
-            self.frames = tuple(i for i, view in enumerate(views) if view == canonical)
+        self._find_frames()
 
         # 最小誤差の中では、目標の対称変換で変わる形状が少ない候補を優先する。
         def rank(key: bytes) -> tuple[int, bytes]:
@@ -156,6 +237,12 @@ class _Target:
             return self.ranks[key]
 
         return candidates[min(tied, key=rank)]
+
+    def _find_frames(self) -> None:
+        if not self.frames:
+            views = _symmetry_views(self.mask)
+            canonical = min(views)
+            self.frames = tuple(i for i, view in enumerate(views) if view == canonical)
 
 
 def _probe_cell_without_bound(field: GeometryField, pos: Vec3) -> tuple[np.ndarray, int]:
@@ -275,12 +362,15 @@ class VoxelShapeSolver:
         clearances: Sequence[ClearanceReservation] = (),
         block_entity_positions: Collection[Vec3] = (),
         locked_positions: Collection[Vec3] = (),
+        require_airtight: bool = False,
     ) -> ShapeSolveResult:
         """範囲内の候補を選定し、空気と指定の出典に属するセルだけを更新する。
 
         予約、ベッド、BlockEntity は出典にかかわらず保護する。呼び出し元が保持する
         BlockEntity 座標と、範囲外の既存階段ロックは引数で渡せる。
         維持を選んだセルの属性と出典は保持し、追加・置換の出典は source_id とする。
+        閉鎖殻または require_airtight 指定時は、保護空洞への漏洩が残る場合に
+        WorldForgeError を送出し、Volume への書き込みは行わない。
         """
         editable = set(editable_source_ids) | {source_id}
         entities = set(block_entity_positions)
@@ -290,17 +380,22 @@ class VoxelShapeSolver:
             lo = Vec3.max(lo, write_bounds.min)
             hi = Vec3.min(hi, write_bounds.max)
 
+        def editable_at(pos: Vec3) -> BlockState | None:
+            if not all(lo[i] <= pos[i] <= hi[i] for i in range(3)):
+                return None
+            state = volume.get(pos)
+            if pos in entities or _is_protected_block(state) or volume.attributes(pos).reserved:
+                return None
+            if any(clearance.bounds.contains(pos) for clearance in clearances):
+                return None
+            if state is None or _is_air(state):
+                return AIR
+            return state if volume.source_id_at(pos) in editable else None
+
         def editable_cells() -> Iterator[tuple[Vec3, BlockState]]:
             for x, y, z in product(*(range(lo[i], hi[i] + 1) for i in range(3))):
                 pos = Vec3(x, y, z)
-                state = volume.get(pos)
-                if pos in entities or _is_protected_block(state) or volume.attributes(pos).reserved:
-                    continue
-                if any(clearance.bounds.contains(pos) for clearance in clearances):
-                    continue
-                if state is None or _is_air(state):
-                    yield pos, AIR
-                elif volume.source_id_at(pos) in editable:
+                if (state := editable_at(pos)) is not None:
                     yield pos, state
 
         original: dict[Vec3, BlockState] = {}
@@ -308,7 +403,34 @@ class VoxelShapeSolver:
         for pos, state, target in _targets(field, editable_cells()):
             original[pos] = state
             targets[pos] = target
+        closed = field.is_closed_shell or require_airtight
+        seeds = {
+            Vec3(*(floor(coordinate) for coordinate in point))
+            for point in field.protected_interior_points()
+        } if closed else set()
+        if closed and not seeds:
+            raise WorldForgeError(f"{source_id} の閉鎖殻には保護する内部空洞の代表点が必要です")
+        for pos in seeds & targets.keys():
+            targets[pos] = _Target(_EMPTY)
         pool = self._palette(block, palette)
+        cross_axes = [axes for name, axes in (("rot90_x", (0, 1)), ("rot90_z", (2, 0)))
+                      if name in field.symmetry_transforms]
+        rotation_penalty = None
+        if closed and cross_axes:
+            # 鉛直軸を交換すると再現しにくい部分形状は、回転後の最小 XOR も適合度に加える。
+            keys = {self.masks.key(state) for state in pool} | {_AIR_KEY}
+            masks = np.stack([self.masks.masks[key] for key in keys])
+
+            @cache
+            def rotation_penalty(key: bytes) -> int:
+                if key in (_AIR_KEY, _FULL_KEY):
+                    return 0
+                grid = unpack_occupancy16(self.masks.masks[key])
+                rotation_loss = sum(
+                    int(occupancy_xor_counts(pack_occupancy16(np.rot90(grid, axes=axes)), masks).min())
+                    for axes in cross_axes
+                )
+                return rotation_loss // 2
         states = original.copy()
         external_locks = set(locked_positions) - original.keys()
 
@@ -425,7 +547,9 @@ class VoxelShapeSolver:
                         raise
                     continue
                 candidates.setdefault(key, resolved)
-            return target.best(candidates, self.masks) if candidates else states[pos]
+            return target.best(
+                candidates, self.masks, rotation_penalty, prefer_symmetry=closed,
+            ) if candidates else states[pos]
 
         # 一様な深部には全占有候補を先に置き、境界の接続評価から参照できるようにする。
         full_pool = tuple(
@@ -467,9 +591,55 @@ class VoxelShapeSolver:
                 break
             if not apply_updates(dict.fromkeys(changes, AIR)):
                 # 保護セルを崩さずに安定化できない場合は、今回の変更を確定しない。
-                states = original
+                states = original.copy()
                 locks = external_locks | {pos for pos, state in states.items() if fixed_corner(state)}
                 break
+
+        if closed:
+            def repair_candidates(pos: Vec3, bases: Sequence[BlockState]) -> dict[bytes, BlockState]:
+                if pos in seeds:
+                    return {}
+                if pos not in states:
+                    old = editable_at(pos)
+                    if old is None or not _is_air(old):
+                        return {}
+                    original[pos] = states[pos] = old
+                    targets[pos] = _Target(sample_cell_occupancy_mask(field, pos)[0])
+                adjacent = neighbors_at(pos)
+                candidates = {}
+                for base in bases:
+                    resolved = self._connected(pos, base, read, locks)
+                    if resolved == states[pos] or not self._allows(resolved, adjacent):
+                        continue
+                    if not preserves_neighbors(pos, resolved):
+                        continue
+
+                    def proposed(point: Vec3) -> BlockState | None:
+                        return resolved if point == pos else read(point)
+
+                    candidate_locks = locks
+                    if (pos in locks) != fixed_corner(resolved):
+                        candidate_locks = locks ^ {pos}
+                    stable = True
+                    for offset in _REPAIR_NEIGHBORS:
+                        other = pos + offset
+                        if other == pos or other not in states or _is_air(states[other]):
+                            continue
+                        neighbor = states[other]
+                        if self._connected(other, neighbor, proposed, candidate_locks) != neighbor or not self._allows(
+                            neighbor, neighbors_at(other, proposed),
+                        ):
+                            stable = False
+                            break
+                    if stable:
+                        candidates.setdefault(self.masks.key(resolved), resolved)
+                return candidates
+
+            self._seal_shell(
+                field, volume, source_id, clearances, seeds, read, targets,
+                lambda pos: repair_candidates(pos, pool),
+                lambda pos, state: apply_updates({pos: state}),
+            )
 
         maintained, replaced, added, carved = [], [], [], []
         for pos, state in states.items():
@@ -488,3 +658,172 @@ class VoxelShapeSolver:
         return ShapeSolveResult(
             tuple(maintained), tuple(replaced), tuple(added), tuple(carved), frozenset(locks - external_locks),
         )
+
+    def _seal_shell(
+        self,
+        field: GeometryField,
+        volume: Volume,
+        source_id: str,
+        clearances: Sequence[ClearanceReservation],
+        seeds: set[Vec3],
+        read: Callable[[Vec3], BlockState | None],
+        targets: Mapping[Vec3, _Target],
+        candidates: Callable[[Vec3], dict[bytes, BlockState]],
+        apply: Callable[[Vec3, BlockState], bool],
+    ) -> None:
+        bounds = field.bounds
+        seals = _intentional_openings((), clearances, bounds)
+        if any(not bounds.contains(pos) or pos in seals or not _is_air(read(pos)) for pos in seeds):
+            raise WorldForgeError(f"{source_id} の閉鎖殻で保護空洞を空気として確保できません")
+        cache = VisualShapeCache(self.index.visual_shape)
+        states = {}
+        shapes = {}
+        keys = dict.fromkeys(seals, _FULL_KEY)
+        for x, y, z in product(*(range(bounds.min[i], bounds.max[i] + 1) for i in range(3))):
+            pos = Vec3(x, y, z)
+            state = read(pos)
+            if state is not None and not _is_air(state) and (shape := cache.get(state)).vis_boxes16:
+                states[pos], shapes[pos] = state, shape
+                if pos not in seals:
+                    keys[pos] = self.masks.key(state)
+        air = _AirConnectivity(self.masks)
+        repaired: set[Vec3] = set()
+
+        def repair(
+            positions: Collection[Vec3], acceptable: Callable[[Vec3, bytes, BlockState], bool], *,
+            backing: bool = False,
+        ) -> bool:
+            ranked = []
+            for pos in sorted(set(positions) - seals - seeds, key=tuple):
+                old_key = keys.get(pos, _AIR_KEY)
+                if (old_key == _AIR_KEY) != backing or old_key == _FULL_KEY:
+                    continue
+                choices = {
+                    key: state for key, state in candidates(pos).items()
+                    if key != _AIR_KEY and (not backing or key == _FULL_KEY)
+                    and (pos not in repaired or key == _FULL_KEY)
+                    and acceptable(pos, key, state)
+                }
+                if not choices:
+                    continue
+                target = targets[pos]
+                selected = target.best(choices, self.masks)
+                key = self.masks.key(selected)
+                error = int(occupancy_xor_counts(target.mask, self.masks.masks[old_key][None, :])[0])
+                ranked.append((key == _FULL_KEY, target.errors[key] - error, tuple(pos), pos, selected, key))
+            if not ranked:
+                return False
+            _, _, _, pos, state, key = min(ranked)
+            if not apply(pos, state):
+                return False
+            keys[pos], states[pos], shapes[pos] = key, state, cache.get(state)
+            repaired.add(pos)
+            return True
+
+        while True:
+            if path := air.leak_path(bounds, seeds, keys):
+                indices = {pos: i for i, (pos, _, _) in enumerate(path[1:-1], 1)}
+
+                def blocks_path(pos: Vec3, key: bytes, state: BlockState) -> bool:
+                    i = indices[pos]
+                    before, in_label, incoming = path[i - 1]
+                    _, _, outgoing = path[i]
+                    after, out_label, _ = path[i + 1]
+                    incoming_face = OPPOSITE_FACE[incoming]
+                    entry = air.face(keys.get(before, _AIR_KEY), incoming) == in_label
+                    exit = air.face(keys.get(after, _AIR_KEY), OPPOSITE_FACE[outgoing]) == out_label
+                    labels_in = set(air.face(key, incoming_face)[entry])
+                    labels_out = set(air.face(key, outgoing)[exit])
+                    return not ((labels_in & labels_out) - {0})
+
+                if repair(indices, blocks_path):
+                    continue
+                # 完全開口では、目標殻が通る経路セルだけを裏打ち対象とする。
+                if repair(
+                    [pos for pos in indices if pos in targets and np.any(targets[pos].mask)],
+                    blocks_path, backing=True,
+                ):
+                    continue
+                raise WorldForgeError(f"{source_id} の保護空洞へ外気が到達します。漏洩経路を修復できません")
+
+            gaps = detect_envelope_pinholes(volume, cells=(states, shapes), clearances=clearances)
+            if gaps:
+                origin, _, exterior, interior = _segment_air_spaces(bounds, set(states) | seals)
+                changed = False
+                for gap in gaps:
+                    pos = gap.cells[0]
+                    if pos in states:
+                        def is_gap() -> bool:
+                            return _verify_partial_block_subvoxel(pos, origin, exterior, interior, states, shapes, seals)
+
+                        sites = (pos,)
+                        backing_sites = tuple(pos + step for step in DIRECTIONS.values())
+                    else:
+                        pair = next(
+                            ((a, b) for a, b, _ in _EDGE_AXIS_PAIRS
+                             if _is_air_cell(pos + a + b, origin, exterior)
+                             and {pos + a, pos + b} <= states.keys()
+                             and not ({pos + a, pos + b} & seals)
+                             and _verify_unbacked_seam_subvoxel(pos, a, b, states, shapes)),
+                            None,
+                        )
+                        if pair is None:
+                            continue
+                        a, b = pair
+
+                        def is_gap() -> bool:
+                            return _verify_unbacked_seam_subvoxel(pos, a, b, states, shapes)
+
+                        sites, backing_sites = (pos + a, pos + b), (pos, pos + a + b)
+                    if not is_gap():
+                        continue
+
+                    was_partial = pos in states
+
+                    def closes_gap(point: Vec3, key: bytes, state: BlockState) -> bool:
+                        previous = shapes.get(point)
+                        states[point], shapes[point] = state, cache.get(state)
+                        try:
+                            return (
+                                (not was_partial and point in backing_sites)
+                                or not is_gap()
+                            )
+                        finally:
+                            if previous is None:
+                                del states[point], shapes[point]
+                            else:
+                                shapes[point] = previous
+                                states[point] = read(point)
+
+                    if repair(sites, closes_gap) or repair(backing_sites, closes_gap, backing=True):
+                        changed = True
+                        continue
+                    raise WorldForgeError(f"{source_id} の漏洩シーム {pos} を修復できません")
+                if not changed:
+                    raise WorldForgeError(f"{source_id} の漏洩シームを再現して修復できません")
+                continue
+
+            floating = analyze_contacts(volume, ground_y=bounds.min.y - 1, cells=(states, shapes)).pseudo_floating
+            if not floating:
+                return
+            for pos in floating:
+                def contacts(point: Vec3, key: bytes, candidate: BlockState) -> bool:
+                    return any(
+                        is_valid_structural_contact(candidate, cache.get(candidate), face, states[other], shapes[other])[0]
+                        for face, step in DIRECTIONS.items() if (other := point + step) in states
+                    )
+
+                def backing_contact(point: Vec3, key: bytes, candidate: BlockState) -> bool:
+                    return contacts(point, key, candidate) and any(
+                        point + step in states and point + step != pos for step in DIRECTIONS.values()
+                    ) and any(
+                        is_valid_structural_contact(candidate, cache.get(candidate), face, states[pos], shapes[pos])[0]
+                        for face, step in DIRECTIONS.items() if point + step == pos
+                    )
+
+                if contacts(pos, keys[pos], states[pos]) or repair((pos,), contacts):
+                    continue
+                if not repair(
+                    tuple(pos + step for step in DIRECTIONS.values()), backing_contact, backing=True,
+                ):
+                    raise WorldForgeError(f"{source_id} の点・辺接触セル {pos} を修復できません")
