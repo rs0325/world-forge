@@ -246,6 +246,7 @@ def _surface_region(
                         planes[0 if side == 0 else -1, u:u + _SIDE, v:v + _SIDE] &= ~face
         np.not_equal(lines[:-1], lines[1:], out=planes[1:-1])
         xyz = np.unravel_index(np.flatnonzero(transitions), shape)
+        del planes, transitions
         k, u, v = xyz[axis], xyz[other[0]], xyz[other[1]]
         inside = k - (k == len(lines))
         negative = ~lines[inside, u, v]
@@ -265,11 +266,14 @@ def _surface_region(
             side_areas[axis * 2 + side] = np.bincount(ids[selected], minlength=macro_count)
         for i in range(3):
             moments[i] += np.bincount(ids, weights=points[:, i], minlength=macro_count)
+        del xyz, k, u, v, inside, negative, coords, ids, selected
 
     points = np.concatenate(point_parts)
+    del point_parts
     occupied = np.flatnonzero(areas)
     areas = areas[occupied]
     macro_points = moments[:, occupied].T / areas[:, None]
+    del moments
     density = _density(grid)
     pad = 3 * (_SIDE // _MACRO_STEP) if neighbors else _MACRO_PAD
     density = np.pad(density, pad)
@@ -627,6 +631,8 @@ def evaluate_shape_fidelity(
     iou = matched / union if union else 1.0
 
     t = _surface(t_masks)
+    # 占有格子を参照する対称性計測には配置結果の格子だけが必要。
+    t.regions.clear()
     a = _surface(a_masks)
     ta, at, hausdorff, p95, cosine, curvature = _surface_metrics(t, a)
     silhouette = _silhouettes(t, a)

@@ -4,7 +4,7 @@ from math import floor, isfinite, sqrt
 
 import numpy as np
 import pytest
-from scipy.ndimage import label
+from scipy.ndimage import binary_propagation
 
 from worldforge.blockdata.geometry import rasterize_boxes16
 from worldforge.blockdata.index import default_block_index
@@ -49,12 +49,15 @@ def _verify_air(field, volume, seals=()):
     for pos in seals:
         x, y, z = (pos - origin) * 16
         grid[y:y + 16, z:z + 16, x:x + 16] = True
-    air, _ = label(~grid)
+    air = np.logical_not(grid, out=grid)
+    exterior = np.zeros_like(air)
+    exterior[0, 0, 0] = True
+    binary_propagation(exterior, mask=air, output=exterior)
     for point in field.protected_interior_points():
         pos = Vec3(*(floor(value) for value in point))
         assert is_air_state(volume.get(pos))
         x, y, z = (pos - origin) * 16
-        assert air[y, z, x] not in (0, air[0, 0, 0])
+        assert air[y, z, x] and not exterior[y, z, x]
 
 
 @pytest.mark.parametrize("radius", (4, 6, 8))
