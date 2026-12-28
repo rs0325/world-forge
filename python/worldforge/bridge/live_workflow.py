@@ -37,7 +37,7 @@ from worldforge.bridge.undo_journal import (
 )
 from worldforge.contracts.types import BlockPhysicalShape, ViolationReport
 from worldforge.ir.auto_state import AutoStateLinker
-from worldforge.ir.compiler import compile_authoring_ir, patch_part
+from worldforge.ir.compiler import patch_part
 from worldforge.ir.district import (
     PlotSpec,
     _apply_vertical_access,
@@ -396,7 +396,7 @@ class LiveFusionWorkflow:
 
     def _verify_authoring_stages(
         self,
-        normalized_ir_dict: Mapping[str, Any],
+        state: BuildState,
         *,
         build_id: str,
         revision: int,
@@ -415,12 +415,7 @@ class LiveFusionWorkflow:
         stages_to_run = STAGES[: target_idx + 1] if verify_all_stages else (target_stage,)
         last_report: ViolationReport | None = None
         for st in stages_to_run:
-            compiled = compile_authoring_ir(
-                normalized_ir_dict,
-                physical_shapes=self._physical_shapes,
-                target_stage=st,
-                catalog=self.service._catalog,
-            )
+            compiled = self.service._compile_saved(state, target_stage=st, physical_shapes=self._physical_shapes)
             if STAGE_INDEX[st] >= STAGE_INDEX["structural_frame"] and plot.building.vertical_access:
                 _apply_vertical_access(
                     compiled.volume, plot.building.vertical_access,
@@ -501,6 +496,7 @@ class LiveFusionWorkflow:
         fusion_result = compile_terrain_district_fusion(
             spec,
             physical_shapes=self._physical_shapes,
+            project_root=self.service.project_root,
         )
         _restore_untouched_existing_block_entities(fusion_result.volume, terrain)
         fusion_report = verify_terrain_district_fusion(
@@ -538,7 +534,7 @@ class LiveFusionWorkflow:
                 assert saved is not None
 
                 stage_reports[plot.plot_id] = self._verify_authoring_stages(
-                    saved.ir,
+                    saved,
                     build_id=svc_build_id,
                     revision=int(composed["revision"]),
                     target_stage=plot.building.target_stage,
@@ -666,10 +662,10 @@ class LiveFusionWorkflow:
             self._desynced_fusions[plan.fusion_id] = (
                 f"apply_fusion_live (tx_id={apply_result.tx_id}) で partial_failure が発生しました"
             )
-        readback = self.bridge.read_region(apply_bounds)
+        readback = self.bridge.read_region(apply_result.bounds)
         return LiveApplyOutcome(
             tx_id=apply_result.tx_id,
-            bounds=apply_bounds,
+            bounds=apply_result.bounds,
             apply_result=apply_result,
             readback_snapshot=readback,
             plan=plan,
@@ -733,11 +729,8 @@ class LiveFusionWorkflow:
             patch,
             catalog=self.service._catalog,
         )
-        patched_compile = compile_authoring_ir(
-            patched_ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current_state.stage,
-            catalog=self.service._catalog,
+        patched_compile = self.service._compile_saved(
+            current_state, ir=patched_ir, physical_shapes=self._physical_shapes,
         )
         base_y = rec.grading.building_base_y
         new_b_vol, updated_meta = finalize_compiled_authoring_plot(
@@ -791,7 +784,7 @@ class LiveFusionWorkflow:
         )
         updated_rec = updated_buildings[rec_idx]
         stage_report = self._verify_authoring_stages(
-            patched_compile.normalized_ir.to_dict(),
+            replace(current_state, ir=patched_compile.normalized_ir.to_dict()),
             build_id=svc_build_id,
             revision=cur_rev + 1,
             target_stage=current_state.stage,
@@ -883,6 +876,7 @@ class LiveFusionWorkflow:
             )
             raise
 
+        changed_bounds = apply_result.bounds
         readback = self.bridge.read_region(changed_bounds)
         if apply_result.status == "partial_failure":
             self._tx_context[apply_result.tx_id] = (

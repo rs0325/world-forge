@@ -11,7 +11,7 @@ from worldforge.blockdata.index import default_block_index
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.compiler import compile_authoring_ir
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import EllipsoidShellField, GeometryField, SphereShellField
+from worldforge.ir.geometry_field import BoxField, EllipsoidShellField, GeometryField, OffsetShellField, SphereShellField, UnionField
 from worldforge.ir.normalizer import normalize_authoring_ir
 from worldforge.ir.palette_resolver import resolve_material_palette
 from worldforge.ir.primitives import generate_revolved_shell
@@ -34,7 +34,7 @@ _UNIT_METRICS = (
     "surface_continuity", "symmetry_error", "block_efficiency",
 )
 _DISTANCE_METRICS = "chamfer_distance", "hausdorff_distance", "curvature_error"
-_CHECKS = "ENVELOPE_GAP", "EDGE_OR_POINT_ONLY_CONTACT", "FLOATING_COMPONENT"
+_CHECKS = "ENVELOPE_GAP", "EDGE_OR_POINT_ONLY_CONTACT", "UNGROUNDED_COMPONENT"
 _ORIGIN = Vec3(0, 0, 0)
 
 
@@ -100,6 +100,34 @@ def test_closed_shell_metrics(radius, dome):
             assert report.symmetry_error < baseline.symmetry_error
             assert report.block_efficiency > baseline.block_efficiency
             assert report.excess_volume < baseline.excess_volume
+
+
+@pytest.mark.parametrize("radius", (4, 6))
+@pytest.mark.parametrize("dome", (False, True), ids=("sphere", "dome"))
+@pytest.mark.parametrize("normal", (False, True), ids=("strict", "normal"))
+def test_revolved_surface_seals_and_connects_to_its_base(radius, dome, normal):
+    height = radius if dome else 2 * radius
+    center_y = 0 if dome else radius
+    radii = [sqrt(radius**2 - (y + 0.5 - center_y)**2) for y in range(height)]
+    volume = BlockVolume()
+    generate_revolved_shell(
+        volume, _ORIGIN, height, radii, cap_top=True, cap_bottom=True,
+        solver="surface", constraints=PlacementConstraints(normal_placement_only=normal),
+        slab_block="stone_brick_slab", stair_block="stone_brick_stairs",
+    )
+    report = VerificationEngine().verify(volume, build_id="revolved", revision=1, ground_y=0)
+    assert not tuple(item for item in report.violations if item.code in _CHECKS)
+    if normal:
+        assert AutoStateLinker().apply(volume).modified_cells == 0
+
+
+def test_disconnected_shell_fails_before_writing_when_no_bridge_is_possible():
+    lower = OffsetShellField(BoxField((0, 0, 0), (4, 4, 4)), 1)
+    upper = OffsetShellField(BoxField((0, 7, 0), (4, 11, 4)), 1)
+    volume = BlockVolume()
+    with pytest.raises(WorldForgeError, match="shell.*非接地成分"):
+        VoxelShapeSolver().solve(UnionField(lower, upper), volume, "stone_bricks", source_id="shell")
+    assert not dict(volume)
 
 
 def test_declared_opening_keeps_its_clearance_and_seals_only_during_verification():

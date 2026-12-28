@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -380,6 +381,7 @@ def compile_terrain_district_fusion(
     spec: SiteFusionSpec,
     *,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    project_root: Path | None = None,
 ) -> SiteFusionResult:
     """傾斜・河川付き地形上へ複数棟の造成融合＋等高線街路・橋・階段ネットワークを構築する。"""
     if physical_shapes is None:
@@ -461,6 +463,7 @@ def compile_terrain_district_fusion(
                 palette=palette,
                 enforce_palette=spec.enforce_palette,
                 physical_shapes=physical_shapes,
+                project_root=project_root,
             )
         else:
             b_vol, meta = _compile_compound_plot(

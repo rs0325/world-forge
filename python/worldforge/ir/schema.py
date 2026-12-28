@@ -14,6 +14,7 @@ from typing import Any, Literal, NoReturn
 from jsonschema import Draft202012Validator, validators
 from jsonschema.exceptions import ValidationError
 
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.palette_resolver import PaletteIntent
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -929,3 +930,5 @@ class CompileResult:
     structural_source_ids: frozenset[str] = frozenset()
     traversal_targets: tuple[Vec3, ...] = ()
     locked_stair_positions: frozenset[Vec3] = frozenset()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    placement_constraints: PlacementConstraints | None = None

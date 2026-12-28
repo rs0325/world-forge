@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
+from pathlib import Path
 from typing import Any
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry
@@ -23,6 +24,7 @@ from worldforge.ir.composition import (
     compile_building_masses_and_chimneys,
     recommended_roof_overhang,
 )
+from worldforge.ir.constraints import PlacementConstraints, load_placement_constraints
 from worldforge.ir.decoration import (
     COMPOUND_PROMOTION_DENSITY,
     ResolvedBuildingDecoration,
@@ -75,10 +77,10 @@ from worldforge.ir.shaders import (
 )
 from worldforge.ir.symmetry_ops import is_derived_source_id, parent_source_id
 from worldforge.ir.weather import apply_weather
-from worldforge.ir.constraints import PlacementConstraints
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
+from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 from worldforge.storage.volume import BlockVolume, CellAttributes
 
 
@@ -696,10 +698,27 @@ def compile_authoring_ir(
     target_stage: str | None = None,
     catalog: Mapping[str, Any] | None = None,
     existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
-    constraints: PlacementConstraints | None = None,
+    constraints: PlacementConstraints | Mapping[str, object] | None = None,
+    constraints_path: Path | str | None = None,
+    project_root: Path | str | None = None,
+    discover_constraints: bool = True,
 ) -> CompileResult:
-    """Authoring IR または正規化 IR をコンパイルし、不変 sourceId 付き BlockVolume 等を返す。"""
+    """IR をコンパイルし、配置制約と対象バージョンを結果に記録する。
+
+    解決済みの constraints が未指定の場合はプロジェクトルート（既定は作業ディレクトリ）から
+    TOML を検出する。constraints_path はその設定に対する明示上書き。
+    """
     from worldforge.verify.traversal import first_traversal_entry, story_targets
+
+    if constraints is not None and constraints_path is not None:
+        raise WorldForgeError("constraints と constraints_path は同時に指定できません")
+    root = Path(project_root) if project_root is not None else Path.cwd()
+    if isinstance(constraints, Mapping):
+        constraints = load_placement_constraints(root, constraints)
+    elif constraints is None and (
+        constraints_path is not None or (discover_constraints and (root / "worldforge.constraints.toml").exists())
+    ):
+        constraints = load_placement_constraints(root, constraints_path)
 
     if physical_shapes is None:
         physical_shapes = get_default_physical_shape_registry()
@@ -984,7 +1003,21 @@ def compile_authoring_ir(
         structural_source_ids=structural_source_ids,
         traversal_targets=traversal_targets,
         locked_stair_positions=final_locked_stairs,
+        metadata={
+            "constraints": placement_constraints_metadata(constraints or PlacementConstraints()),
+            "minecraftVersion": DEFAULT_MINECRAFT_VERSION,
+        },
+        placement_constraints=constraints,
     )
+
+
+def placement_constraints_metadata(constraints: PlacementConstraints) -> dict[str, bool | list[str]]:
+    """配置制約を TOML と同じキーの JSON 互換形式で返す。"""
+    result = {}
+    for field in fields(constraints):
+        value = getattr(constraints, field.name)
+        result[field.name] = sorted(value) if isinstance(value, frozenset) else value
+    return result
 
 
 def _apply_part_patch(
