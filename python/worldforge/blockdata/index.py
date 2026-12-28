@@ -20,6 +20,7 @@ from worldforge.blockdata.classification import (
     _extract_semantic_sub_material,
     copper_oxidation_chain,
     extract_semantic_attributes,
+    placement_metadata,
 )
 from worldforge.blockdata.colors import hex_to_oklab
 from worldforge.blockdata.generator import build_representative_blockdata_v3
@@ -254,6 +255,8 @@ class BlockRecordV3:
     face_visuals: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    survival_meta: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
+    dynamic_degradation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
 
 _FUNCTIONAL_BLOCKS = frozenset({
@@ -684,12 +687,23 @@ class BlockIndex:
         physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
         *,
         is_representative: bool = False,
+        block_tags: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         self.version = version
         self.is_representative = bool(is_representative)
         ordered = tuple(sorted(records, key=lambda r: r.block_id))
         self._records = ordered
         self._by_id: dict[str, BlockRecordV3] = {r.block_id: r for r in ordered}
+        self._block_tags = {
+            tag: frozenset(members) for tag, members in (block_tags or {}).items()
+        }
+        tags_by_block: dict[str, set[str]] = {}
+        for tag, members in self._block_tags.items():
+            for block_id in members:
+                tags_by_block.setdefault(block_id, set()).add(tag)
+        self._tags_by_block = {
+            block_id: frozenset(tags) for block_id, tags in tags_by_block.items()
+        }
         self._physical_shapes: dict[str, BlockPhysicalShape] = (
             dict(physical_shapes) if physical_shapes is not None else {}
         )
@@ -750,9 +764,11 @@ class BlockIndex:
         """BlockData v3 辞書から ``BlockIndex`` を構築する。"""
         version = str(data.get("minecraftVersion", DEFAULT_MINECRAFT_VERSION))
         families = data.get("families", {})
+        blocks = data["blocks"]
         records: list[BlockRecordV3] = []
 
-        for block_id, raw in data["blocks"].items():
+        for block_id, raw in blocks.items():
+            placement = raw if "survivalMeta" in raw else placement_metadata(block_id, blocks)
             oklab_map, alpha_map, translucent = _resolve_face_oklab(raw.get("faces"))
             pf = raw.get("physicsFlags", {})
             sr = raw.get("survivalRule", {})
@@ -775,7 +791,7 @@ class BlockIndex:
                 and not bool(pf.get("replaceable", False))
                 and "TECHNICAL_INVISIBLE" not in tags
             )
-            ox_raw = raw.get("oxidation")
+            ox_raw = raw.get("oxidation", placement.get("oxidation"))
             ox_chain = (
                 tuple(str(x) for x in ox_raw["waxedChain"])
                 if isinstance(ox_raw, Mapping) and len(ox_raw.get("waxedChain", ())) == 4
@@ -915,6 +931,8 @@ class BlockIndex:
                         visual_raw.get("minecraftVersion", version)
                     ),
                     face_visuals=MappingProxyType(frozen_face_visuals),
+                    survival_meta=MappingProxyType(dict(placement["survivalMeta"])),
+                    dynamic_degradation=MappingProxyType(dict(placement.get("dynamicDegradation", {}))),
                 )
             )
 
@@ -927,6 +945,7 @@ class BlockIndex:
             records=records,
             physical_shapes=physical_shapes,
             is_representative=is_representative,
+            block_tags=data.get("blockTags"),
         )
 
     def __len__(self) -> int:
@@ -937,6 +956,15 @@ class BlockIndex:
 
     def get(self, block_id: str) -> BlockRecordV3 | None:
         return self._by_id.get(block_id)
+
+    def expand_block_tag(self, tag: str) -> frozenset[str]:
+        """公式タグを展開する。先頭の # は省略でき、未知のタグは空集合を返す。"""
+        tag = tag.removeprefix("#")
+        return self._block_tags.get(tag if ":" in tag else f"minecraft:{tag}", frozenset())
+
+    def block_tags_for(self, block_id: str) -> frozenset[str]:
+        """ブロック ID が所属する公式タグ名を # なしで返す。"""
+        return self._tags_by_block.get(block_id, frozenset())
 
     def visual_shape(self, state: BlockState | str) -> BlockVisualShape:
         return visual_shape_for_state(state, version=self.version)

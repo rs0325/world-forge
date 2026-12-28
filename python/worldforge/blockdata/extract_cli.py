@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from worldforge.blockdata.classification import classify_blocks
+from worldforge.blockdata.classification import classify_blocks, read_block_tags
 from worldforge.blockdata.colors import (
     extract_faces_and_visual_features_from_client_jar,
     extract_models_from_client_jar,
@@ -154,7 +154,8 @@ def extract_version_blockdata_bundle(
         data_version = extraction.data_version
 
     # 3. BlockData v3 属性・6 面 OKLab 色・9 視覚属性を構築・検証
-    families = classify_blocks(blocks, resolved_server_jar, minecraft_version=version)
+    block_tags = read_block_tags(resolved_server_jar)
+    families = classify_blocks(blocks, minecraft_version=version, block_tags=block_tags)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():
         blocks[block_id].update(sc)
@@ -195,6 +196,7 @@ def extract_version_blockdata_bundle(
         "minecraftVersion": version,
         "dataVersion": data_version,
         "blocks": blocks,
+        "blockTags": {tag: sorted(members) for tag, members in sorted(block_tags.items())},
         "families": families,
         "physicalShapes": {},
     }

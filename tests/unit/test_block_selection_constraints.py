@@ -31,6 +31,7 @@ from worldforge.blockdata import (
     representative_block_index,
     validate_blockdata_v3,
 )
+from worldforge.blockdata.classification import read_block_tags
 import worldforge.ir  # noqa: F401  # verify -> ir 循環初期化回避
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -59,7 +60,8 @@ def _load_real_mc26_blockdata_and_index() -> tuple[dict[str, Any], BlockIndex] |
         return None
     client_jar, server_jar, blocks_json = paths
     blocks = convert_blocks(blocks_json)
-    families = classify_blocks(blocks, server_jar=server_jar)
+    block_tags = read_block_tags(server_jar)
+    families = classify_blocks(blocks, block_tags=block_tags)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():
         blocks[block_id].update(sc)
@@ -72,6 +74,7 @@ def _load_real_mc26_blockdata_and_index() -> tuple[dict[str, Any], BlockIndex] |
         "minecraftVersion": "26.4.1",
         "dataVersion": 5141,
         "blocks": blocks,
+        "blockTags": {tag: sorted(members) for tag, members in block_tags.items()},
         "families": families,
         "physicalShapes": {},
     }

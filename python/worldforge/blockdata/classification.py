@@ -168,6 +168,17 @@ _COPPER_UNWAXED_CHAINS: tuple[tuple[str, str, str, str], ...] = (
     ("copper_bulb", "exposed_copper_bulb", "weathered_copper_bulb", "oxidized_copper_bulb"),
     ("copper_door", "exposed_copper_door", "weathered_copper_door", "oxidized_copper_door"),
     ("copper_trapdoor", "exposed_copper_trapdoor", "weathered_copper_trapdoor", "oxidized_copper_trapdoor"),
+    ("copper_bars", "exposed_copper_bars", "weathered_copper_bars", "oxidized_copper_bars"),
+    ("copper_chain", "exposed_copper_chain", "weathered_copper_chain", "oxidized_copper_chain"),
+    ("copper_chest", "exposed_copper_chest", "weathered_copper_chest", "oxidized_copper_chest"),
+    (
+        "copper_golem_statue",
+        "exposed_copper_golem_statue",
+        "weathered_copper_golem_statue",
+        "oxidized_copper_golem_statue",
+    ),
+    ("copper_lantern", "exposed_copper_lantern", "weathered_copper_lantern", "oxidized_copper_lantern"),
+    ("lightning_rod", "exposed_lightning_rod", "weathered_lightning_rod", "oxidized_lightning_rod"),
 )
 
 _COPPER_PATH_INDEX: dict[str, tuple[tuple[str, str, str, str], int, bool]] = {}
@@ -211,14 +222,93 @@ def copper_oxidation_stage(block_id: str) -> tuple[str, bool] | None:
     return COPPER_OXIDATION_STAGES[stage_idx], is_waxed
 
 
+_UNCONSTRUCTIBLE = frozenset({
+    "air", "cave_air", "void_air", "barrier", "bedrock", "budding_amethyst",
+    "command_block", "chain_command_block", "repeating_command_block", "end_gateway",
+    "end_portal", "end_portal_frame", "jigsaw", "light", "petrified_oak_slab", "player_head",
+    "player_wall_head", "reinforced_deepslate",
+    "spawner", "trial_spawner", "vault", "suspicious_gravel", "suspicious_sand",
+    "test_block", "test_instance_block",
+})
+
+# 26.4.1 のアイテムレジストリと、設置・成長・状態操作で別 ID になるブロックを照合した。
+_INDIRECT_PLACEMENT = frozenset({
+    "attached_melon_stem", "attached_pumpkin_stem", "bamboo_sapling", "beetroots",
+    "big_dripleaf_stem", "bubble_column", "carrots", "cave_vines", "cave_vines_plant",
+    "chorus_plant", "cocoa", "dirt_path", "farmland", "fire", "frogspawn", "frosted_ice",
+    "kelp_plant", "lava", "lava_cauldron", "melon_stem", "moving_piston",
+    "nether_portal", "piston_head", "pitcher_crop", "potatoes", "powder_snow",
+    "powder_snow_cauldron", "pumpkin_stem", "redstone_wire", "soul_fire",
+    "sweet_berry_bush", "tall_seagrass", "torchflower_crop", "tripwire",
+    "twisting_vines_plant", "water", "water_cauldron", "weeping_vines_plant", "wheat",
+})
+
+
+def survival_metadata(block_id: str) -> dict[str, bool]:
+    """ブロックのアイテム入手可否と、現地で作る手段を含む建築可否を返す。"""
+    path = block_id.removeprefix("minecraft:")
+    constructible = path not in _UNCONSTRUCTIBLE and not path.startswith(("infested_", "structure_"))
+    indirect = path in _INDIRECT_PLACEMENT or path.startswith("potted_") or path.endswith(
+        ("_wall_sign", "_wall_hanging_sign", "_wall_banner", "_wall_head", "_wall_skull",
+         "wall_torch", "_coral_wall_fan", "candle_cake")
+    )
+    return {"obtainable": constructible and not indirect, "constructible": constructible}
+
+
+def placement_metadata(block_id: str, blocks: Mapping[str, Any]) -> dict[str, Any]:
+    """配置制約用の属性を既存の見た目分類と独立して生成する。"""
+    metadata: dict[str, Any] = {"survivalMeta": survival_metadata(block_id)}
+    if not block_id.startswith("minecraft:"):
+        return metadata
+
+    path = block_id.removeprefix("minecraft:")
+    copper = _COPPER_PATH_INDEX.get(path)
+    if copper is not None:
+        chain, stage, waxed = copper
+        degrading = f"minecraft:{chain[stage]}"
+        stable = f"minecraft:waxed_{chain[stage]}"
+        metadata["oxidation"] = {
+            "stage": COPPER_OXIDATION_STAGES[stage],
+            "waxed": waxed,
+            "waxedChain": [f"minecraft:waxed_{name}" for name in chain],
+        }
+        if stable in blocks and degrading in blocks:
+            dynamic = {
+                "kind": "copper_oxidation", "stableBlock": stable, "degradingBlock": degrading,
+            }
+            if not waxed and stage + 1 < len(chain):
+                next_id = f"minecraft:{chain[stage + 1]}"
+                if next_id in blocks:
+                    dynamic["nextBlock"] = next_id
+            metadata["dynamicDegradation"] = dynamic
+    elif path.endswith(("_coral", "_coral_block", "_coral_fan", "_coral_wall_fan")):
+        live = f"minecraft:{path.removeprefix('dead_')}"
+        dead = f"minecraft:dead_{path.removeprefix('dead_')}"
+        if live in blocks and dead in blocks:
+            metadata["dynamicDegradation"] = {
+                "kind": "coral_dry", "stableBlock": dead, "degradingBlock": live,
+            }
+    elif path.endswith("_leaves"):
+        metadata["dynamicDegradation"] = {
+            "kind": "leaf_decay", "stableBlock": block_id, "degradingBlock": block_id,
+            "stateProperty": "persistent", "stableValue": "true", "degradingValue": "false",
+        }
+    elif path in {"ice", "frosted_ice"}:
+        metadata["dynamicDegradation"] = {"kind": "ice_melt", "degradingBlock": block_id}
+    return metadata
+
+
 def classify_blocks(
     blocks: dict[str, dict[str, Any]],
     server_jar: Path | None = None,
     *,
     minecraft_version: str = DEFAULT_MINECRAFT_VERSION,
+    block_tags: Mapping[str, set[str]] | None = None,
 ) -> dict[str, dict[str, str]]:
     """ブロック辞書へ材質・形状・ファミリー・風化・銅酸化連鎖を付与しファミリー辞書を返す。"""
-    tags = _read_block_tags(server_jar) if server_jar is not None else {}
+    tags = block_tags if block_tags is not None else (
+        read_block_tags(server_jar) if server_jar is not None else {}
+    )
     tagged: dict[str, set[str]] = defaultdict(set)
     for tag, block_ids in tags.items():
         for block_id in block_ids:
@@ -255,15 +345,7 @@ def classify_blocks(
         if weathering:
             block["weathering"] = weathering
 
-        ox_chain = copper_oxidation_chain(block_id, waxed=True)
-        if ox_chain is not None:
-            stage_info = copper_oxidation_stage(block_id)
-            assert stage_info is not None
-            block["oxidation"] = {
-                "stage": stage_info[0],
-                "waxed": stage_info[1],
-                "waxedChain": list(ox_chain),
-            }
+        block.update(placement_metadata(block_id, blocks))
 
     for family_id, family in families.items():
         full_id = family_bases[family_id]
@@ -1070,7 +1152,8 @@ def _weathering(path: str, blocks: Mapping[str, Any]) -> dict[str, str]:
     return result
 
 
-def _read_block_tags(server_jar: Path) -> dict[str, set[str]]:
+def read_block_tags(server_jar: Path) -> dict[str, set[str]]:
+    """公式 server JAR のブロックタグを読み、参照先タグをブロック ID に展開する。"""
     raw_tags: dict[str, list[Any]] = {}
     entries = read_server_entries(server_jar, "data/minecraft/tags/block/")
     for name, content in entries.items():

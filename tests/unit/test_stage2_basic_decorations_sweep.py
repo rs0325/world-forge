@@ -604,8 +604,8 @@ def test_sweep_profile_sweep_line_rect_frame_and_column_loop() -> None:
                             exp_state.get("facing"),
                             exp_state.get("shape"),
                         ), f"外角マイター不一致 host={host} mirror={mirrored} corner={(cu, cw)}: {actual} != {exp_state}"
-                        # 隣接辺階段から AutoStateLinker._compute_stair_shape が算出する幾何形状とも一致すること
-                        computed_shape = linker._compute_stair_shape(cpos, actual, vol_col.get)
+                        # 隣接辺階段から AutoStateLinker.stair_shape が算出する幾何形状とも一致すること
+                        computed_shape = linker.stair_shape(cpos, actual, vol_col.get)
                         assert computed_shape == actual.get("shape"), (
                             f"外角マイター幾何整合不一致 host={host} mirror={mirrored}: {computed_shape} != {actual.get('shape')}"
                         )
@@ -665,7 +665,7 @@ def test_column_loop_inner_miter_all_four_corners_exact(host: str, mirrored: boo
             exp_state.get("facing"),
             exp_state.get("shape"),
         ), f"内角マイター不一致 host={host} mirror={mirrored} corner={(cu, cw)}: {actual} != {exp_state}"
-        computed_shape = linker._compute_stair_shape(cpos, actual, vol.get)
+        computed_shape = linker.stair_shape(cpos, actual, vol.get)
         assert computed_shape == actual.get("shape"), (
             f"内角マイター幾何整合不一致 host={host} mirror={mirrored}: {computed_shape} != {actual.get('shape')}"
         )

@@ -7,6 +7,7 @@ Minecraft 版ごとの BlockData v3（分類・サイドカー・6面/半透明O
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from worldforge.blockdata.classification import (
     SEMANTIC_USAGES,
     SHAPES,
     classify_blocks,
+    read_block_tags,
 )
 from worldforge.blockdata.colors import (
     extract_faces_and_visual_features_from_client_jar,
@@ -46,6 +48,7 @@ from worldforge.model.errors import WorldForgeError
 from worldforge.storage._export_utils import DEFAULT_DATA_VERSION, DEFAULT_MINECRAFT_VERSION
 
 BLOCKDATA_V3_SCHEMA_VERSION = "worldforge.blockdata.v3"
+_RESOURCE_LOCATION = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+")
 
 
 def run_data_generator(server_jar: Path, output_dir: Path, java: str = "java") -> Path:
@@ -87,7 +90,8 @@ def build_blockdata_v3(
         blocks_json = run_data_generator(server_jar, Path(tmp), java=str(java_exe))
         blocks = convert_blocks(blocks_json)
 
-    families = classify_blocks(blocks, server_jar, minecraft_version=version)
+    block_tags = read_block_tags(server_jar)
+    families = classify_blocks(blocks, minecraft_version=version, block_tags=block_tags)
     sidecars = build_sidecar({"blocks": blocks})
     for block_id, sc in sidecars.items():
         blocks[block_id].update(sc)
@@ -125,6 +129,7 @@ def build_blockdata_v3(
         "minecraftVersion": version,
         "dataVersion": data_version,
         "blocks": blocks,
+        "blockTags": {tag: sorted(members) for tag, members in sorted(block_tags.items())},
         "families": families,
         "physicalShapes": {key: shape.to_dict() for key, shape in sorted(physical_shapes.items())},
     }
@@ -307,6 +312,7 @@ def build_representative_blockdata_v3(
         "minecraftVersion": version,
         "dataVersion": data_version,
         "blocks": blocks,
+        "blockTags": {},
         "families": families,
         "physicalShapes": {key: shape.to_dict() for key, shape in sorted(physical_shapes.items())},
     }
@@ -330,6 +336,20 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
     if not isinstance(blocks, Mapping) or not blocks:
         raise WorldForgeError("blocks は空でないオブジェクトである必要があります")
 
+    block_tags = data.get("blockTags")
+    if not isinstance(block_tags, Mapping):
+        raise WorldForgeError("blockTags はオブジェクトである必要があります")
+    for tag, members in block_tags.items():
+        if (
+            not isinstance(tag, str) or not _RESOURCE_LOCATION.fullmatch(tag) or not isinstance(members, list)
+            or any(
+                not isinstance(member, str) or not _RESOURCE_LOCATION.fullmatch(member) or member not in blocks
+                for member in members
+            )
+            or len(set(members)) != len(members)
+        ):
+            raise WorldForgeError(f"blockTags のタグまたは所属ブロックが不正です: {tag!r}")
+
     valid_materials = set(MATERIALS)
     valid_shapes = set(SHAPES)
     valid_faces = set(FACE_ORDER)
@@ -349,6 +369,18 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
             raise WorldForgeError(f"{block_id}: physicsFlags がありません")
         if not isinstance(entry.get("survivalRule"), Mapping):
             raise WorldForgeError(f"{block_id}: survivalRule がありません")
+
+        survival = entry.get("survivalMeta")
+        if (
+            not isinstance(survival, Mapping)
+            or survival.keys() != {"obtainable", "constructible"}
+            or any(type(value) is not bool for value in survival.values())
+            or survival["obtainable"] and not survival["constructible"]
+        ):
+            raise WorldForgeError(f"{block_id}: survivalMeta が不正です")
+
+        if "dynamicDegradation" in entry:
+            _validate_dynamic_degradation(block_id, entry["dynamicDegradation"], blocks)
 
         faces = entry.get("faces")
         if faces is not None:
@@ -395,6 +427,33 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
         sturdy = shape_raw.get("sturdyFaces")
         if not isinstance(sturdy, list) or len(sturdy) != 6:
             raise WorldForgeError(f"{state_key}: sturdyFaces は長さ 6 である必要があります")
+
+
+def _validate_dynamic_degradation(block_id: str, degradation: Any, blocks: Mapping[str, Any]) -> None:
+    reference_keys = {"degradingBlock", "stableBlock", "nextBlock"}
+    leaf_values = {"stateProperty": "persistent", "stableValue": "true", "degradingValue": "false"}
+    if not isinstance(degradation, Mapping):
+        raise WorldForgeError(f"{block_id}: dynamicDegradation はオブジェクトである必要があります")
+
+    kind = degradation.get("kind")
+    required = {"kind", "degradingBlock"}
+    if kind in ("copper_oxidation", "coral_dry", "leaf_decay"):
+        required.add("stableBlock")
+    if kind == "leaf_decay":
+        required.update(leaf_values)
+    if (
+        kind not in ("copper_oxidation", "coral_dry", "leaf_decay", "ice_melt")
+        or not required <= degradation.keys() <= reference_keys | leaf_values.keys() | {"kind"}
+        or any(
+            not isinstance(degradation[key], str)
+            or not _RESOURCE_LOCATION.fullmatch(degradation[key])
+            or degradation[key] not in blocks
+            for key in reference_keys & degradation.keys()
+        )
+        or any(key in degradation and degradation[key] != value for key, value in leaf_values.items())
+        or block_id not in (degradation.get("stableBlock"), degradation.get("degradingBlock"))
+    ):
+        raise WorldForgeError(f"{block_id}: dynamicDegradation が不正です")
 
 
 def _validate_semantic_attributes(block_id: str, attrs: Any) -> None:

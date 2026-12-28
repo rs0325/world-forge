@@ -260,7 +260,7 @@ class AutoStateLinker:
                     if in_core(pos):
                         locked_skipped.add(pos)
                     continue
-                shape = self._compute_stair_shape(pos, cur, get0)
+                shape = self.stair_shape(pos, cur, get0)
                 new_state = cur.with_property("shape", shape)
                 if new_state != cur:
                     stage1[pos] = new_state
@@ -379,12 +379,13 @@ class AutoStateLinker:
             or (neighbor.get("half") or "bottom") != my_half
         )
 
-    def _compute_stair_shape(
+    def stair_shape(
         self,
         pos: Vec3,
         state: BlockState,
         get_block: Callable[[Vec3], BlockState | None],
     ) -> str:
+        """近傍の階段との接続から、指定位置の階段に成立する形状を返す。"""
         facing = state.get("facing") or "north"
         half = state.get("half") or "bottom"
         if facing not in _CW:

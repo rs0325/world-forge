@@ -215,10 +215,18 @@ def test_face_attributes_schema_and_validator_oneof_formats() -> None:
     # 同梱 26.4.1 blockdata_v3.json.gz のスキーマ・サイズ確認
     bundle_gz = package_blockdata_dir("26.4.1") / "blockdata_v3.json.gz"
     assert bundle_gz.is_file()
-    assert bundle_gz.stat().st_size < 330_000  # 増分 ~+14 KiB 前後に抑制
+    # 現行の約 350 KB に対し、メタデータの圧縮差や小規模な追加を含めて 400 KB を上限とする。
+    assert bundle_gz.stat().st_size <= 400_000
     with gzip.open(bundle_gz, "rt", encoding="utf-8") as fh:
         full_data = json.load(fh)
     validate_blockdata_v3(full_data)
+    # 配置制約のメタデータを除いた従来フィールドに、視覚属性の容量上限を適用する。
+    full_data.pop("blockTags")
+    for entry in full_data["blocks"].values():
+        entry.pop("survivalMeta")
+        entry.pop("dynamicDegradation", None)
+    raw = json.dumps(full_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(gzip.compress(raw, mtime=0)) < 330_000
 
 
 def test_representative_index_and_custom_partial_attributes_backward_compat() -> None:

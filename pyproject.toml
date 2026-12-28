@@ -44,6 +44,7 @@ artifacts = [
 
 [tool.hatch.build.targets.wheel.force-include]
 "data/parts" = "worldforge/ir/data/parts"
+"data/config" = "worldforge/ir/data/config"
 "data/schemas/authoring_ir.schema.json" = "worldforge/ir/data/authoring_ir.schema.json"
 
 [tool.pytest.ini_options]
