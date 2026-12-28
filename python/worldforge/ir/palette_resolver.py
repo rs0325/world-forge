@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -50,6 +50,7 @@ from worldforge.ir.orientation import (
     OrientationContext,
     evaluate_axis_orientation,
 )
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.shaders import (
     CopperOxidationRule,
     MaterialLayerRule,
@@ -2329,17 +2330,65 @@ class MaterialPaletteResolver:
         index: BlockIndex | None = None,
         *,
         min_mixing_score: float = DEFAULT_MIN_MIXING_SCORE,
+        constraints: PlacementConstraints | None = None,
     ) -> None:
         self._index = default_block_index() if index is None else index
         self._min_mixing_score = float(min_mixing_score)
+        self._constraints = constraints
+
+    def _allows(self, block_id: str) -> bool:
+        if self._constraints is None:
+            return True
+        state = BlockState(block_id)
+        neighbors = None
+        rec = self._index.get(block_id)
+        if rec is not None and rec.shape == "door" and self._constraints.respect_physics:
+            # 扉ロールは下半分の床支持と上半分を伴って配置される。
+            neighbors = {"down": BlockState("minecraft:stone"), "up": state.with_property("half", "upper")}
+        return self._constraints.allows_candidate(state, self._index, neighbors=neighbors)
+
+    def _select(self, query: BlockSelectionQuery) -> tuple[ScoredBlockCandidate, ...]:
+        if self._constraints is None:
+            return self._index.select(query)
+        soft = replace(query.soft, prefer_waxed=not self._constraints.use_degrading_blocks)
+        return self._index.select(replace(query, soft=soft), allowed=self._allows)
+
+    def _explicit(self, spec: str, role: str, source_id: str) -> BlockState:
+        state = BlockState.parse(spec)
+        if self._constraints is None:
+            return state
+        try:
+            return self._constraints.resolve_explicit(state, self._index)
+        except WorldForgeError as exc:
+            raise PaletteResolutionError(f"{source_id} の {role} に指定された {state} を配置できません。{exc}") from exc
+
+    def _family_variant(self, block_id: str, shape: str) -> str | None:
+        record = self._index.get(block_id)
+        variant = (record.family_variants.get(shape) if record else None) or derive_shape_variant_id(
+            block_id, shape, block_index=self._index,
+        )
+        if variant is not None and self._constraints is not None:
+            variant = self._constraints.copper_variant(BlockState(variant), self._index).id
+        return variant if variant is not None and self._allows(variant) else None
 
     @property
     def index(self) -> BlockIndex:
         return self._index
 
-    def resolve(self, intent: PaletteIntent | Mapping[str, Any]) -> ResolvedPalette:
+    def resolve(
+        self, intent: PaletteIntent | Mapping[str, Any], *, source_id: str = "palette",
+    ) -> ResolvedPalette:
         """``PaletteIntent`` から主材質・変化材質・装飾材質・論理ロールを一括最適化する。"""
         parsed = intent if isinstance(intent, PaletteIntent) else PaletteIntent.from_dict(intent)
+        if self._constraints is not None:
+            slots = {}
+            for role in ("wall", "roof", "foundation", "floor", "decor"):
+                slot = getattr(parsed, role)
+                if slot.fixed_block is not None:
+                    slots[role] = replace(
+                        slot, fixed_block=self._explicit(slot.fixed_block, role, source_id).to_string(),
+                    )
+            parsed = replace(parsed, **slots)
         theme = _normalize_theme(parsed.theme)
 
         wall = self._resolve_surface_slot("wall", parsed.wall, theme, parsed, default_req_shapes=())
@@ -2409,9 +2458,7 @@ class MaterialPaletteResolver:
             return required_shapes
         missing: list[str] = []
         for shp in required_shapes:
-            if shp in rec.family_variants:
-                continue
-            if derive_shape_variant_id(block_id, shp, block_index=self._index) is None:
+            if self._family_variant(block_id, shp) is None:
                 missing.append(shp)
         return tuple(missing)
 
@@ -2474,7 +2521,7 @@ class MaterialPaletteResolver:
             soft_kwargs["degradation"] = "clean"
         _apply_color_arg(soft_kwargs, slot_intent)
 
-        candidates = self._index.select(
+        candidates = self._select(
             BlockSelectionQuery(
                 hard=HardConstraints(
                     shapes=("full",),
@@ -2523,10 +2570,13 @@ class MaterialPaletteResolver:
         primary_rec = self._index.get(primary)
         assert primary_rec is not None
 
-        family_variants: dict[str, str] = dict(primary_rec.family_variants)
+        family_variants: dict[str, str] = {
+            shape: variant for shape in primary_rec.family_variants
+            if (variant := self._family_variant(primary, shape)) is not None
+        }
         for shp in ("stairs", "slab", "wall", "fence", "door", "trapdoor"):
             if shp not in family_variants:
-                derived = derive_shape_variant_id(primary, shp, block_index=self._index)
+                derived = self._family_variant(primary, shp)
                 if derived is not None:
                     family_variants[shp] = derived
 
@@ -2615,8 +2665,13 @@ class MaterialPaletteResolver:
 
         # 銅系は 4 段階酸化連鎖の全ペア混合適性を検証し、不適合時は単一主材質へフォールバックする
         if primary_rec.oxidation_waxed_chain is not None:
+            chain = primary_rec.oxidation_waxed_chain
+            if self._constraints is not None:
+                chain = tuple(
+                    self._constraints.copper_variant(BlockState(bid), self._index).id for bid in chain
+                )
             ox_report = validate_layer_group_mixing(
-                primary_rec.oxidation_waxed_chain,
+                chain,
                 self._index,
                 min_score=eff_min_score,
                 tolerance=eff_tolerance,
@@ -2624,7 +2679,7 @@ class MaterialPaletteResolver:
                 usage=slot,
                 face=slot_face,
             )
-            if ox_report.compatible:
+            if ox_report.compatible and all(self._allows(bid) for bid in chain):
                 return ResolvedSlot(
                     slot=slot,
                     primary=primary,
@@ -2674,7 +2729,7 @@ class MaterialPaletteResolver:
             else primary_rec.face_oklab.get(slot_face)
         )
         var_candidates: list[ScoredBlockCandidate] = list(
-            self._index.select(
+            self._select(
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
@@ -2697,7 +2752,7 @@ class MaterialPaletteResolver:
         )
         # 加工度ハードゲート廃止に伴い、同材質・近接色の異加工度候補も候補プールへ収集する
         var_candidates.extend(
-            self._index.select(
+            self._select(
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
@@ -2723,7 +2778,7 @@ class MaterialPaletteResolver:
         )
         if primary_rec.sub_material == "quartz":
             var_candidates.extend(
-                self._index.select(
+                self._select(
                     BlockSelectionQuery(
                         hard=HardConstraints(
                             shapes=("full",),
@@ -2745,7 +2800,7 @@ class MaterialPaletteResolver:
         if intent.weathering > 0.0:
             for deg_kind in ("cracked", "mossy"):
                 var_candidates.extend(
-                    self._index.select(
+                    self._select(
                         BlockSelectionQuery(
                             hard=HardConstraints(
                                 shapes=("full",),
@@ -2891,7 +2946,7 @@ class MaterialPaletteResolver:
         # 3. 湿潤層（damp_layers）: 全採用候補ペアワイズ混合適性を満たす苔/湿潤派生のみ採用
         selected_damp: list[str] = []
         if intent.weathering > 0.0 and slot in ("wall", "foundation"):
-            damp_candidates = self._index.select(
+            damp_candidates = self._select(
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
@@ -3037,7 +3092,7 @@ class MaterialPaletteResolver:
             if decor_intent.required_family_shapes is None
             else decor_intent.required_family_shapes
         )
-        trim_pool = self._index.select(
+        trim_pool = self._select(
             BlockSelectionQuery(
                 hard=HardConstraints(
                     shapes=("full",),
@@ -3107,7 +3162,10 @@ class MaterialPaletteResolver:
             return (total, dL, proc_adv, theme_score)
 
         if decor_intent.fixed_block is not None:
-            trim_id = normalize_block_id(decor_intent.fixed_block)
+            trim_id = (
+                normalize_block_id(decor_intent.fixed_block) if self._constraints is None
+                else BlockState.parse(decor_intent.fixed_block).id
+            )
             if self._index.get(trim_id) is None or is_block_excluded(
                 trim_id, block_index=self._index, allow_fantasy=intent.allow_fantasy
             ):
@@ -3151,16 +3209,8 @@ class MaterialPaletteResolver:
 
         trim_rec = self._index.get(trim_id)
         assert trim_rec is not None
-        trim_stairs = (
-            trim_rec.family_variants.get("stairs")
-            or derive_shape_variant_id(trim_id, "stairs", block_index=self._index)
-            or trim_id
-        )
-        trim_slab = (
-            trim_rec.family_variants.get("slab")
-            or derive_shape_variant_id(trim_id, "slab", block_index=self._index)
-            or trim_id
-        )
+        trim_stairs = self._family_variant(trim_id, "stairs") or trim_id
+        trim_slab = self._family_variant(trim_id, "slab") or trim_id
 
         # 柱・梁（log または構造性・加工度の高い軸材を優先）
         pillar_id = trim_id
@@ -3169,10 +3219,10 @@ class MaterialPaletteResolver:
             "rustic": "minecraft:oak_log",
             "japanese": "minecraft:spruce_log",
         }.get(theme)
-        if preferred_pillar and self._index.get(preferred_pillar) is not None:
+        if preferred_pillar and self._index.get(preferred_pillar) is not None and self._allows(preferred_pillar):
             pillar_id = preferred_pillar
         elif theme not in ("classical", "gothic", "desert", "red_sandstone", "industrial"):
-            pillar_candidates = self._index.select(
+            pillar_candidates = self._select(
                 BlockSelectionQuery(
                     hard=HardConstraints(
                         shapes=("full",),
@@ -3201,7 +3251,7 @@ class MaterialPaletteResolver:
         beam_id = pillar_id
 
         # 扉（shape="door" から明度対比とテーマ適合で選出）
-        door_candidates = self._index.select(
+        door_candidates = self._select(
             BlockSelectionQuery(
                 hard=HardConstraints(
                     shapes=("door",),
@@ -3219,11 +3269,13 @@ class MaterialPaletteResolver:
             ]
             scored_doors.sort(key=lambda item: (-item[0], item[1]))
             door_id = scored_doors[0][1]
-        else:
+        elif self._constraints is None:
             door_id = "minecraft:oak_door"
+        else:
+            raise PaletteResolutionError("部位 'door' で配置制約を満たす扉が見つかりません")
 
         # 小面積アクセント（高彩度・高対比・高加工度を許容）
-        accent_pool = self._index.select(
+        accent_pool = self._select(
             BlockSelectionQuery(
                 hard=HardConstraints(
                     shapes=("full",), required_provided_support=_FULL_CUBE_SUPPORT, allow_fantasy=intent.allow_fantasy
@@ -3266,6 +3318,10 @@ def resolve_material_palette(
     *,
     index: BlockIndex | None = None,
     min_mixing_score: float = DEFAULT_MIN_MIXING_SCORE,
+    constraints: PlacementConstraints | None = None,
+    source_id: str = "palette",
 ) -> ResolvedPalette:
     """1 呼び出しでマテリアルパレットを解決する公開エントリーポイント。"""
-    return MaterialPaletteResolver(index=index, min_mixing_score=min_mixing_score).resolve(intent)
+    return MaterialPaletteResolver(
+        index=index, min_mixing_score=min_mixing_score, constraints=constraints,
+    ).resolve(intent, source_id=source_id)

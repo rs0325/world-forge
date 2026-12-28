@@ -61,6 +61,7 @@ from worldforge.ir.shaders import (
     normalize_block_id,
 )
 from worldforge.ir.weather import apply_weather
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
@@ -450,13 +451,33 @@ def _collect_concave_pocket_xz(
     return frozenset(pockets)
 
 
+def _constrain_unit(
+    volume: BlockVolume,
+    pending: dict[Vec3, tuple[BlockState, str | None]],
+    constraints: PlacementConstraints,
+) -> bool:
+    """ユニットの仮配置に対して各候補を検証し、銅の錆止めをそろえる。"""
+    index = default_block_index()
+    proposed = {pos: constraints.copper_variant(state, index) for pos, (state, _) in pending.items()}
+    for pos, state in proposed.items():
+        neighbors = {
+            face: neighbor for face, delta in DIRECTIONS.items()
+            if (neighbor := proposed.get(pos + delta) or volume.get(pos + delta)) is not None
+        }
+        if not constraints.allows_candidate(state, index, neighbors=neighbors):
+            return False
+    pending.update((pos, (state, pending[pos][1])) for pos, state in proposed.items())
+    return True
+
+
 def _can_commit_unit(
     volume: BlockVolume,
-    pending: Mapping[Vec3, tuple[BlockState, str | None]],
+    pending: dict[Vec3, tuple[BlockState, str | None]],
     protected: Sequence[AABB],
     *,
     allow_overwrite: frozenset[Vec3] = frozenset(),
     forbidden_xz: frozenset[tuple[int, int]] = frozenset(),
+    constraints: PlacementConstraints | None = None,
 ) -> bool:
     """ユニット全セルが一括配置可能（空き・非クリアランス・非入隅・支持/生存則満足）か検証する。"""
     if not pending:
@@ -515,7 +536,7 @@ def _can_commit_unit(
         if not connected:
             return False
 
-    return True
+    return constraints is None or _constrain_unit(volume, pending, constraints)
 
 
 def _update_locked_stairs(
@@ -881,10 +902,11 @@ def _try_run_part_expander(
     *,
     forbidden_xz: frozenset[tuple[int, int]] = frozenset(),
     locked_stairs_out: set[Vec3] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> int:
     probe = _UnitProbeVolume(volume)
     expander(probe)
-    if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=forbidden_xz):
+    if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=forbidden_xz, constraints=constraints):
         return _commit_unit(
             volume,
             probe.pending,
@@ -902,6 +924,7 @@ def _apply_auto_plinth(
     protected: Sequence[AABB],
     forbidden_xz: frozenset[tuple[int, int]] = frozenset(),
     locked_stairs_out: set[Vec3] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> int:
     """基壇水切り帯（y = base_y, w = +1）を安全な外周位置に配置する。"""
     if building.plinth is not None:
@@ -923,7 +946,9 @@ def _apply_auto_plinth(
             probe = _UnitProbeVolume(volume)
             pos = frame.to_world(0, 0, 1)
             probe.set(pos, frame.transform_state(wt_slab), source_id=sid)
-            if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=forbidden_xz):
+            if _can_commit_unit(
+                volume, probe.pending, protected, forbidden_xz=forbidden_xz, constraints=constraints,
+            ):
                 added += _commit_unit(volume, probe.pending, sid, locked_stairs_out=locked_stairs_out)
         if len(faces) == 2:
             d0 = DIRECTIONS[faces[0]]
@@ -937,9 +962,9 @@ def _apply_auto_plinth(
                 and _is_empty_cell(volume, diag_pos)
                 and (not _is_empty_cell(volume, adj0) or not _is_empty_cell(volume, adj1))
             ):
-                volume.set(diag_pos, wt_slab if wt_slab.id.endswith("_slab") else foundation_st, source_id=sid)
-                _update_locked_stairs(locked_stairs_out, (diag_pos,))
-                added += 1
+                pending = {diag_pos: (wt_slab if wt_slab.id.endswith("_slab") else foundation_st, sid)}
+                if constraints is None or _constrain_unit(volume, pending, constraints):
+                    added += _commit_unit(volume, pending, sid, locked_stairs_out=locked_stairs_out)
     return added
 
 
@@ -949,6 +974,7 @@ def _apply_auto_ridge_finials(
     roles: Mapping[str, str],
     protected: Sequence[AABB],
     locked_stairs_out: set[Vec3] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> int:
     """切妻・入母屋の棟両端へ直下フルブロック支持を確認して鬼瓦/棟飾りを配置する。"""
     roof = building.roof
@@ -1003,7 +1029,7 @@ def _apply_auto_ridge_finials(
             p1 = Vec3(rx, top_y + 1, rz)
             p2 = Vec3(rx, top_y + 2, rz)
             pending = {p1: (post, sid), p2: (finial, sid)}
-            if _can_commit_unit(volume, pending, protected):
+            if _can_commit_unit(volume, pending, protected, constraints=constraints):
                 added += _commit_unit(volume, pending, sid, locked_stairs_out=locked_stairs_out)
         elif top_st.id.endswith("_slab") and top_st.get("type") == "bottom":
             # 棟キャップ (bottom slab) の直下がフルブロック (ridge_beam) なら、
@@ -1012,7 +1038,7 @@ def _apply_auto_ridge_finials(
             if _is_full_wall_support(volume.get(below_pos)):
                 p_top = Vec3(rx, top_y + 1, rz)
                 pending = {top_pos: (post, sid), p_top: (finial, sid)}
-                if _can_commit_unit(volume, pending, protected, allow_overwrite=frozenset({top_pos})):
+                if _can_commit_unit(volume, pending, protected, allow_overwrite=frozenset({top_pos}), constraints=constraints):
                     added += _commit_unit(volume, pending, sid, locked_stairs_out=locked_stairs_out)
     return added
 
@@ -1130,6 +1156,7 @@ def _apply_plain_wall_bay_allocations(
     concave_xz: frozenset[tuple[int, int]],
     palette_cache: _PaletteCache,
     locked_stairs_out: set[Vec3] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> tuple[int, dict[str, set[tuple[int, int]]]]:
     """Track A-3: 無地壁面のみを対象に bay_spacing 周期の対称ブラインドレリーフを自動割付する。
 
@@ -1225,7 +1252,8 @@ def _apply_plain_wall_bay_allocations(
                                     )
 
                         if not _can_commit_unit(
-                            volume, probe.pending, protected, forbidden_xz=concave_xz
+                            volume, probe.pending, protected, forbidden_xz=concave_xz,
+                            constraints=constraints,
                         ):
                             group_ok = False
                             break
@@ -1257,6 +1285,7 @@ def apply_building_decorations(
     clearances: Sequence[ClearanceReservation],
     *,
     locked_stairs_out: set[Vec3] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> int:
     """全開口・クリアランス確定後に、テーマプロファイルと密度に応じた自動装飾をユニット単位で適用する。"""
     if resolved.density <= 0.0 or not building.stories:
@@ -1287,6 +1316,7 @@ def apply_building_decorations(
             protected,
             concave_xz,
             locked_stairs_out=locked_stairs_out,
+            constraints=constraints,
         )
 
     # 2. 軒垂木（高密度帯 d >= 0.65 は複合軒を先に試行し、不成立区間のみ従来垂木へフォールバック）
@@ -1349,7 +1379,8 @@ def apply_building_decorations(
                         and _is_empty_cell(volume, pos)
                     }
                     if safe_pending and _can_commit_unit(
-                        volume, safe_pending, protected, forbidden_xz=concave_xz
+                        volume, safe_pending, protected, forbidden_xz=concave_xz,
+                        constraints=constraints,
                     ):
                         # 連続コーニス (y=beam_y 階段) と 周期持ち送り/垂木 (下段彫刻階段・垂木スラブ) を重複なく一括確定
                         cornice_line_pending = {
@@ -1393,7 +1424,7 @@ def apply_building_decorations(
                         probe.set(frame.to_world(0, 0, 2), frame.transform_state(rafter_slab), source_id=sid)
                 else:
                     probe.set(frame.to_world(0, 0, 1), frame.transform_state(rafter_slab), source_id=sid)
-                if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz):
+                if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz, constraints=constraints):
                     added += _commit_unit(
                         volume, probe.pending, sid, locked_stairs_out=locked_stairs_out
                     )
@@ -1422,6 +1453,7 @@ def apply_building_decorations(
                     lambda pr, p=part, fr=frame: _expand_backed_bargeboard(pr, p, fr, 0, 0, 0, (1, 1)),
                     forbidden_xz=concave_xz,
                     locked_stairs_out=locked_stairs_out,
+                    constraints=constraints,
                 )
 
     # 4. 棟飾り・鬼瓦
@@ -1430,7 +1462,8 @@ def apply_building_decorations(
             building, roof.roles, style=resolved.style, palette_cache=palette_cache
         )
         added += _apply_auto_ridge_finials(
-            volume, building, finial_roles, protected, locked_stairs_out=locked_stairs_out
+            volume, building, finial_roles, protected, locked_stairs_out=locked_stairs_out,
+            constraints=constraints,
         )
 
     # 5. 柱脚 (1 階角柱の足元、既存 joint.column_base 再利用)
@@ -1455,6 +1488,7 @@ def apply_building_decorations(
                     ),
                     forbidden_xz=concave_xz,
                     locked_stairs_out=locked_stairs_out,
+                    constraints=constraints,
                 )
 
     # 6. 柱頭（高密度帯 d >= 0.65 かつ階高 >= 4 は多段曲線柱頭へ自動昇格、不可時は既存柱頭へフォールバック）
@@ -1491,7 +1525,7 @@ def apply_building_decorations(
                         existing_clearances=clearances,
                         locked_stairs_out=unit_locked,
                     )
-                    if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz):
+                    if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz, constraints=constraints):
                         added += _commit_unit(
                             volume,
                             probe.pending,
@@ -1512,6 +1546,7 @@ def apply_building_decorations(
                         lambda pr, p=part, fr=frame: _expand_column_capital(pr, p, fr, 0, 0, 0, (1, 1)),
                         forbidden_xz=concave_xz,
                         locked_stairs_out=locked_stairs_out,
+                        constraints=constraints,
                     )
 
     # 7. 梁持ち送り (各階上端 v = wall_h - 1、既存 _expand_beam_corbel 再利用)
@@ -1541,6 +1576,7 @@ def apply_building_decorations(
                         lambda pr, p=part, fr=frame: _expand_beam_corbel(pr, p, fr, 0, 0, 0, (1, 1)),
                         forbidden_xz=concave_xz,
                         locked_stairs_out=locked_stairs_out,
+                        constraints=constraints,
                     )
 
     # 8. 胴差し帯 (中間階梁または 1 階腰壁帯、micro_ops.profile_sweep(path_kind="line") 統合)
@@ -1607,7 +1643,7 @@ def apply_building_decorations(
                                 lock_stairs=True,
                                 source_id=sid,
                             )
-                            if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz):
+                            if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz, constraints=constraints):
                                 added += _commit_unit(
                                     volume,
                                     probe.pending,
@@ -1647,6 +1683,7 @@ def apply_building_decorations(
                         ),
                         forbidden_xz=concave_xz,
                         locked_stairs_out=locked_stairs_out,
+                        constraints=constraints,
                     )
 
     # 9.5. Track A-3: 無地壁面のみへの対称・反復ベイ自動割付（永続 IR 非改変）
@@ -1660,6 +1697,7 @@ def apply_building_decorations(
         concave_xz,
         palette_cache,
         locked_stairs_out=locked_stairs_out,
+        constraints=constraints,
     )
     added += plain_bay_added
 
@@ -1699,6 +1737,7 @@ def apply_building_decorations(
                             ),
                             forbidden_xz=concave_xz,
                             locked_stairs_out=locked_stairs_out,
+                            constraints=constraints,
                         )
                         if placed > 0:
                             added += placed
@@ -1724,6 +1763,7 @@ def apply_building_decorations(
                         ),
                         forbidden_xz=concave_xz,
                         locked_stairs_out=locked_stairs_out,
+                        constraints=constraints,
                     )
 
     # 11. プランターボックス (1 階空き外壁の v=0、既存 prop.planter_box 再利用、無地壁面は反対側ワンポイント統合)
@@ -1777,6 +1817,7 @@ def apply_building_decorations(
                     ),
                     forbidden_xz=concave_xz,
                     locked_stairs_out=locked_stairs_out,
+                    constraints=constraints,
                 )
                 if placed > 0:
                     added += placed
@@ -1931,6 +1972,7 @@ def apply_building_decorations(
                             protected,
                             allow_overwrite=groove_cells,
                             forbidden_xz=concave_xz,
+                            constraints=constraints,
                         ):
                             added += _commit_unit(
                                 volume,
@@ -2002,6 +2044,7 @@ def apply_building_decorations(
                         protected,
                         allow_overwrite=frozenset(filtered_pending.keys()),
                         forbidden_xz=concave_xz,
+                        constraints=constraints,
                     ):
                         added += _commit_unit(
                             volume,
@@ -2101,6 +2144,7 @@ def apply_building_density_shader_and_weather(
     physical_shapes: Mapping[str, BlockPhysicalShape],
     *,
     palette_shaders_by_building: Mapping[str, MaterialShader] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> None:
     """``palette`` / ``decoration_density`` に基づくシェーダ混色と風化を建物単位の局所領域へ適用する。
 
@@ -2188,6 +2232,7 @@ def apply_building_density_shader_and_weather(
                         seed=0,
                         ground_height=ground_y,
                         clearances=clearances,
+                        constraints=constraints,
                     )
                     for pos in b_cells:
                         new_st = local_vol.get(pos)
@@ -2212,6 +2257,7 @@ def apply_building_density_shader_and_weather(
                         seed=0,
                         ground_height=ground_y,
                         clearances=clearances,
+                        constraints=constraints,
                     )
                     diff_positions = [pos for pos in b_cells if local_vol.get(pos) != shader_vol.get(pos)]
                     if diff_positions:
@@ -2283,6 +2329,7 @@ def apply_building_density_shader_and_weather(
                 ground_height=ground_y,
                 randomness=0.0,
                 physical_shapes=physical_shapes,
+                constraints=constraints,
             )
             # 元 volume で他棟ブロックが既占有のセルへ新規植物が重なる場合は除去
             for pos, _ in list(local_vol):

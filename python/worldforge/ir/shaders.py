@@ -12,7 +12,7 @@ from bisect import bisect_right
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +28,9 @@ from worldforge.blockdata.classification import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.sidecar import DEFAULT_EXCLUDE_TAGS, _extract_context_tags, _is_nether
 from worldforge.contracts.types import FACE_ORDER
+from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.blue_noise import sample_blue_noise_spatial_gaussian
+from worldforge.ir.constraints import PlacementConstraints, _has_support
 from worldforge.ir.distance_fields import (
     AIR_IDS as _AIR_IDS,
     NEIGHBORS as _NEIGHBORS,
@@ -54,6 +56,7 @@ from worldforge.ir.texturing_types import (
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
+from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.spool import RegionTile
 from worldforge.storage.volume import BlockVolume, RegionVolume, Volume
@@ -774,6 +777,76 @@ def _is_compatible_for_cell(
     return False
 
 
+def _placement_candidate(
+    state: BlockState,
+    pos: Vec3,
+    volume: Volume,
+    index: BlockIndex,
+    constraints: PlacementConstraints,
+    *,
+    explicit: bool = False,
+    layer_spec: str | None = None,
+) -> BlockState | None:
+    state = constraints.copper_variant(state, index)
+    if layer_spec is not None and "[" in layer_spec:
+        authored = BlockState.parse(layer_spec)
+        record = index.get(state.id)
+        if authored.id == state.id and record is not None and record.dynamic_degradation.get("kind") == "leaf_decay":
+            persistent = authored.get("persistent")
+            if persistent is not None:
+                state = state.with_property("persistent", persistent)
+    original = volume.get(pos)
+    vacant = state.id in _AIR_IDS
+    neighbors = {
+        face: block for face, offset in DIRECTIONS.items()
+        if (block := volume.get(pos + offset)) is not None
+    }
+    if vacant:
+        allowed = True
+    elif explicit:
+        allowed = constraints._rejection(state, index, neighbors) is None
+    else:
+        allowed = constraints.allows_candidate(state, index, neighbors=neighbors)
+    if not allowed:
+        return None
+    if not vacant and original is not None and original.id not in _AIR_IDS and original != state:
+        if index.visual_shape(original).vis_boxes16 != index.visual_shape(state).vis_boxes16:
+            return None
+
+    if constraints.normal_placement_only or constraints.survival_state_only or constraints.respect_physics:
+        def read(point: Vec3) -> BlockState | None:
+            return state if point == pos else volume.get(point)
+
+        check_connections = constraints.normal_placement_only or constraints.survival_state_only
+        if check_connections:
+            linker = AutoStateLinker(runtime_shapes={})
+            if linker.resolve_local_state(pos, state, read) != state:
+                return None
+        for face, block in neighbors.items():
+            point = pos + DIRECTIONS[face]
+            if check_connections and (
+                linker.resolve_local_state(point, block, read)
+                != linker.resolve_local_state(point, block, volume.get)
+            ):
+                return None
+            if constraints.respect_physics and (record := index.get(block.id)) is not None:
+                resolved = block.with_defaults(record.default_properties)
+                if record.survival_rule.get("kind", "none") != "none" or record.physics_flags.get("gravity"):
+                    before = {
+                        direction: neighbor for direction, offset in DIRECTIONS.items()
+                        if (neighbor := volume.get(point + offset)) is not None
+                    }
+                    after = {
+                        direction: neighbor for direction, offset in DIRECTIONS.items()
+                        if (neighbor := read(point + offset)) is not None
+                    }
+                    if _has_support(resolved, record, index, before) and not _has_support(
+                        resolved, record, index, after,
+                    ):
+                        return None
+    return state
+
+
 def _resolve_texturing_cell_candidates(
     original: BlockState,
     canonical_layers: Sequence[tuple[str, float]],
@@ -789,6 +862,8 @@ def _resolve_texturing_cell_candidates(
     allow_fantasy: bool,
     compat_cache: dict[tuple[BlockState, int, str], tuple[list[tuple[str, str, float]], int]],
     rule_idx: int,
+    constraints: PlacementConstraints | None = None,
+    explicit_layers: bool = False,
 ) -> tuple[BlockState, dict[str, BlockState], dict[str, float], int, bool]:
     """1 セルの形状互換性・構造軸保護・方向最適化を評価し、解決後実素材 ID 基準の配置可能候補と端面ペナルティを返す。
 
@@ -841,6 +916,7 @@ def _resolve_texturing_cell_candidates(
     canonical_ids = {bid for bid, _ in canonical_layers}
     valid_layers_for_orient = [(derived_id, w) for _, derived_id, w in compat_triples]
     primary_state = original
+    placed = False
     placeable_vars: dict[str, BlockState] = {}
     var_end_penalties: dict[str, float] = {}
 
@@ -857,6 +933,17 @@ def _resolve_texturing_cell_candidates(
             block_index=block_index,
             block_data=block_data,
         )
+        if constraints is not None:
+            assert block_index is not None
+            candidate = _placement_candidate(
+                resolved_st, pos, volume, block_index, constraints,
+                explicit=explicit_layers, layer_spec=derived_id,
+            )
+            if candidate is None:
+                skipped += 1
+                continue
+            resolved_st = candidate
+        placed = True
         if base_id == primary_base_id:
             primary_state = resolved_st
             continue
@@ -874,7 +961,19 @@ def _resolve_texturing_cell_candidates(
             placeable_vars[actual_key] = resolved_st
             var_end_penalties[actual_key] = end_pen
 
-    return primary_state, placeable_vars, var_end_penalties, skipped, True
+    return primary_state, placeable_vars, var_end_penalties, skipped, placed
+
+
+def _validate_explicit_layers(
+    rule: MaterialLayerRule, constraints: PlacementConstraints, index: BlockIndex, source_id: str | None,
+) -> None:
+    # 周囲に依存する条件は、派生形状の解決後に判定する。
+    material = replace(constraints, respect_physics=False, normal_placement_only=False, survival_state_only=False)
+    for spec, _ in (*rule.base_layers, *rule.damp_layers, *rule.top_layers):
+        try:
+            material.resolve_explicit(BlockState.parse(spec), index)
+        except WorldForgeError as exc:
+            raise WorldForgeError(f"出典 {source_id or '未指定'} のシェーダ {rule.name} に指定された {spec}。{exc}") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -1607,6 +1706,7 @@ class MaterialShader:
     lacunarity: float = 2.0
     allow_fantasy: bool = False
     seed_offset: int = 0
+    explicit_layers: bool = field(default=False, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not (6.0 <= self.wavelength <= 14.0):
@@ -1626,7 +1726,7 @@ class MaterialShader:
             seen_rule_names.add(rule.name)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> MaterialShader:
+    def from_dict(cls, data: Mapping[str, Any], *, explicit_layers: bool = True) -> MaterialShader:
         noise = data.get("noise", {})
         rules = [
             MaterialLayerRule.from_dict(raw_rule, default_name=f"rule_{idx}")
@@ -1641,6 +1741,7 @@ class MaterialShader:
             lacunarity=float(noise.get("lacunarity", 2.0)),
             allow_fantasy=bool(data.get("allow_fantasy", False)),
             seed_offset=int(data.get("seed_offset", 0)),
+            explicit_layers=explicit_layers,
         )
 
 
@@ -2207,10 +2308,11 @@ def _resolve_compatible_layers(
     for cand_id, weight in layers:
         resolved_id = cand_id
         if src_shape != "full" and match_family_shapes:
-            cand_shape = resolve_block_shape(cand_id, block_index=block_index, block_data=block_data)
+            base_id = _strip_block_state(cand_id)
+            cand_shape = resolve_block_shape(base_id, block_index=block_index, block_data=block_data)
             if cand_shape == "full":
                 derived = derive_shape_variant_id(
-                    cand_id, src_shape, block_index=block_index, block_data=block_data
+                    base_id, src_shape, block_index=block_index, block_data=block_data
                 )
                 if derived is None:
                     skipped += 1
@@ -2240,8 +2342,10 @@ def _apply_copper_oxidation(
     block_index: BlockIndex | None,
     block_data: Mapping[str, Any] | None,
     allow_fantasy: bool,
+    constraints: PlacementConstraints | None = None,
 ) -> BlockState | None:
-    chain = copper_oxidation_chain(original.id, waxed=ox_rule.waxed)
+    waxed = ox_rule.waxed if constraints is None else not constraints.use_degrading_blocks
+    chain = copper_oxidation_chain(original.id, waxed=waxed)
     if chain is None:
         return None
     # 低周波空間ノイズ + 環境勾配から酸化度 [0, 1] を算出
@@ -2296,6 +2400,8 @@ def compute_rule_ratio_thresholds(
     clearances: Sequence[ClearanceReservation] = (),
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
+    constraints: PlacementConstraints | None = None,
+    explicit_layers: bool | None = None,
 ) -> dict[str, _TwoStageRuleCutoffs]:
     """``TexturingParams`` 付き各ルールの 2 段階共有しきい値 ``ratio_thresholds`` を事前集計する。
 
@@ -2306,6 +2412,9 @@ def compute_rule_ratio_thresholds(
     100% ビット完全一致および厳密比率保証を両立する。
     """
     index = _resolve_index_for_orientation(block_index, block_data)
+    if constraints is not None and index is None:
+        index = default_block_index()
+    explicit_layers = shader.explicit_layers if explicit_layers is None else explicit_layers
     tile, _ = _to_region_tile(target)
     volume = tile.volume
     if len(volume) == 0:
@@ -2365,6 +2474,9 @@ def compute_rule_ratio_thresholds(
         tex = rule.texturing
         assert tex is not None
         if matched_idx not in potential_cache:
+            if constraints is not None and explicit_layers:
+                assert index is not None
+                _validate_explicit_layers(rule, constraints, index, volume.source_id_at(pos))
             layers_entry = _resolve_rule_texturing_layers(rule, tex)
             layers_cache[matched_idx] = layers_entry
             base_layers_r, _, damp_cands_r, top_cands_r = layers_entry
@@ -2404,6 +2516,8 @@ def compute_rule_ratio_thresholds(
             allow_fantasy=shader.allow_fantasy,
             compat_cache=compat_cache,
             rule_idx=matched_idx,
+            constraints=constraints,
+            explicit_layers=explicit_layers,
         )
         if not has_compat:
             continue
@@ -2491,6 +2605,8 @@ def apply_material_shader(
     block_index: BlockIndex | None = None,
     block_data: Mapping[str, Any] | None = None,
     warnings_out: list[MixingNotice] | None = None,
+    constraints: PlacementConstraints | None = None,
+    explicit_layers: bool | None = None,
 ) -> ShaderApplyReport:
     """空間相関 MaterialShader を対象領域へ適用する。
 
@@ -2510,8 +2626,13 @@ def apply_material_shader(
     - ``sourceId`` および ``CellAttributes`` は 100% 保持される。
     - 明示カスタムシェーダに異加工度混合が含まれる場合も適用は遮断せず、
       構造化警告（``MixingNotice``）を ``report.warnings`` および ``warnings_out`` へ返す。
+    - 配置制約を渡すと、各セルで候補を検証し銅の錆止めをそろえる。
+      辞書から読み込んだカスタムルールの素材違反はエラーにする。``explicit_layers`` で上書きできる。
     """
     index = _resolve_index_for_orientation(block_index, block_data)
+    if constraints is not None and index is None:
+        index = default_block_index()
+    explicit_layers = shader.explicit_layers if explicit_layers is None else explicit_layers
     mixing_warnings = inspect_shader_mixing(shader, block_index=index)
     if warnings_out is not None and mixing_warnings:
         warnings_out.extend(mixing_warnings)
@@ -2604,6 +2725,7 @@ def apply_material_shader(
     diagnostics: list[dict[str, Any]] = list(high_contrast_diags)
     evaluated = 0
     skipped_incompatible = 0
+    validated_rules: set[int] = set()
 
     core_blocks = volume._blocks[
         core_lo.y : core_lo.y + core_size.y,
@@ -2635,6 +2757,10 @@ def apply_material_shader(
 
         evaluated += 1
         rule = shader.rules[matched_idx]
+        if constraints is not None and explicit_layers and matched_idx not in validated_rules:
+            assert index is not None
+            _validate_explicit_layers(rule, constraints, index, volume.source_id_at(pos))
+            validated_rules.add(matched_idx)
         vol_idx = volume._offset(pos)
 
         # ---- 新経路: TexturingParams 10 パラメータ分散/クラスタ＋共通距離場グラデーション ----
@@ -2680,6 +2806,8 @@ def apply_material_shader(
                 allow_fantasy=shader.allow_fantasy,
                 compat_cache=texturing_compat_cache,
                 rule_idx=matched_idx,
+                constraints=constraints,
+                explicit_layers=explicit_layers,
             )
             if not has_compat:
                 skipped_incompatible += max(1, sk)
@@ -2790,7 +2918,14 @@ def apply_material_shader(
                 block_index=index,
                 block_data=block_data,
                 allow_fantasy=shader.allow_fantasy,
+                constraints=constraints,
             )
+            if constraints is not None:
+                assert index is not None
+                if ox_state is not None:
+                    ox_state = _placement_candidate(ox_state, pos, volume, index, constraints)
+                if ox_state is None:
+                    ox_state = _placement_candidate(original, pos, volume, index, constraints)
             if ox_state is not None and ox_state != original:
                 updates.append((pos, ox_state, attr, volume.source_id_at(pos)))
             continue
@@ -2824,6 +2959,21 @@ def apply_material_shader(
             )
             compat_cache[cache_key] = cached
         valid_layers, sk = cached
+        if constraints is not None:
+            assert index is not None
+            resolved_layers = {}
+            for bid, weight in valid_layers:
+                candidate = resolve_oriented_replacement_state(
+                    original, bid, pos=pos, volume=volume, world_bounds=world_bounds, attr=attr,
+                    exposure_bits=int(exposure[vol_idx]) if exposure is not None else 0,
+                    candidate_layers=valid_layers, block_index=index, block_data=block_data,
+                )
+                candidate = _placement_candidate(
+                    candidate, pos, volume, index, constraints, explicit=explicit_layers, layer_spec=bid,
+                )
+                if candidate is not None:
+                    resolved_layers[bid] = candidate
+            valid_layers = [(bid, weight) for bid, weight in valid_layers if bid in resolved_layers]
         if not valid_layers:
             skipped_incompatible += max(1, sk)
             diagnostics.append(
@@ -2846,7 +2996,7 @@ def apply_material_shader(
         u_clamped = max(0.0, min(0.999999, u_shifted))
         chosen_id = _select_weighted_layer(valid_layers, u_clamped)
         exposure_bits = int(exposure[vol_idx]) if exposure is not None else 0
-        new_state = resolve_oriented_replacement_state(
+        new_state = resolved_layers[chosen_id] if constraints is not None else resolve_oriented_replacement_state(
             original,
             chosen_id,
             pos=pos,
@@ -3039,7 +3189,7 @@ def load_building_shader_preset(
             f"未知の建築プリセットです: {name!r}（利用可能: {sorted(presets)}）"
         )
     entry = presets[name]
-    shader = MaterialShader.from_dict(entry["shader"])
+    shader = MaterialShader.from_dict(entry["shader"], explicit_layers=False)
     if validate_mixing:
         notices = inspect_shader_mixing(shader, block_index=block_index)
         if notices:

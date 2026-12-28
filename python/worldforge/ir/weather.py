@@ -26,13 +26,14 @@ from worldforge.blockdata.classification import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry, physical_shape_for_state
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.distance_fields import (
     compute_exposure_mask,
     compute_ground_distance_factor,
     compute_water_distances,
     compute_water_proximity_factor,
 )
-from worldforge.ir.shaders import is_shape_and_property_compatible
+from worldforge.ir.shaders import _placement_candidate, is_shape_and_property_compatible
 from worldforge.ir.terrain import fbm_3d
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -250,6 +251,7 @@ def apply_weather(
     max_memory_mb: float = 2048.0,
     block_data: Mapping[str, Any] | None = None,
     physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """snapshot から空間相関風化候補を決定し、core へ一括反映する。
 
@@ -257,6 +259,7 @@ def apply_weather(
     - ``randomness`` はゼロ平均 3D fBm による乗算変調 ``clip(I * (1 + r * s_fBm), 0, 1)`` とし、
       正バイアスおよびゴマ塩ノイズを排除する。
     - 銅ブロックの風化遷移は既定で ``waxed_*``（``allow_unwaxed=False``）を遵守する。
+      配置制約を指定した場合は ``use_degrading_blocks`` を優先し、禁止・配置条件を満たす遷移だけを適用する。
     - 全置換で形状クラス・向き/状態プロパティ・``sourceId``・``CellAttributes`` を保持する。
     """
     tile, source_block_vol = _to_region_tile(region)
@@ -285,7 +288,9 @@ def apply_weather(
     missing_amount = _unit(config.get("missing_blocks", 0.0), "missing_blocks")
     vegetation_amount = _unit(config.get("vegetation", 0.0), "vegetation")
     ox_amount = _unit(oxidation.get("amount", 0.0), "oxidation.amount")
-    allow_unwaxed = bool(oxidation.get("allow_unwaxed", False))
+    allow_unwaxed = (
+        bool(oxidation.get("allow_unwaxed", False)) if constraints is None else constraints.use_degrading_blocks
+    )
 
     water_weight = _unit(water.get("weight", 0.0), "moss.water_proximity.weight")
     ground_weight = _unit(ground.get("weight", 0.0), "moss.ground_proximity.weight")
@@ -420,6 +425,15 @@ def apply_weather(
                 transitions = _resolve_weathering_map(original.id, block_data=block_data)
                 moss_id = transitions.get("moss")
                 crack_id = transitions.get("crack")
+                if constraints is not None:
+                    moss_state = _placement_candidate(
+                        BlockState(moss_id, original.properties), pos, volume, index, constraints,
+                    ) if moss_id else None
+                    crack_state = _placement_candidate(
+                        BlockState(crack_id, original.properties), pos, volume, index, constraints,
+                    ) if crack_id else None
+                    moss_id = moss_state.id if moss_state is not None else None
+                    crack_id = crack_state.id if crack_state is not None else None
 
                 can_moss = reserved is None
                 can_crack = reserved != "structure" or bool(crack_id)
@@ -492,7 +506,15 @@ def apply_weather(
                                     block_index=index,
                                     block_data=block_data,
                                 ):
-                                    target = BlockState(cand_id, original.properties)
+                                    candidate = BlockState(cand_id, original.properties)
+                                    if constraints is None:
+                                        target = candidate
+                                    else:
+                                        target = _placement_candidate(
+                                            candidate, pos, volume, index, constraints,
+                                        ) or original
+                        if constraints is not None and target == original:
+                            target = _placement_candidate(original, pos, volume, index, constraints) or original
 
                 # 欠け（外壁の非保護ブロックのみ）
                 protected = _is_protected_block(original, attr)
@@ -504,7 +526,10 @@ def apply_weather(
                     and missing_amount > 0.0
                 ):
                     miss_prob = _modulate(min(1.0, age * missing_amount), float(s_mod_miss[ly, lz, lx]))
-                    if miss_prob > 0.0 and float(u_miss[ly, lz, lx]) < miss_prob:
+                    if (
+                        miss_prob > 0.0 and float(u_miss[ly, lz, lx]) < miss_prob
+                        and (constraints is None or _placement_candidate(_AIR, pos, volume, index, constraints))
+                    ):
                         target = _AIR
 
                 if target.id in _AIR_IDS:
@@ -558,6 +583,10 @@ def apply_weather(
                             cur_attr = volume.attributes(cur_pos)
                             if cur_attr.reserved is not None or _is_walkway_below(volume, cur_pos):
                                 break
+                            if constraints is not None and _placement_candidate(
+                                vine_state, cur_pos, volume, index, constraints,
+                            ) is None:
+                                break
                             # 各セルは壁面支持または直上ツタの連続支持が保証されている
                             if core.contains(cur_pos):
                                 # 重なった垂下列では各列の付着方向を途切れさせない。
@@ -584,8 +613,13 @@ def apply_weather(
                     ):
                         pick = _coord_hash_unit(seed, wx, wy, wz, "ground-plant")
                         plant_id = "minecraft:short_grass" if pick < 0.65 else "minecraft:fern"
+                        plant = BlockState(plant_id)
+                        if constraints is not None and _placement_candidate(
+                            plant, pos, volume, index, constraints,
+                        ) is None:
+                            continue
                         plant_updates[pos] = (
-                            BlockState(plant_id),
+                            plant,
                             attr,
                             volume.source_id_at(pos),
                         )

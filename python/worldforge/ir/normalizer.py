@@ -8,7 +8,9 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from worldforge.blockdata.index import default_block_index
 from worldforge.ir.compound_roof import RoofWing, wing_footprint
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.palette_resolver import MaterialPaletteResolver, PaletteIntent
 from worldforge.ir.parts import resolve_part_template
 from worldforge.ir.schema import (
@@ -223,14 +225,34 @@ class _PartIdAllocator:
         return {str(k): int(v) for k, v in self._seq_map.items()}
 
 
-def _merge_roles(base: Mapping[str, str], override: Mapping[str, Any] | None) -> dict[str, str]:
+def _merge_roles(
+    base: Mapping[str, str], override: Mapping[str, Any] | None, *,
+    constraints: PlacementConstraints | None = None, source_id: str = "IR",
+) -> dict[str, str]:
     merged = dict(base)
     if not override:
         return merged
+    check_material = constraints is not None and (
+        constraints.survival_obtainable_only or constraints.survival_constructible_only
+        or constraints.denied_blocks or constraints.denied_tags
+    )
     for key, value in override.items():
         val_str = str(value)
         # 役割の別名参照（例: glazing -> tinted_pane）を既定ロール辞書から解決する
-        merged[str(key)] = merged.get(val_str, val_str)
+        block = merged.get(val_str, val_str)
+        if constraints is not None:
+            try:
+                state = BlockState.parse(block)
+                index = default_block_index()
+                resolved = (
+                    constraints.resolve_explicit(state, index) if check_material
+                    else constraints.copper_variant(state, index)
+                )
+            except WorldForgeError as exc:
+                raise WorldForgeError(f"{source_id} の roles.{key} に指定された {block} を配置できません。{exc}") from exc
+            if resolved != state:
+                block = resolved.to_string()
+        merged[str(key)] = block
     return merged
 
 
@@ -718,6 +740,7 @@ def _expanded_to_normalized_part(
     w: int,
     min_density: float | None = None,
     explicit_instance: bool = False,
+    constraints: PlacementConstraints | None = None,
 ) -> NormalizedPart:
     """``ExpandedPart`` を検証済み ``NormalizedPart``（変換済み clearances・minDensity 含む）へ変換する。"""
     if expanded.host is None:
@@ -746,7 +769,7 @@ def _expanded_to_normalized_part(
     )
     if basic_shape_spec(part_type) is not None:
         inherited_roles = _shape_role_blocks(inherited_roles, auto_axis_roles)
-    roles = _merge_roles(inherited_roles, expanded.roles)
+    roles = _merge_roles(inherited_roles, expanded.roles, constraints=constraints, source_id=full_sid)
     return NormalizedPart(
         source_id=full_sid,
         id=None,
@@ -849,6 +872,7 @@ def _expand_scope_ops(
     wall_height: int,
     roof_axis: str = "x",
     roof_beam_y: int | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> list[NormalizedPart]:
     """Story / Roof スコープの ``ops`` を ``symmetry_ops`` で展開し ``NormalizedPart`` 列を返す。"""
     expanded_parts: list[NormalizedPart] = []
@@ -894,6 +918,7 @@ def _expand_scope_ops(
                     w=w_val,
                     min_density=md,
                     explicit_instance=from_instance,
+                    constraints=constraints,
                 )
             )
     return expanded_parts
@@ -1005,6 +1030,7 @@ def _normalize_part(
     allocator: _PartIdAllocator,
     existing_candidates: list[NormalizedPart] = (),  # type: ignore[assignment]
     claimed_ids: set[str] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> NormalizedPart:
     host = str(raw["host"])
     if host not in ALL_HOSTS:
@@ -1064,7 +1090,7 @@ def _normalize_part(
             raise WorldForgeError(f"部品 {source_id} の size は正整数2要素が必要です: {size_raw!r}")
         size = (int(size_raw[0]), int(size_raw[1]))
 
-    roles = _merge_roles(inherited_roles, raw.get("roles"))
+    roles = _merge_roles(inherited_roles, raw.get("roles"), constraints=constraints, source_id=source_id)
     min_density = _validate_optional_min_density(raw, f"部品 {source_id} の minDensity")
     clearances = _parse_part_clearances(raw, source_id)
     return NormalizedPart(
@@ -1169,12 +1195,45 @@ def _validate_wing_parts(building: NormalizedBuilding, catalog: Mapping[str, Any
                                 raise WorldForgeError(f"部品 {part.source_id} の配置先が翼のホスト範囲外です")
 
 
+def _validate_normalized_roles(
+    ir: NormalizedIR, constraints: PlacementConstraints | None, catalog: Mapping[str, Any] | None,
+) -> NormalizedIR:
+    if constraints is None:
+        return ir
+
+    resolved_catalog = catalog if catalog is not None else load_parts_catalog()
+    preset = resolved_catalog.get("styles", {}).get(ir.style, {}).get("roles", {})
+
+    def resolve(roles: Mapping[str, str], source_id: str) -> dict[str, str]:
+        # 正規化済み IR には指定元の区別がない。プリセットと同じ値は既定ロールとして扱う。
+        overrides = {role: block for role, block in roles.items() if preset.get(role) != block}
+        return _merge_roles(roles, overrides, constraints=constraints, source_id=source_id)
+
+    def parts(items: Sequence[NormalizedPart]) -> tuple[NormalizedPart, ...]:
+        return tuple(replace(part, roles=resolve(part.roles, part.source_id)) for part in items)
+
+    buildings = []
+    for building in ir.buildings:
+        stories = tuple(
+            replace(story, roles=resolve(story.roles, story.source_id), parts=parts(story.parts))
+            for story in building.stories
+        )
+        roof = building.roof
+        if roof is not None:
+            roof = replace(roof, roles=resolve(roof.roles, roof.source_id), parts=parts(roof.parts))
+        buildings.append(replace(
+            building, roles=resolve(building.roles, building.source_id), stories=stories, roof=roof,
+        ))
+    return replace(ir, roles=resolve(ir.roles, "IR"), buildings=tuple(buildings))
+
+
 def normalize_authoring_ir(
     ir_data: Mapping[str, Any] | NormalizedIR,
     *,
     state_store: Any | None = None,
     catalog: Mapping[str, Any] | None = None,
     existing_ir: NormalizedIR | Mapping[str, Any] | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> NormalizedIR:
     """簡潔入力 Authoring IR（または正規化 IR 辞書）を内部8層正規化 IR へ補完・変換する。
 
@@ -1184,16 +1243,24 @@ def normalize_authoring_ir(
     - ``existing_ir`` が与えられた場合、既存ビルド更新時に同一部品の確定 ``sourceId`` を
       保持し、新規部品のみ ``next_part_seq`` から採番する。
     """
+    # ロール解決時には配置セルが未確定のため、支持と近傍状態の判定はここでは行わない。
+    if constraints is not None:
+        role_constraints = replace(
+            constraints, normal_placement_only=False, survival_state_only=False, respect_physics=False,
+        )
+    else:
+        role_constraints = None
+
     if isinstance(ir_data, NormalizedIR):
         _validate_unique_source_ids(ir_data)
-        return ir_data
+        return _validate_normalized_roles(ir_data, role_constraints, catalog)
 
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     ir_version = str(ir_data.get("irVersion", AUTHORING_IR_VERSION))
     if ir_version == NORMALIZED_IR_VERSION:
         parsed = NormalizedIR.from_dict(ir_data)
         _validate_unique_source_ids(parsed)
-        return parsed
+        return _validate_normalized_roles(parsed, role_constraints, resolved_catalog)
     if ir_version != AUTHORING_IR_VERSION:
         raise WorldForgeError(f"未対応の irVersion です: {ir_version!r}")
 
@@ -1206,7 +1273,7 @@ def normalize_authoring_ir(
 
     style_roles = style_preset.get("roles", {})
     root_palette = _parse_palette_intent(ir_data.get("palette"), "palette")
-    palette_resolver = MaterialPaletteResolver() if root_palette is not None else None
+    palette_resolver = MaterialPaletteResolver(constraints=constraints) if root_palette is not None else None
     root_auto_axis_roles: frozenset[str] = frozenset()
     root_roles = ir_data.get("roles")
     if root_palette is not None:
@@ -1216,7 +1283,7 @@ def normalize_authoring_ir(
         root_auto_axis_roles = resolved_root_palette.auto_axis_roles.difference(root_roles or ())
     else:
         root_base_roles = dict(style_roles)
-    global_roles = _merge_roles(root_base_roles, root_roles)
+    global_roles = _merge_roles(root_base_roles, root_roles, constraints=role_constraints)
     root_defs = _parse_defs(ir_data.get("defs"), "defs")
     seed_seq: dict[str, int] = {}
     existing_seq = (
@@ -1265,15 +1332,15 @@ def normalize_authoring_ir(
         b_role_overrides = raw_b.get("roles")
         if b_palette is not None:
             if palette_resolver is None:
-                palette_resolver = MaterialPaletteResolver()
-            resolved_b_palette = palette_resolver.resolve(b_palette)
+                palette_resolver = MaterialPaletteResolver(constraints=constraints)
+            resolved_b_palette = palette_resolver.resolve(b_palette, source_id=b_id)
             b_base_roles = _merge_roles(style_roles, resolved_b_palette.roles)
-            b_with_root_explicit = _merge_roles(b_base_roles, root_roles)
-            b_roles = _merge_roles(b_with_root_explicit, b_role_overrides)
+            b_with_root_explicit = _merge_roles(b_base_roles, root_roles, constraints=role_constraints)
             b_auto_axis_roles = resolved_b_palette.auto_axis_roles.difference(root_roles or ())
         else:
-            b_roles = _merge_roles(global_roles, b_role_overrides)
+            b_with_root_explicit = global_roles
             b_auto_axis_roles = root_auto_axis_roles
+        b_roles = _merge_roles(b_with_root_explicit, b_role_overrides, constraints=role_constraints, source_id=b_id)
         b_auto_axis_roles = b_auto_axis_roles.difference(b_role_overrides or ())
         b_defs = _parse_defs(raw_b.get("defs"), f"{b_id}.defs")
         effective_defs: dict[str, dict[str, Any]] = {**root_defs, **b_defs}
@@ -1299,7 +1366,7 @@ def normalize_authoring_ir(
 
             story_source_id = f"{b_id}.{s_id}"
             s_role_overrides = raw_s.get("roles")
-            s_roles = _merge_roles(b_roles, s_role_overrides)
+            s_roles = _merge_roles(b_roles, s_role_overrides, constraints=role_constraints, source_id=story_source_id)
             s_auto_axis_roles = b_auto_axis_roles.difference(s_role_overrides or ())
 
             # 先に既存 sourceId を観測してから新規発番する（途中挿入時の衝突防止）
@@ -1326,6 +1393,7 @@ def normalize_authoring_ir(
                     allocator=allocator,
                     existing_candidates=existing_story_parts,
                     claimed_ids=claimed_story_ids,
+                    constraints=role_constraints,
                 )
                 for rp in raw_parts
             ]
@@ -1347,6 +1415,7 @@ def normalize_authoring_ir(
                         facing=facing,
                         surface_y=cursor_y + 1,
                         wall_height=max(1, height - 1),
+                        constraints=role_constraints,
                     )
                 )
             stories.append(
@@ -1481,7 +1550,7 @@ def normalize_authoring_ir(
 
             roof_source_id = f"{b_id}.roof"
             r_role_overrides = raw_roof.get("roles")
-            r_roles = _merge_roles(b_roles, r_role_overrides)
+            r_roles = _merge_roles(b_roles, r_role_overrides, constraints=role_constraints, source_id=roof_source_id)
             raw_roof_parts = raw_roof.get("parts", ())
             claimed_roof_ids: set[str] = set()
             for rp in raw_roof_parts:
@@ -1504,6 +1573,7 @@ def normalize_authoring_ir(
                     allocator=allocator,
                     existing_candidates=existing_roof_parts,
                     claimed_ids=claimed_roof_ids,
+                    constraints=role_constraints,
                 )
                 for rp in raw_roof_parts
             ]
@@ -1527,6 +1597,7 @@ def normalize_authoring_ir(
                         wall_height=1,
                         roof_axis=axis,
                         roof_beam_y=cursor_y,
+                        constraints=role_constraints,
                     )
                 )
             roof = NormalizedRoof(
@@ -1621,6 +1692,7 @@ def normalize_authoring_ir(
                                 w=w_val,
                                 min_density=md,
                                 explicit_instance=from_instance,
+                                constraints=role_constraints,
                             )
                         )
                     else:
@@ -1654,6 +1726,7 @@ def normalize_authoring_ir(
                                 w=w_val,
                                 min_density=md,
                                 explicit_instance=from_instance,
+                                constraints=role_constraints,
                             )
                         )
 
