@@ -2202,7 +2202,7 @@ def _expand_geometry(
         while pending:
             child, inherited_role = pending.pop()
             role = child.get("role", inherited_role)
-            children = child.get("children", ())
+            children = (child["child"],) if "child" in child else child.get("children", ())
             if children:
                 material_children = children[:1] if child["type"] == "difference" else children
                 pending.extend((item, role) for item in reversed(material_children))

@@ -6,10 +6,15 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from functools import reduce
+from itertools import product
 from typing import Any
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
+from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
+from scipy.ndimage import label, minimum_position
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.transform import Rotation
 
 from worldforge.blockdata.geometry import pack_occupancy16
 from worldforge.model.errors import WorldForgeError
@@ -19,6 +24,7 @@ Point = tuple[float, float, float]
 
 _MIRRORS = ("mirror_x", "mirror_y", "mirror_z")
 _SPHERE_SYMMETRIES = _MIRRORS + ("rot90_x", "rot90_y", "rot90_z")
+_GRADIENT_STEP = 1e-5
 _y, _z, _x = (np.indices((16, 16, 16), dtype=np.float64) + 0.5) / 16
 _CELL_CENTERS = np.stack((_x.ravel(), _y.ravel(), _z.ravel()), axis=1)
 
@@ -35,6 +41,18 @@ def _unit_vectors(vectors: np.ndarray) -> np.ndarray:
     return np.divide(vectors, norms, out=np.zeros_like(vectors), where=norms > 0)
 
 
+def _centered_difference(evaluate: Callable[[np.ndarray], np.ndarray], points: np.ndarray) -> np.ndarray:
+    return np.column_stack([
+        evaluate(points + offset) - evaluate(points - offset)
+        for offset in np.eye(3) * _GRADIENT_STEP
+    ])
+
+
+def _normal_distance(signed: np.ndarray, differences: np.ndarray) -> np.ndarray:
+    norm = np.linalg.norm(differences, axis=1) / (2 * _GRADIENT_STEP)
+    return np.divide(signed, norm, out=signed.copy(), where=norm > 1e-8)
+
+
 class GeometryField(ABC):
     """ワールド座標 (X, Y, Z) の float64[N, 3] を評価する占有場。
 
@@ -49,6 +67,7 @@ class GeometryField(ABC):
     symmetry_transforms: tuple[str, ...] = ()
     role: str | None = None
     extent: tuple[np.ndarray, np.ndarray] | None = None
+    _offset_uses_signed = False
 
     def material_roles(self, points: np.ndarray, default: str) -> np.ndarray:
         """各評価点の材質ロールを返す。未指定なら親から継承する。"""
@@ -58,18 +77,25 @@ class GeometryField(ABC):
         """保護空洞全体を含む連続座標の箱を返す。"""
         return _extent(self) if self.is_closed_shell else None
 
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        box = _extent(self)
+        if box is None:
+            return None
+        pad = math.sqrt(3) * level
+        return box[0] - pad, box[1] + pad
+
     @abstractmethod
     def eval_signed(self, points: np.ndarray) -> np.ndarray:
         """各点の占有符号を返す。負が内部、0 が境界、正が外部。"""
 
     def eval_normal(self, points: np.ndarray) -> np.ndarray:
         """占有場の増加方向を単位化する。中心差分がゼロの点ではゼロベクトルを返す。"""
-        offsets = np.eye(3) * 1e-5
-        gradient = np.column_stack([
-            self.eval_signed(points + offset) - self.eval_signed(points - offset)
-            for offset in offsets
-        ])
-        return _unit_vectors(gradient)
+        return _unit_vectors(_centered_difference(self.eval_signed, points))
+
+    def _offset_distance(self, points: np.ndarray, signed: np.ndarray) -> np.ndarray:
+        if self._offset_uses_signed:
+            return signed
+        return _normal_distance(signed, _centered_difference(self.eval_signed, points))
 
     def protected_interior_points(self) -> tuple[Point, ...]:
         """保護する内部空洞の代表点を返す。"""
@@ -90,6 +116,7 @@ class SphereField(GeometryField):
     """中心と正の半径で定義する中実球。"""
 
     lipschitz_bound = 1.0
+    _offset_uses_signed = True
     symmetry_transforms = _SPHERE_SYMMETRIES
 
     def __init__(self, center: Point, radius: float) -> None:
@@ -195,6 +222,11 @@ class EllipsoidShellField(GeometryField):
             lo[1] = self._floor
         return lo, self._center + self._inner
 
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray]:
+        lo, hi = self.extent
+        pad = level / self._outer_weights
+        return lo - pad, hi + pad
+
     def eval_interior_cavity(self, points: np.ndarray) -> np.ndarray:
         inner = np.linalg.norm((points - self._center) * self._inner_weights, axis=1) - self._inner_scale
         if self._clip is not None:
@@ -227,6 +259,7 @@ class BoxField(GeometryField):
     """連続座標の最小・最大頂点で定義する軸平行直方体。"""
 
     lipschitz_bound = 1.0
+    _offset_uses_signed = True
 
     def __init__(self, minimum: Point, maximum: Point) -> None:
         lo, hi = np.asarray(minimum, dtype=np.float64), np.asarray(maximum, dtype=np.float64)
@@ -258,6 +291,7 @@ class CylinderField(GeometryField):
     """中心・半径・全高で定義する有限円筒。内半径が正の場合は両端の開いた円筒。"""
 
     lipschitz_bound = 1.0
+    _offset_uses_signed = True
 
     def __init__(
         self, center: Point, radius: float, height: float, *, axis: str = "y",
@@ -473,6 +507,18 @@ class _BinaryField(GeometryField):
     def _values(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         return self.left.eval_signed(points), self._right_sign * self.right.eval_signed(points)
 
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        left = self.left._positive_extent(level)
+        if self._right_sign < 0:
+            return left
+        right = self.right._positive_extent(level)
+        if self._minimum:
+            return _merge_extents([box for box in (left, right) if box is not None])
+        if left is None or right is None:
+            return None
+        lo, hi = np.maximum(left[0], right[0]), np.minimum(left[1], right[1])
+        return (lo, hi) if np.all(lo <= hi) else None
+
     def eval_signed(self, points: np.ndarray) -> np.ndarray:
         a, b = self._values(points)
         return np.minimum(a, b) if self._minimum else np.maximum(a, b)
@@ -516,11 +562,24 @@ class UnionField(_BinaryField):
     def __init__(self, left: GeometryField, right: GeometryField, *, role: str | None = None) -> None:
         super().__init__(left, right, role=role)
         a, b = _extent(left), _extent(right)
+        self._offset_uses_signed = left._offset_uses_signed and right._offset_uses_signed
         self._cavities = [
             field for field, other in ((left, b), (right, a))
             if (box := field.cavity_extent()) is not None and (other is None or _disjoint(box, other))
         ]
         self._set_extent(_merge_extents([box for box in (a, b) if box is not None]))
+
+    def _offset_distance(self, points: np.ndarray, signed: np.ndarray) -> np.ndarray:
+        # 共有境界で min の勾配を差分すると、両側の勾配が相殺される。
+        distances = []
+        for child in (self.left, self.right):
+            values = child.eval_signed(points)
+            inside = values < 0
+            if not child._offset_uses_signed and np.any(inside):
+                values = values.copy()
+                values[inside] = child._offset_distance(points[inside], values[inside])
+            distances.append(values)
+        return np.minimum(*distances)
 
 
 class DifferenceField(_BinaryField):
@@ -609,6 +668,57 @@ def _cross2(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
 
 
+def _polygon_distance(points: np.ndarray, vertices: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    winding = np.zeros(len(points), dtype=int)
+    squared = np.full(len(points), np.inf)
+    for a, b in zip(vertices, np.roll(vertices, -1, axis=0), strict=True):
+        start, edge = a * scale, (b - a) * scale
+        delta = points - start
+        fraction = np.clip(np.sum(delta * edge, axis=1) / np.sum(edge * edge, axis=-1), 0, 1)
+        residual = delta - fraction[:, None] * edge
+        squared = np.minimum(squared, np.sum(residual * residual, axis=1))
+        cross = _cross2(edge, delta)
+        if a[1] < b[1]:
+            winding += (delta[:, 1] >= 0) & (delta[:, 1] < edge[..., 1]) & (cross > 0)
+        elif a[1] > b[1]:
+            winding -= (delta[:, 1] < 0) & (delta[:, 1] >= edge[..., 1]) & (cross < 0)
+    return np.where(winding != 0, -1, 1) * np.sqrt(squared)
+
+
+def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+    if np.any(np.maximum(a, b) < np.minimum(c, d)) or np.any(np.maximum(c, d) < np.minimum(a, b)):
+        return False
+    return bool(
+        _cross2(b - a, c - a) * _cross2(b - a, d - a) <= 0
+        and _cross2(d - c, a - c) * _cross2(d - c, b - c) <= 0
+    )
+
+
+def _refine_interior(
+    distance: Callable[[np.ndarray], np.ndarray], lower: np.ndarray, upper: np.ndarray,
+    *, lipschitz: float | None = 1.0, resolution: float = 1 / 64,
+) -> tuple[np.ndarray, float] | None:
+    has_volume = np.all(lower < upper, axis=1)
+    lower, upper = lower[has_volume], upper[has_volume]
+    while len(lower):
+        center = (lower + upper) / 2
+        values = distance(center)
+        i = int(values.argmin())
+        if values[i] < 0:
+            return center[i], float(values[i])
+        half = (upper - lower) / 2
+        refine = half.max(axis=1) > resolution
+        if lipschitz is not None:
+            refine &= values < lipschitz * np.linalg.norm(half, axis=1)
+        lower, upper, center, half = lower[refine], upper[refine], center[refine], half[refine]
+        rows = np.arange(len(lower))
+        axes = half.argmax(axis=1)
+        left_end, right_start = upper.copy(), lower.copy()
+        left_end[rows, axes] = right_start[rows, axes] = center[rows, axes]
+        lower, upper = np.concatenate((lower, right_start)), np.concatenate((left_end, upper))
+    return None
+
+
 class _Profile:
     def __init__(self, spec: Mapping[str, Any]) -> None:
         self.kind = spec["type"]
@@ -658,10 +768,7 @@ class _Profile:
                 raise ValueError("polygon に重なる辺があります")
             for j in range(i + 2, n - (i == 0)):
                 c, d = vertices[j], vertices[(j + 1) % n]
-                if np.any(np.maximum(a, b) < np.minimum(c, d)) or np.any(np.maximum(c, d) < np.minimum(a, b)):
-                    continue
-                if (_cross2(b - a, c - a) * _cross2(b - a, d - a) <= 0
-                    and _cross2(d - c, a - c) * _cross2(d - c, b - c) <= 0):
+                if _segments_intersect(a, b, c, d):
                     raise ValueError("polygon の辺が自己交差しています")
         if np.sum(_cross2(vertices, np.roll(vertices, -1, axis=0))) == 0:
             raise ValueError("polygon の面積が 0 です")
@@ -669,19 +776,7 @@ class _Profile:
     def signed(self, points: np.ndarray, scale: np.ndarray) -> np.ndarray:
         size = self.size * scale
         if self.vertices is not None:
-            x, y = points.T
-            inside = np.zeros(len(points), dtype=bool)
-            squared = np.full(len(points), np.inf)
-            for a, b in zip(self.vertices, np.roll(self.vertices, -1, axis=0), strict=True):
-                start, edge = a * scale, (b - a) * scale
-                delta = points - start
-                fraction = np.clip(np.sum(delta * edge, axis=1) / np.sum(edge * edge, axis=1), 0, 1)
-                residual = delta - fraction[:, None] * edge
-                squared = np.minimum(squared, np.sum(residual * residual, axis=1))
-                if a[1] != b[1]:
-                    crosses = (start[:, 1] > y) != ((start[:, 1] + edge[:, 1]) > y)
-                    inside ^= crosses & (x < start[:, 0] + (y - start[:, 1]) * edge[:, 0] / edge[:, 1])
-            return np.where(inside, -1, 1) * np.sqrt(squared)
+            return _polygon_distance(points, self.vertices, scale)
         if self.kind in ("circle", "ellipse"):
             return _ellipse_distance(points, size)
         if self.kind == "rect":
@@ -781,30 +876,6 @@ class LoftField(GeometryField):
             return self._curve(t)
         return np.column_stack([np.interp(t, self._ts, column) for column in self._values.T])
 
-    @staticmethod
-    def _refine_cavity(
-        distance: Callable[[np.ndarray], np.ndarray], lower: np.ndarray, upper: np.ndarray,
-    ) -> tuple[np.ndarray, float] | None:
-        # 補間断面の距離は 1-Lipschitz。半対角以内に空洞があり得る矩形だけ細分化する。
-        has_area = np.all(lower < upper, axis=1)
-        lower, upper = lower[has_area], upper[has_area]
-        while len(lower):
-            center = (lower + upper) / 2
-            values = distance(center)
-            i = int(values.argmin())
-            if values[i] < 0:
-                return center[i], float(values[i])
-            half = (upper - lower) / 2
-            # 16³ 施工サンプル間隔より細かい位置まで調べる。
-            refine = (values < np.linalg.norm(half, axis=1)) & (half.max(axis=1) > 1 / 64)
-            lower, upper, center, half = lower[refine], upper[refine], center[refine], half[refine]
-            rows = np.arange(len(lower))
-            axes = half.argmax(axis=1)
-            left_end, right_start = upper.copy(), lower.copy()
-            left_end[rows, axes] = right_start[rows, axes] = center[rows, axes]
-            lower, upper = np.concatenate((lower, right_start)), np.concatenate((left_end, upper))
-        return None
-
     def _cavity_seeds(self) -> tuple[Point, ...]:
         knots = self._ts * self._length
         if self.is_closed_shell:
@@ -837,7 +908,7 @@ class LoftField(GeometryField):
             i = int(inner.argmin())
             point, value = points[i], inner[i]
             if value >= 0 and (not self.is_closed_shell or self._thickness < height < self._length - self._thickness):
-                refined = self._refine_cavity(
+                refined = _refine_interior(
                     lambda section: self._inner_distance(to_world(section)),
                     lower + self._thickness, upper - self._thickness,
                 )
@@ -881,6 +952,13 @@ class LoftField(GeometryField):
         side, ends = self._distances(points)
         return (np.maximum(side, ends) if self.is_closed_shell else side) + self._thickness
 
+    def _offset_distance(self, points: np.ndarray, signed: np.ndarray) -> np.ndarray:
+        if self._thickness is not None:
+            return super()._offset_distance(points, signed)
+        side, ends = self._distances(points)
+        differences = _centered_difference(lambda sample: self._distances(sample)[0], points)
+        return np.maximum(_normal_distance(side, differences), ends)
+
     def eval_signed(self, points: np.ndarray) -> np.ndarray:
         side, ends = self._distances(points)
         outer = np.maximum(side, ends)
@@ -904,7 +982,17 @@ class TransformedField(GeometryField):
         self.extent = self._move_extent(_extent(field))
         self.bounds = _cell_bounds(*self.extent) if self.extent is not None else None
         self.lipschitz_bound = field.lipschitz_bound
+        self._offset_uses_signed = field._offset_uses_signed
         self.is_closed_shell = field.is_closed_shell
+        transforms = []
+        for name in field.symmetry_transforms:
+            kind, separator, axis = name.partition("_")
+            if axis in AXES:
+                direction = np.abs(matrix[:, AXES.index(axis)])
+                i = int(direction.argmax())
+                if np.allclose(direction, np.eye(3)[i], atol=1e-12, rtol=0):
+                    transforms.append(kind + separator + AXES[i])
+        self.symmetry_transforms = tuple(transforms)
 
     def _move_extent(
         self, box: tuple[np.ndarray, np.ndarray] | None,
@@ -919,14 +1007,20 @@ class TransformedField(GeometryField):
     def _local(self, points: np.ndarray) -> np.ndarray:
         return (points - self._origin) @ self._matrix
 
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._move_extent(self._field._positive_extent(level))
+
     def eval_signed(self, points: np.ndarray) -> np.ndarray:
         return self._field.eval_signed(self._local(points))
+
+    def _offset_distance(self, points: np.ndarray, signed: np.ndarray) -> np.ndarray:
+        return self._field._offset_distance(self._local(points), signed)
 
     def eval_normal(self, points: np.ndarray) -> np.ndarray:
         return self._field.eval_normal(self._local(points)) @ self._matrix.T
 
     def material_roles(self, points: np.ndarray, default: str) -> np.ndarray:
-        return self._field.material_roles(self._local(points), default)
+        return self._field.material_roles(self._local(points), self.role or default)
 
     def protected_interior_points(self) -> tuple[Point, ...]:
         return tuple(tuple(np.asarray(point) @ self._matrix.T + self._origin)
@@ -939,15 +1033,626 @@ class TransformedField(GeometryField):
         return self._field.eval_interior_cavity(self._local(points))
 
 
+class TransformField(TransformedField):
+    """度数の yaw (Y)、pitch (X)、roll (Z)、または軸角で子を剛体変換する。
+
+    Euler 角は roll、pitch、yaw の順に適用する。translation は回転前の座標系で指定する。
+    """
+
+    def __init__(
+        self, child: GeometryField, *, yaw: float = 0, pitch: float = 0, roll: float = 0,
+        axis: Point | None = None, angle_deg: float | None = None,
+        matrix: Sequence[Sequence[float]] | None = None, pivot: Point = (0, 0, 0),
+        translation: Point = (0, 0, 0),
+    ) -> None:
+        center, shift = np.asarray(pivot, dtype=float), np.asarray(translation, dtype=float)
+        if center.shape != (3,) or shift.shape != (3,) or not np.isfinite([center, shift]).all():
+            raise WorldForgeError("transform の pivot と translation は有限の 3D 座標が必要です")
+        axis_angle = axis is not None or angle_deg is not None
+        if sum((matrix is not None, axis_angle, bool(yaw or pitch or roll))) > 1:
+            raise WorldForgeError("transform の回転は Euler 角、軸角、行列のいずれかで指定してください")
+        if matrix is not None:
+            rotation = np.asarray(matrix, dtype=float)
+            if (rotation.shape != (3, 3) or not np.isfinite(rotation).all()
+                or not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-10, rtol=0)
+                or not math.isclose(float(np.linalg.det(rotation)), 1, abs_tol=1e-10)):
+                raise WorldForgeError("transform の matrix は 3×3 の回転行列が必要です")
+        elif axis_angle:
+            direction = np.asarray(axis, dtype=float)
+            length = np.linalg.norm(direction)
+            if (direction.shape != (3,) or not 0 < length < math.inf
+                or angle_deg is None or not math.isfinite(angle_deg)):
+                raise WorldForgeError("transform の axis と angle_deg が不正です")
+            rotation = Rotation.from_rotvec(direction / length * math.radians(angle_deg)).as_matrix()
+        else:
+            if not np.isfinite([yaw, pitch, roll]).all():
+                raise WorldForgeError("transform の回転角は有限数が必要です")
+            rotation = Rotation.from_euler("YXZ", [yaw, pitch, roll], degrees=True).as_matrix()
+        rotation = rotation.round(15)
+        super().__init__(child, rotation, tuple(center + rotation @ (shift - center)))
+
+
+class Polygon2DOffsetField(GeometryField):
+    """輪郭と穴の符号付き距離を offset だけ移動し、center から両側へ押し出す。
+
+    頂点は押出軸を除いた座標軸順の相対座標。正の offset は占有領域を広げる。
+    """
+
+    lipschitz_bound = 1.0
+
+    def __init__(
+        self, vertices: Sequence[Sequence[float]], height: float, *, offset: float = 0,
+        holes: Sequence[Sequence[Sequence[float]]] = (), axis: str = "y",
+        center: Point = (0, 0, 0),
+    ) -> None:
+        try:
+            self._rings = []
+            self._center = np.asarray(center, dtype=float)
+            self._axis = AXES.index(axis)
+            self._plane = tuple(i for i in range(3) if i != self._axis)
+            if (self._center.shape != (3,) or not np.isfinite(self._center).all()
+                or not math.isfinite(offset) or not 0 < height < math.inf):
+                raise ValueError("center、offset と正の height に有限数が必要です")
+            self._offset, self._half = offset, height / 2
+            self._offset_uses_signed = offset == 0
+            for ring in (vertices, *holes):
+                points = np.asarray(ring, dtype=float)
+                if len(points) > 3 and np.array_equal(points[0], points[-1]):
+                    points = points[:-1]
+                points = _Profile({"type": "polygon", "vertices": points}).vertices
+                self._rings.append(points)
+            outer, *inner = self._rings
+            for i, ring in enumerate(inner):
+                if _polygon_distance(ring[:1], outer, np.ones(2))[0] >= 0:
+                    raise ValueError("穴は外周の内部に必要です")
+                for other in (outer, *inner[:i]):
+                    if any(
+                        _segments_intersect(a, b, c, d)
+                        for a, b in zip(ring, np.roll(ring, -1, axis=0), strict=True)
+                        for c, d in zip(other, np.roll(other, -1, axis=0), strict=True)
+                    ):
+                        raise ValueError("外周または穴の辺が交差しています")
+                    if other is not outer and (
+                        _polygon_distance(ring[:1], other, np.ones(2))[0] < 0
+                        or _polygon_distance(other[:1], ring, np.ones(2))[0] < 0
+                    ):
+                        raise ValueError("穴の内部が重なっています")
+            lo, hi = outer.min(axis=0) - offset, outer.max(axis=0) + offset
+            if np.any(lo >= hi) or (offset < 0 and not self._erosion_survives(lo, hi)):
+                raise ValueError("offset により輪郭の占有領域が消滅しました")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise WorldForgeError(f"polygon_offset の入力が不正です: {exc}") from exc
+        self.extent = self._center - self._half, self._center + self._half
+        self.extent[0][list(self._plane)] = self._center[list(self._plane)] + lo
+        self.extent[1][list(self._plane)] = self._center[list(self._plane)] + hi
+        self.bounds = _cell_bounds(*self.extent)
+
+    def _section(self, points: np.ndarray) -> np.ndarray:
+        outer, *holes = self._rings
+        signed = _polygon_distance(points, outer, np.ones(2))
+        for hole in holes:
+            signed = np.maximum(signed, -_polygon_distance(points, hole, np.ones(2)))
+        return signed - self._offset
+
+    def _erosion_survives(self, lo: np.ndarray, hi: np.ndarray) -> bool:
+        if self._section(((lo + hi) / 2)[None, :])[0] < 0:
+            return True
+        # 浸食境界は辺に平行な線分と頂点を中心とする円弧からなる。
+        # 交点で切った各区間の占有側を調べ、細い島と幅ゼロの残骸を区別する。
+        radius = -self._offset
+        vertices = np.concatenate(self._rings)
+        edges = np.concatenate([np.roll(ring, -1, axis=0) - ring for ring in self._rings])
+        lengths = np.linalg.norm(edges, axis=1)
+        direction = edges / lengths[:, None]
+        normals = np.column_stack((-direction[:, 1], direction[:, 0]))
+        starts = np.concatenate((vertices + radius * normals, vertices - radius * normals))
+        directions = np.tile(direction, (2, 1))
+        normals = np.concatenate((normals, -normals))
+
+        def has_material(points: np.ndarray, inward: np.ndarray) -> bool:
+            tolerance = np.spacing(max(radius, float(np.max(np.abs(vertices))))) * 16
+            active = np.abs(self._section(points)) <= tolerance
+            points, inward = points[active], inward[active]
+            step = radius / 16
+            while len(points) and step > tolerance:
+                if np.any(self._section(points + step * inward) < -tolerance):
+                    return True
+                step /= 16
+            return False
+
+        for start, tangent, normal, length in zip(starts, directions, normals, np.tile(lengths, 2), strict=True):
+            cross = _cross2(tangent, directions)
+            active = cross != 0
+            line_hits = _cross2(starts[active] - start, directions[active]) / cross[active]
+            delta = vertices - start
+            projected, height = delta @ tangent, _cross2(tangent, delta)
+            active = np.abs(height) <= radius
+            gap = np.sqrt(np.maximum(radius ** 2 - height[active] ** 2, 0))
+            cuts = np.unique(np.clip(np.r_[0, length, line_hits, projected[active] - gap, projected[active] + gap],
+                                     0, length))
+            mid = (cuts[:-1] + cuts[1:]) / 2
+            points = start + mid[:, None] * tangent
+            if has_material(points, np.broadcast_to(normal, points.shape)):
+                return True
+        for center in vertices:
+            delta = vertices - center
+            distance = np.linalg.norm(delta, axis=1)
+            active = (distance > 0) & (distance <= 2 * radius)
+            angles = np.arctan2(delta[active, 1], delta[active, 0])
+            spread = np.arccos(np.clip(distance[active] / (2 * radius), 0, 1))
+            height = np.sum((starts - center) * normals, axis=1)
+            active = np.abs(height) <= radius
+            angles_line = np.arctan2(normals[active, 1], normals[active, 0])
+            spread_line = np.arccos(np.clip(height[active] / radius, -1, 1))
+            cuts = np.unique(np.r_[0, 2 * np.pi, np.mod(
+                np.r_[angles - spread, angles + spread, angles_line - spread_line, angles_line + spread_line],
+                2 * np.pi,
+            )])
+            mid = (cuts[:-1] + cuts[1:]) / 2
+            radial = np.column_stack((np.cos(mid), np.sin(mid)))
+            if has_material(center + radius * radial, radial):
+                return True
+        return False
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        delta = points - self._center
+        side = self._section(delta[:, self._plane])
+        cap = np.abs(delta[:, self._axis]) - self._half
+        return np.hypot(np.maximum(side, 0), np.maximum(cap, 0)) + np.minimum(np.maximum(side, cap), 0)
+
+
+class OffsetShellField(GeometryField):
+    """子の内側に殻を作り、適応細分化で検出した空洞ごとに代表点を保持する。
+
+    内部距離が厳密でない場は勾配ノルムで距離を一次補正する。
+    """
+
+    def __init__(self, child: GeometryField, thickness: float) -> None:
+        if not 0 < thickness < math.inf:
+            raise WorldForgeError("offset_shell の thickness は有限の正数が必要です")
+        self._child, self._thickness = child, thickness
+        self.extent, self.bounds = _extent(child), child.bounds
+        if child._offset_uses_signed:
+            self.lipschitz_bound = child.lipschitz_bound
+        self.symmetry_transforms = child.symmetry_transforms
+        seeds, regions = [], []
+        for field in self._search_fields(child):
+            box = _extent(field)
+            if box is None:
+                continue
+            lo, hi = box
+            if self.lipschitz_bound:
+                inset = thickness / self.lipschitz_bound
+                lo, hi = lo + inset, hi - inset
+            if np.all(lo < hi):
+                found = self._find_seeds(field, lo, hi)
+                if found:
+                    seeds.extend(found)
+                    regions.append((lo, hi))
+        self._seeds = tuple(seeds)
+        self._cavity_bounds = _merge_extents(regions)
+        self.is_closed_shell = bool(self._seeds)
+
+    @staticmethod
+    def _search_fields(field: GeometryField) -> Sequence[GeometryField]:
+        if type(field) is UnionField:
+            left, right = _extent(field.left), _extent(field.right)
+            if left is not None and right is not None and _disjoint(left, right):
+                return (*OffsetShellField._search_fields(field.left), *OffsetShellField._search_fields(field.right))
+        return (field,)
+
+    def _inner(
+        self, points: np.ndarray, field: GeometryField, signed: np.ndarray,
+    ) -> np.ndarray:
+        inner = signed + self._thickness
+        if not field._offset_uses_signed:
+            inside = signed < 0
+            if np.any(inside):
+                inner[inside] = field._offset_distance(points[inside], signed[inside]) + self._thickness
+        return inner
+
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._child._positive_extent(level)
+
+    def _find_seeds(self, field: GeometryField, lo: np.ndarray, hi: np.ndarray) -> tuple[Point, ...]:
+        if type(field) in (BoxField, SphereField):
+            center = ((lo + hi) / 2)[None, :]
+            return (tuple(center[0]),) if field.eval_signed(center)[0] < -self._thickness else ()
+        bound = field.lipschitz_bound
+        if bound is None:
+            return self._sample_cavities(field, lo, hi)
+        uses_signed = field._offset_uses_signed
+        size = hi - lo
+        resolution = 1 / (32 if uses_signed else 4)
+        indices = np.zeros((1, 3), dtype=int)
+        divisions = [(1, 1, 1)]
+        leaves: list[tuple[int, int, int, int]] = []
+        samples, distances = [], []
+        while len(indices):
+            centers = lo + (indices + 0.5) * size
+            signed = field.eval_signed(centers)
+            reach = bound * np.linalg.norm(size) / 2
+            interior = signed + reach < -self._thickness * max(1, bound)
+            exterior = signed - reach >= (-self._thickness if uses_signed else 0)
+            last = size.max() <= resolution
+            selected = ~exterior if last else interior
+            if np.any(selected):
+                centers = centers[selected]
+                inner = self._inner(centers, field, signed[selected])
+                inside = inner < 0
+                leaves.extend((len(divisions) - 1, *idx) for idx in indices[selected][inside].tolist())
+                samples.append(centers[inside])
+                distances.append(inner[inside])
+            if last:
+                break
+            factors = (size > resolution).astype(int) + 1
+            offsets = np.array(list(product(*(range(factor) for factor in factors))))
+            indices = (indices[~(interior | exterior), None, :] * factors + offsets).reshape(-1, 3)
+            size /= factors
+            divisions.append(tuple(count * int(factor) for count, factor in zip(divisions[-1], factors)))
+        if not leaves:
+            return ()
+        components = self._cavity_components(leaves, divisions)
+        points, inner = np.concatenate(samples), np.concatenate(distances)
+        best = {}
+        for i, component in enumerate(components):
+            if component not in best or inner[i] < inner[best[component]]:
+                best[component] = i
+        return tuple(tuple(points[i]) for i in best.values())
+
+    def _sample_cavities(self, field: GeometryField, lo: np.ndarray, hi: np.ndarray) -> tuple[Point, ...]:
+        # 上界なしでは枝刈りできないため、格子の評価点と差分用の配列を分割する。
+        shape = tuple(np.ceil(4 * (hi - lo)).astype(int))
+        step = (hi - lo) / shape
+        inner = np.empty(math.prod(shape))
+        for start in range(0, len(inner), 16384):
+            end = min(start + 16384, len(inner))
+            indices = np.column_stack(np.unravel_index(np.arange(start, end), shape))
+            points = lo + (indices + 0.5) * step
+            inner[start:end] = self._inner(points, field, field.eval_signed(points))
+        inner = inner.reshape(shape)
+        components, count = label(inner < 0)
+        if not count:
+            return ()
+        positions = minimum_position(inner, components, np.arange(1, count + 1))
+        return tuple(tuple(lo + (np.array(index) + 0.5) * step) for index in positions)
+
+    @staticmethod
+    def _cavity_components(
+        leaves: Sequence[tuple[int, int, int, int]], divisions: Sequence[tuple[int, int, int]],
+    ) -> np.ndarray:
+        # 細分化の深さが異なる葉も、面を共有する隣接箱として連結する。
+        positions = {key: i for i, key in enumerate(leaves)}
+        rows, cols = [], []
+        for i, (depth, x, y, z) in enumerate(leaves):
+            for axis in range(3):
+                for step in (-1, 1):
+                    neighbor = [x, y, z]
+                    neighbor[axis] += step
+                    if not 0 <= neighbor[axis] < divisions[depth][axis]:
+                        continue
+                    a, b, c = neighbor
+                    for level in range(depth, -1, -1):
+                        j = positions.get((level, a, b, c))
+                        if j is not None:
+                            rows.append(i)
+                            cols.append(j)
+                            break
+                        if level:
+                            nx, ny, nz = divisions[level]
+                            px, py, pz = divisions[level - 1]
+                            a, b, c = a * px // nx, b * py // ny, c * pz // nz
+        adjacency = coo_array((np.ones(len(rows), dtype=bool), (rows, cols)),
+                              shape=(len(leaves), len(leaves))).tocsr()
+        return connected_components(adjacency, directed=False)[1]
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        outer = self._child.eval_signed(points)
+        return np.maximum(outer, -self._inner(points, self._child, outer))
+
+    def material_roles(self, points: np.ndarray, default: str) -> np.ndarray:
+        return self._child.material_roles(points, self.role or default)
+
+    def protected_interior_points(self) -> tuple[Point, ...]:
+        return self._seeds
+
+    def cavity_extent(self) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._cavity_bounds
+
+    def eval_interior_cavity(self, points: np.ndarray) -> np.ndarray | None:
+        if not self.is_closed_shell:
+            return None
+        return self._inner(points, self._child, self._child.eval_signed(points))
+
+
+class SmoothUnionField(UnionField):
+    """幅 k の多項式で和集合の接合部を丸める。"""
+
+    _reach = 0.25
+
+    def __init__(self, left: GeometryField, right: GeometryField, k: float, *, role: str | None = None) -> None:
+        if not 0 < k < math.inf:
+            raise WorldForgeError("接合の k は有限の正数が必要です")
+        self.k = k
+        super().__init__(left, right, role=role)
+        self._offset_uses_signed = False
+        self._cavities = [
+            field for field in self._cavities
+            if (other := (right if field is left else left)._positive_extent(k)) is None
+            or _disjoint(field.cavity_extent(), other)
+        ]
+        self._set_extent(self._positive_extent(0))
+
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        # 接合で符号が変わる点は、少なくとも片方の場の正の等値面内にある。
+        return super()._positive_extent(level + self._reach * self.k)
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        a, b = self._values(points)
+        weight = np.maximum(1 - np.abs(a - b) / self.k, 0)
+        return np.minimum(a, b) - 0.25 * self.k * weight ** 2
+
+    eval_normal = GeometryField.eval_normal
+    _offset_distance = GeometryField._offset_distance
+
+
+class ChamferUnionField(SmoothUnionField):
+    """幅 k の斜面で和集合の接合部を面取りする。"""
+
+    _reach = 0.5
+
+    def __init__(self, left: GeometryField, right: GeometryField, k: float, *, role: str | None = None) -> None:
+        super().__init__(left, right, k, role=role)
+        if self.lipschitz_bound is not None:
+            self.lipschitz_bound *= math.sqrt(2)
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        a, b = self._values(points)
+        return np.minimum(np.minimum(a, b), (a + b - self.k) / math.sqrt(2))
+
+
+def _rounded_polyline(points: np.ndarray, closed: bool, radius: float) -> np.ndarray:
+    if radius == 0:
+        return np.vstack((points, points[0])) if closed else points
+    rounded = []
+    for i, point in enumerate(points):
+        if not closed and i in (0, len(points) - 1):
+            rounded.append(point[None, :])
+            continue
+        before, after = points[i - 1] - point, points[(i + 1) % len(points)] - point
+        a, b = np.linalg.norm(before), np.linalg.norm(after)
+        before, after = before / a, after / b
+        angle = math.acos(np.clip(before @ after, -1, 1))
+        if angle > math.pi - 1e-7:
+            rounded.append(point[None, :])
+            continue
+        if angle < 1e-7:
+            raise ValueError("fillet_radius を適用する角で経路が逆向きに重なっています")
+        tangent = min(radius / math.tan(angle / 2), 0.49 * min(a, b))
+        start, end = point + tangent * before, point + tangent * after
+        center = point + tangent * (before + after) / (1 + before @ after)
+        turn = math.pi - angle
+        normal = np.cross(-before, after)
+        normal /= np.linalg.norm(normal)
+        angles = np.linspace(0, turn, math.ceil(turn / (math.pi / 60)) + 1)
+        arc = center + Rotation.from_rotvec(angles[:, None] * normal).apply(start - center)
+        arc[-1] = end
+        rounded.append(arc)
+    result = np.concatenate(rounded)
+    return np.vstack((result, result[0])) if closed else result
+
+
+def _sample_sweep_path(path: Mapping[str, Any], closed: bool) -> np.ndarray:
+    kind = path["type"]
+    if kind in ("arc", "helix"):
+        center = np.asarray(path["center"], dtype=float)
+        axis = np.array(path.get("axis", (0, 1, 0)), dtype=float)
+        start = float(path.get("start_angle_deg", 0))
+        angle = float(path.get("sweep_angle_deg", 360))
+        radius, pitch = float(path["radius"]), float(path.get("pitch", 0))
+        if (axis.shape != (3,) or center.shape != (3,) or not np.isfinite([axis, center]).all()
+            or not np.isfinite([start, angle, radius, pitch]).all()
+            or not 0 < np.linalg.norm(axis) < math.inf or radius <= 0 or angle == 0):
+            raise ValueError("円弧と螺旋には有限の軸、中心、角度、高さと正の半径が必要です")
+        if closed and (abs(angle) != 360 or pitch != 0):
+            raise ValueError("閉経路の円弧と螺旋は一周し、pitch が 0 である必要があります")
+        axis /= np.linalg.norm(axis)
+        reference = np.eye(3)[int(np.argmin(np.abs(axis)))]
+        u = reference - (reference @ axis) * axis
+        u /= np.linalg.norm(u)
+        v = np.cross(axis, u)
+        t = np.linspace(0, 1, max(2, math.ceil(abs(angle) / 3)) + 1)
+        theta = np.deg2rad(start + angle * t)
+        points = center + radius * (np.cos(theta)[:, None] * u + np.sin(theta)[:, None] * v)
+        points += (pitch * angle / 360 * t)[:, None] * axis
+        if closed:
+            points[-1] = points[0]
+        return points
+
+    points = np.asarray(path["points"], dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
+        raise ValueError("経路には有限の 3D 座標が 2 点以上必要です")
+    if kind == "spline" and path.get("spline", "catmull_rom") == "cubic_bezier":
+        if len(points) < 4 or (len(points) - 1) % 3 or (closed and not np.array_equal(points[0], points[-1])):
+            raise ValueError("cubic_bezier は 3n+1 点と、閉経路では同じ始終点が必要です")
+        t = np.linspace(0, 1, 33)[:, None]
+        weights = np.concatenate(((1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t ** 2 * (1 - t), t ** 3), axis=1)
+        spans = [weights @ points[i:i + 4] for i in range(0, len(points) - 1, 3)]
+        return np.concatenate([*(span[:-1] for span in spans), spans[-1][-1:]])
+    if closed and np.array_equal(points[0], points[-1]):
+        points = points[:-1]
+    if closed and len(points) < 3:
+        raise ValueError("閉経路には異なる 3 点以上が必要です")
+    segments = np.diff(np.vstack((points, points[0])) if closed else points, axis=0)
+    if np.any(np.linalg.norm(segments, axis=1) == 0):
+        raise ValueError("経路の連続する点は異なる必要があります")
+    if kind == "polyline":
+        radius = float(path.get("fillet_radius", 0))
+        if not 0 <= radius < math.inf:
+            raise ValueError("fillet_radius は有限の非負数が必要です")
+        return _rounded_polyline(points, closed, radius)
+    if kind != "spline" or path.get("spline", "catmull_rom") != "catmull_rom":
+        raise ValueError("経路の種別が不正です")
+    if closed:
+        tangent = (segments + np.roll(segments, 1, axis=0)) / 2
+        points, tangent = np.vstack((points, points[0])), np.vstack((tangent, tangent[0]))
+    else:
+        tangent = np.vstack((segments[0], (segments[1:] + segments[:-1]) / 2, segments[-1]))
+    knots = np.arange(len(points))
+    curve = CubicHermiteSpline(knots, points, tangent)
+    return curve(np.linspace(0, knots[-1], knots[-1] * 32 + 1))
+
+
+class CurveSweepField(GeometryField):
+    """弧長比 t に沿って断面を展開する。scale と twist_deg は線形補間する。
+
+    閉経路では端点の倍率とねじれを一致させる。螺旋の pitch は一周あたりの軸方向変位。
+    円弧の開始方向は回転軸に最も垂直なワールド軸を回転平面へ射影して求める。
+    """
+
+    def __init__(
+        self, path: Mapping[str, Any], profile: Mapping[str, Any], *, closed: bool = False,
+        up: Point | None = None, scale: Sequence[float] = (1, 1), twist_deg: float = 0,
+        keyframes: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        try:
+            self._initialize(path, profile, closed, up, scale, twist_deg, keyframes)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise WorldForgeError(f"curve_sweep の入力が不正です: {exc}") from exc
+
+    def _initialize(
+        self, path: Mapping[str, Any], profile: Mapping[str, Any], closed: bool, up: Point | None,
+        scale: Sequence[float], twist_deg: float, keyframes: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self._points = _sample_sweep_path(path, closed)
+        self._closed = closed
+        self._edges = np.diff(self._points, axis=0)
+        lengths = np.linalg.norm(self._edges, axis=1)
+        if not np.all(np.isfinite(lengths) & (lengths > 0)):
+            raise ValueError("経路の区間長は有限の正数が必要です")
+        self._lengths = lengths
+        self._arc_lengths = np.r_[0, np.cumsum(lengths)]
+        self._total_length = float(self._arc_lengths[-1])
+        if not math.isfinite(self._total_length):
+            raise ValueError("経路の全長は有限の正数が必要です")
+        self._arc = self._arc_lengths / self._total_length
+        directions = self._edges / lengths[:, None]
+        ends = directions[0], directions[-1]
+        if closed:
+            ends = (directions[0] + directions[-1],) * 2
+        tangents = np.vstack((ends[0], directions[:-1] + directions[1:], ends[1]))
+        if np.any(np.linalg.norm(tangents, axis=1) < 1e-10):
+            raise ValueError("経路の折返しには方向を定められる曲がり角が必要です")
+        self._tangents = _unit_vectors(tangents)
+        self._u = self._transport(up, closed)
+        self._profile = _Profile(profile)
+        frames = keyframes or ({"t": 0}, {"t": 1})
+        self._keys = np.array([key["t"] for key in frames], dtype=float)
+        self._params = np.array([
+            (*key.get("scale", scale), key.get("twist_deg", twist_deg)) for key in frames
+        ], dtype=float)
+        if (self._keys[0] != 0 or self._keys[-1] != 1 or not np.all(np.diff(self._keys) > 0)
+            or self._params.shape != (len(frames), 3) or not np.isfinite(self._params).all()
+            or np.any(self._params[:, :2] <= 0)):
+            raise ValueError("t は 0 から 1 の昇順で、scale は正の 2 要素、twist_deg は有限数が必要です")
+        if closed and (not np.array_equal(self._params[0, :2], self._params[-1, :2])
+                       or not math.isclose(math.remainder(self._params[-1, 2] - self._params[0, 2], 360), 0)):
+            raise ValueError("閉経路の始終点で scale と twist_deg を一致させてください")
+        self._offset_uses_signed = (
+            not closed and np.all(directions == directions[0])
+            and np.all(self._params == self._params[0])
+        )
+        if self._offset_uses_signed:
+            self.lipschitz_bound = 1.0
+        self._radius = float(np.linalg.norm(self._profile.size * self._params[:, :2].max(axis=0)))
+        self.extent = self._points.min(axis=0) - self._radius, self._points.max(axis=0) + self._radius
+        self.bounds = _cell_bounds(*self.extent)
+
+    def _transport(self, up: Point | None, closed: bool) -> np.ndarray:
+        tangent = self._tangents
+        reference = np.eye(3)[1 if abs(tangent[0, 1]) < 0.9 else 2] if up is None else np.asarray(up, float)
+        if reference.shape != (3,) or not np.isfinite(reference).all():
+            raise ValueError("up は有限の 3D ベクトルが必要です")
+        initial = np.cross(tangent[0], reference)
+        norm = np.linalg.norm(initial)
+        if not 0 < norm < math.inf:
+            raise ValueError("up は経路の始点接線と平行にできません")
+        u = np.empty_like(tangent)
+        u[0] = initial / norm
+        cross = np.cross(tangent[:-1], tangent[1:])
+        sine = np.linalg.norm(cross, axis=1)
+        cosine = np.sum(tangent[:-1] * tangent[1:], axis=1)
+        rotations = Rotation.from_rotvec(_unit_vectors(cross) * np.arctan2(sine, cosine)[:, None])
+        for i, rotation in enumerate(rotations):
+            u[i + 1] = rotation.apply(u[i])
+        if closed:
+            angle = math.atan2(tangent[0] @ np.cross(u[-1], u[0]), u[-1] @ u[0])
+            u = Rotation.from_rotvec(tangent * (angle * self._arc)[:, None]).apply(u)
+        return u
+
+    def _section(self, points: np.ndarray, segments: np.ndarray, fractions: np.ndarray) -> np.ndarray:
+        f = fractions[:, None]
+        tangent = _unit_vectors((1 - f) * self._tangents[segments] + f * self._tangents[segments + 1])
+        u = (1 - f) * self._u[segments] + f * self._u[segments + 1]
+        u = _unit_vectors(u - np.sum(u * tangent, axis=1, keepdims=True) * tangent)
+        v = np.cross(u, tangent)
+        t = self._arc[segments] + fractions * self._lengths[segments] / self._total_length
+        params = np.column_stack([np.interp(t, self._keys, values) for values in self._params.T])
+        angle = np.deg2rad(params[:, 2])
+        cos, sin = np.cos(angle), np.sin(angle)
+        delta = points - self._points[segments] - f * self._edges[segments]
+        x, y = np.sum(delta * u, axis=1), np.sum(delta * v, axis=1)
+        return self._profile.signed(np.column_stack((x * cos + y * sin, y * cos - x * sin)), params[:, :2])
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        values = np.empty(len(points))
+        batch_size = max(1, 65536 // len(self._edges))
+        for start in range(0, len(points), batch_size):
+            batch = points[start:start + batch_size]
+            delta = batch[:, None, :] - self._points[:-1]
+            chord = np.clip(np.einsum("ijk,jk->ij", delta, self._edges) / self._lengths ** 2, 0, 1)
+            distance = np.linalg.norm(delta - chord[..., None] * self._edges, axis=2)
+            # 断面が届く全区間を比較し、経路が接近しても別の枝を見落とさない。
+            rows, segments = np.nonzero(distance <= np.maximum(self._radius, distance.min(axis=1, keepdims=True)))
+            left = delta[rows, segments]
+            edge = self._edges[segments]
+            a, b = self._tangents[segments], self._tangents[segments + 1]
+            begin = np.sum(left * a, axis=1)
+            end = np.sum((left - edge) * b, axis=1)
+            # 線形補間した接線と残差が直交する位置を二次方程式で求める。
+            linear = np.sum(left * (b - a) - edge * a, axis=1)
+            quadratic = -np.sum(edge * (b - a), axis=1)
+            slope = -linear + np.sqrt(np.maximum(linear ** 2 - 4 * quadratic * begin, 0))
+            fraction = np.divide(2 * begin, slope, out=chord[rows, segments], where=slope > 0)
+            fraction = np.where(begin <= 0, 0, np.where(end >= 0, 1, np.clip(fraction, 0, 1)))
+            signed = self._section(batch[rows], segments, fraction)
+            outside = (begin < 0) | (end > 0)
+            signed[outside] = np.maximum(signed[outside], np.maximum(-begin[outside], end[outside]))
+            if not self._closed:
+                arc = self._arc_lengths[segments] + fraction * self._lengths[segments]
+                signed = np.maximum(signed, np.maximum(-arc, arc - self._total_length))
+            result = np.full(len(batch), np.inf)
+            np.minimum.at(result, rows, signed)
+            values[start:start + len(batch)] = result
+        return values
+
+
 def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
     """スキーマ検証済みの幾何木を部品の相対座標で連続場へ変換する。"""
     args = dict(node)
     kind, role = args.pop("type"), args.pop("role", None)
     try:
-        if kind in ("union", "difference", "intersection"):
-            compose = {"union": UnionField, "difference": DifferenceField, "intersection": IntersectionField}[kind]
+        operations = {
+            "union": UnionField, "difference": DifferenceField, "intersection": IntersectionField,
+            "smooth_union": SmoothUnionField, "chamfer_union": ChamferUnionField,
+        }
+        if kind in operations:
+            compose = operations[kind]
+            options = {"k": args["k"]} if kind in ("smooth_union", "chamfer_union") else {}
             children = (build_geometry_field(child) for child in args["children"])
-            return reduce(lambda left, right: compose(left, right, role=role), children)
+            return reduce(lambda left, right: compose(left, right, role=role, **options), children)
+        if kind in ("offset_shell", "transform"):
+            args["child"] = build_geometry_field(args["child"])
         if kind == "arch":
             width, height, depth = args["width"], args["height"], args["depth"]
             thickness = args.get("thickness")
@@ -968,6 +1673,8 @@ def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
             constructor = {
                 "box": BoxField, "sphere": SphereField, "spherical_shell": SphereShellField,
                 "cylinder": CylinderField, "revolved": RevolvedField, "loft": LoftField,
+                "polygon_offset": Polygon2DOffsetField, "offset_shell": OffsetShellField,
+                "curve_sweep": CurveSweepField, "transform": TransformField,
             }[kind]
             field = constructor(**args)
         field.role = role

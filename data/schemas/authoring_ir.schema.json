@@ -622,6 +622,56 @@
       ],
       "unevaluatedProperties": false
     },
+    "GeometryRing": {
+      "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/GeometryPoint2" }
+    },
+    "SweepKeyframe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "type": "number", "minimum": 0, "maximum": 1 },
+        "scale": { "$ref": "#/$defs/GeometryPositivePair" },
+        "twist_deg": { "type": "number" }
+      }
+    },
+    "SweepPath": {
+      "type": "object",
+      "required": ["type"],
+      "unevaluatedProperties": false,
+      "oneOf": [
+        {
+          "required": ["points"],
+          "properties": {
+            "type": { "const": "polyline" },
+            "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryPoint3" } },
+            "fillet_radius": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "required": ["points"],
+          "properties": {
+            "type": { "const": "spline" },
+            "spline": { "enum": ["cubic_bezier", "catmull_rom"] },
+            "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryPoint3" } }
+          }
+        },
+        {
+          "required": ["center", "radius"],
+          "properties": {
+            "type": { "enum": ["arc", "helix"] },
+            "center": { "$ref": "#/$defs/GeometryPoint3" },
+            "axis": { "$ref": "#/$defs/GeometryPoint3" },
+            "radius": { "$ref": "#/$defs/GeometryLength" },
+            "start_angle_deg": { "type": "number" },
+            "sweep_angle_deg": { "type": "number" },
+            "pitch": { "type": "number", "description": "一周あたりの軸方向変位。helix で指定できる。" }
+          },
+          "if": { "properties": { "type": { "const": "arc" } } },
+          "then": { "not": { "required": ["pitch"] } }
+        }
+      ]
+    },
     "GeometryNode": {
       "type": "object",
       "required": ["type"],
@@ -711,6 +761,78 @@
           },
           "if": { "properties": { "type": { "const": "difference" } } },
           "then": { "properties": { "children": { "maxItems": 2 } } }
+        },
+        {
+          "description": "押出軸を除いたワールド軸順の輪郭・穴を指定し、center を中央として押し出す。正の offset は外周を広げ、穴を縮める。",
+          "required": ["vertices", "height"],
+          "properties": {
+            "type": { "const": "polygon_offset" },
+            "vertices": { "$ref": "#/$defs/GeometryRing" },
+            "holes": { "type": "array", "items": { "$ref": "#/$defs/GeometryRing" } },
+            "height": { "$ref": "#/$defs/GeometryLength" },
+            "offset": { "type": "number" },
+            "axis": { "enum": ["x", "y", "z"], "default": "y" },
+            "center": { "$ref": "#/$defs/GeometryPoint3" }
+          }
+        },
+        {
+          "required": ["child", "thickness"],
+          "properties": {
+            "type": { "const": "offset_shell" },
+            "child": { "$ref": "#/$defs/GeometryNode" },
+            "thickness": { "$ref": "#/$defs/GeometryLength" }
+          }
+        },
+        {
+          "description": "t は経路の弧長比。keyframes で倍率とねじれを補間する。",
+          "required": ["path", "profile"],
+          "properties": {
+            "type": { "const": "curve_sweep" },
+            "path": { "$ref": "#/$defs/SweepPath" },
+            "profile": { "$ref": "#/$defs/LoftProfile" },
+            "closed": { "type": "boolean" },
+            "up": { "$ref": "#/$defs/GeometryPoint3" },
+            "scale": { "$ref": "#/$defs/GeometryPositivePair" },
+            "twist_deg": { "type": "number" },
+            "keyframes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/SweepKeyframe" } }
+          }
+        },
+        {
+          "description": "平行移動後、pivot を中心に回転する。Euler 角は度数で roll (Z)、pitch (X)、yaw (Y) の順に適用する。",
+          "required": ["child"],
+          "dependentRequired": { "axis": ["angle_deg"], "angle_deg": ["axis"] },
+          "properties": {
+            "type": { "const": "transform" },
+            "child": { "$ref": "#/$defs/GeometryNode" },
+            "pivot": { "$ref": "#/$defs/GeometryPoint3" },
+            "translation": { "$ref": "#/$defs/GeometryPoint3" },
+            "yaw": { "type": "number" },
+            "pitch": { "type": "number" },
+            "roll": { "type": "number" },
+            "axis": { "$ref": "#/$defs/GeometryPoint3" },
+            "angle_deg": { "type": "number" },
+            "matrix": {
+              "type": "array", "minItems": 3, "maxItems": 3,
+              "items": { "$ref": "#/$defs/GeometryPoint3" }
+            }
+          },
+          "if": { "anyOf": [{ "required": ["axis"] }, { "required": ["matrix"] }] },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["yaw"] }, { "required": ["pitch"] }, { "required": ["roll"] },
+                { "required": ["axis", "matrix"] }
+              ]
+            }
+          }
+        },
+        {
+          "required": ["children", "k"],
+          "properties": {
+            "type": { "enum": ["smooth_union", "chamfer_union"] },
+            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNode" } },
+            "k": { "$ref": "#/$defs/GeometryLength" }
+          }
         }
       ],
       "unevaluatedProperties": false
