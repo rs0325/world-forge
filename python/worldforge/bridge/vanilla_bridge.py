@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import re
 import time
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 from typing import Any
 
-from worldforge.bridge.diff import AIR, BlockOp, is_air, is_block_entity
+from worldforge.bridge.diff import AIR, BlockOp, is_air, is_block_entity, support_positions
 from worldforge.bridge.mc_protocol_26_4_1 import (
     MC_DATA_VERSION,
     MC_PROTOCOL_VERSION,
@@ -44,7 +46,9 @@ from worldforge.bridge.protocol import (
     WorldSnapshot,
 )
 from worldforge.bridge.undo_journal import UnsafeBlockEntityOverwriteError
+from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.model.block import BlockState
+from worldforge.model.transform import DIRECTIONS, HORIZONTAL
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
 
@@ -158,6 +162,34 @@ def coalesce_x_runs(
         i = j
 
     return result
+
+
+def _support_first(ops: Sequence[BlockOp]) -> list[BlockOp]:
+    placements = {op.pos: op for op in ops if not is_air(op.state)}
+    if not placements or len(placements) != len(ops):
+        return list(ops)
+
+    pending = {}
+    dependents: dict[Vec3, list[Vec3]] = defaultdict(list)
+    for pos, op in placements.items():
+        supports = set(support_positions(pos, op.state)) & placements.keys()
+        pending[pos] = len(supports)
+        for support in supports:
+            dependents[support].append(pos)
+    ready = [(pos.y, pos.z, pos.x) for pos, count in pending.items() if count == 0]
+    heapify(ready)
+    ordered = []
+    while ready:
+        y, z, x = heappop(ready)
+        pos = Vec3(x, y, z)
+        ordered.append(placements.pop(pos))
+        for dependent in dependents[pos]:
+            pending[dependent] -= 1
+            if pending[dependent] == 0:
+                heappush(ready, (dependent.y, dependent.z, dependent.x))
+    # 流体など相互依存するセルは元の相内順序で配置する。
+    ordered.extend(op for op in ops if op.pos in placements)
+    return ordered
 
 
 def iter_chunk_tiles(
@@ -449,6 +481,39 @@ class VanillaProtocolBridge:
         """省略プロパティを MC 26.4.1 既定値で補完し、実サーバーの BlockState 表現と揃える。"""
         return self._get_registry().canonicalize(state)
 
+    def prepare_placement(
+        self, volume: BlockVolume, bounds: AABB, positions: Collection[Vec3] | None,
+        *, allow_strict_states: bool,
+    ) -> None:
+        """通常配置時の階段形状を、適用範囲と周囲の最終状態から解決する。"""
+        if allow_strict_states:
+            return
+        linker = AutoStateLinker(runtime_shapes={})
+        for pos, state in volume:
+            if not state.id.endswith("_stairs") or not bounds.contains(pos):
+                continue
+            if positions is not None and pos not in positions:
+                continue
+            shape = linker.stair_shape(pos, state, volume.get)
+            if shape != state.get("shape"):
+                volume.set(pos, state.with_property("shape", shape), volume.attributes(pos),
+                           source_id=volume.source_id_at(pos))
+
+    def placement_side_effects(
+        self, volume: BlockVolume, touched: Collection[Vec3],
+    ) -> dict[Vec3, BlockState]:
+        """通常更新で形状が変わる、直接操作の対象外にある既存階段を求める。"""
+        neighbors = {pos + DIRECTIONS[face] for pos in touched for face in HORIZONTAL}
+        linker = AutoStateLinker(runtime_shapes={})
+        expected = {}
+        for pos in neighbors.difference(touched):
+            state = volume.get(pos)
+            if state is not None and state.id.endswith("_stairs"):
+                shape = linker.stair_shape(pos, state, volume.get)
+                if shape != state.get("shape"):
+                    expected[pos] = state.with_property("shape", shape)
+        return expected
+
     def nbt_matches(
         self,
         actual: Mapping[str, Any] | None,
@@ -675,7 +740,8 @@ class VanillaProtocolBridge:
             raise UnsafeBlockEntityOverwriteError(unsafe_existing.keys(), unsafe_existing)
 
         # 2. X 方向連続 /fill 合体（順序厳守・タイルチャンク幅上限内）＋全コマンドの UTF-16 長検証
-        units = coalesce_x_runs(ops, max_chunk_span=self._effective_tile_side())
+        ordered = ops if suppress_updates else _support_first(ops)
+        units = coalesce_x_runs(ordered, max_chunk_span=self._effective_tile_side())
         plan: list[tuple[tuple[BlockOp, ...], list[str]]] = []
         for unit in units:
             if isinstance(unit, FillRun):

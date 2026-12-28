@@ -1637,6 +1637,221 @@ class CurveSweepField(GeometryField):
         return values
 
 
+class DeformField(GeometryField):
+    """子の連続座標を局所変形する。区間と遷移幅はブロック単位、角度は度数。"""
+
+    def __init__(
+        self, child: GeometryField, operation: str, *, axis: str = "y",
+        t_start: float | None = None, t_end: float | None = None,
+        transition: float | None = None, mask: Mapping[str, Any] | None = None,
+        amount: float | None = None, angle_deg: float | None = None,
+        direction: Point | None = None, pivot: Point | None = None,
+    ) -> None:
+        self.child = child
+        self.operation = operation
+        self.axis = AXES.index(axis)
+        self.cross = ((self.axis + 1) % 3, (self.axis + 2) % 3)
+        box = _extent(child)
+        center = (box[0] + box[1]) / 2 if box is not None else np.zeros(3)
+        self.mask = dict(mask) if mask is not None else None
+        if mask is None:
+            if t_start is None or t_end is None:
+                raise ValueError("t_start と t_end を指定してください")
+            lo, hi = t_start, t_end
+            width = (hi - lo) / 2
+        else:
+            if t_start is not None or t_end is not None:
+                raise ValueError("区間と mask は同時に指定できません")
+            if mask["type"] == "sphere":
+                self.mask_center = np.asarray(mask["center"], dtype=float)
+                width = float(mask["radius"])
+                self.mask_radius = width
+                mask_lo, mask_hi = self.mask_center - width, self.mask_center + width
+            elif mask["type"] == "box":
+                mask_lo, mask_hi = (np.asarray(mask[key], dtype=float) for key in ("minimum", "maximum"))
+                width = float(np.min(mask_hi - mask_lo)) / 2
+            else:
+                raise ValueError("mask.type は sphere または box を指定してください")
+            self.mask_lo, self.mask_hi = mask_lo, mask_hi
+            lo, hi = mask_lo[self.axis], mask_hi[self.axis]
+            if not np.all(np.isfinite([mask_lo, mask_hi])):
+                raise ValueError("mask の範囲は有限である必要があります")
+        self.transition = width if transition is None else transition
+        if not all(map(math.isfinite, (lo, hi, width, self.transition))) or not 0 < self.transition <= width:
+            raise ValueError("区間または mask の範囲と transition が不正です")
+        self.start, self.end = lo, hi
+        center[self.axis] = lo + (hi - lo) / 2
+        self.pivot = center if pivot is None else np.asarray(pivot, dtype=float)
+        if not np.all(np.isfinite(self.pivot)):
+            raise ValueError("pivot は有限である必要があります")
+
+        if operation in ("taper", "bulge"):
+            if amount is None or not math.isfinite(amount) or not -0.95 <= amount <= 19:
+                raise ValueError("amount によりスケールが非正または極端になります")
+            self.strength = amount
+        elif operation in ("twist", "bend"):
+            if angle_deg is None or not math.isfinite(angle_deg):
+                raise ValueError("有限の angle_deg を指定してください")
+            self.strength = math.radians(angle_deg)
+        else:
+            raise ValueError(f"不明な変形です: {operation}")
+
+        region = (self.mask_lo, self.mask_hi) if mask is not None else box
+        radial = 0.0 if region is None else float(np.linalg.norm(
+            np.maximum(abs(region[0] - self.pivot), abs(region[1] - self.pivot))[list(self.cross)]
+        ))
+        gradient = 1.5 / self.transition
+        if mask is not None and mask["type"] == "box":
+            gradient *= math.sqrt(3)
+        strength = abs(self.strength)
+        self.contraction = 0.0
+        pad = np.zeros(3)
+        if operation == "bend":
+            axis_vector = np.eye(3)[self.axis]
+            heading = np.eye(3)[self.cross[0]] if direction is None else np.asarray(direction, dtype=float)
+            heading = heading - heading[self.axis] * axis_vector
+            length = np.linalg.norm(heading)
+            if not math.isfinite(length) or length == 0:
+                raise ValueError("direction は曲げ軸と平行にできません")
+            self.direction = heading / length
+            self.curvature = self.strength / (hi - lo)
+            corners = np.array(list(product(*zip(*region)))) if region is not None else self.pivot[None, :]
+            self.half_width = float(np.max(abs((corners - self.pivot) @ self.direction)))
+            if abs(self.curvature) * self.half_width >= 1:
+                raise ValueError("曲げ半径が断面半幅以下になり、折り返しが発生します")
+            # 区間マスクでは断面外の変位を滑らかに飽和させ、全空間で逆写像を保証する。
+            self.bend_fade = max(0.1, self.half_width * 0.1)
+            cross_width = self.half_width + (self.bend_fade if mask is None else 0)
+            axial_width = max(abs(lo - self.pivot[self.axis]), abs(hi - self.pivot[self.axis]))
+            theta = abs(self.curvature) * axial_width
+            displacement = theta * (axial_width / 2 + cross_width)
+            self.contraction = theta + abs(self.curvature) * cross_width + gradient * displacement
+            pad[:] = displacement
+        else:
+            if operation == "taper":
+                gradient += 1.5 / (hi - lo)
+            displacement = radial * strength
+            if mask is not None:
+                self.contraction = strength + gradient * displacement
+            elif strength + gradient * displacement > 20:
+                raise ValueError("変形勾配が大きすぎます。角度・倍率または遷移幅を調整してください")
+            pad[list(self.cross)] = displacement
+        if self.contraction >= 0.9:
+            raise ValueError("変形勾配が大きすぎてヤコビアンの反転を排除できません")
+        self.pad = pad
+        self.extent = self._move_extent(box)
+        self.bounds = None if self.extent is None else _cell_bounds(*self.extent)
+        self.is_closed_shell = child.is_closed_shell
+
+    @staticmethod
+    def _smooth(value: np.ndarray) -> np.ndarray:
+        t = np.clip(value, 0, 1)
+        return t * t * (3 - 2 * t)
+
+    def _weight(self, points: np.ndarray) -> np.ndarray:
+        t = points[:, self.axis]
+        if self.mask is None:
+            edge = np.minimum(t - self.start, self.end - t)
+            weight = self._smooth(edge / self.transition)
+        elif self.mask["type"] == "sphere":
+            edge = self.mask_radius - np.linalg.norm(points - self.mask_center, axis=1)
+            weight = self._smooth(edge / self.transition)
+        else:
+            edge = np.minimum(points - self.mask_lo, self.mask_hi - points)
+            weight = self._smooth(edge / self.transition).prod(axis=1)
+        if self.operation == "taper":
+            weight *= self._smooth((t - self.start) / (self.end - self.start))
+        return weight
+
+    def _radial_move(self, points: np.ndarray, weight: np.ndarray, *, inverse: bool) -> np.ndarray:
+        result = points.copy()
+        a, b = self.cross
+        x, y = points[:, a] - self.pivot[a], points[:, b] - self.pivot[b]
+        if self.operation == "twist":
+            theta = self.strength * weight * (-1 if inverse else 1)
+            c, s = np.cos(theta), np.sin(theta)
+            x, y = c * x - s * y, s * x + c * y
+        else:
+            scale = 1 + self.strength * weight
+            x, y = (x / scale, y / scale) if inverse else (x * scale, y * scale)
+        result[:, a], result[:, b] = x + self.pivot[a], y + self.pivot[b]
+        return result
+
+    def _displacement(self, points: np.ndarray) -> np.ndarray:
+        weight = self._weight(points)
+        delta = np.zeros_like(points)
+        active = weight > 0
+        if not np.any(active):
+            return delta
+        local, weight = points[active], weight[active]
+        if self.operation != "bend":
+            delta[active] = self._radial_move(local, weight, inverse=False) - local
+            return delta
+        u = local[:, self.axis] - self.pivot[self.axis]
+        v = (local - self.pivot) @ self.direction
+        if self.mask is None:
+            excess = np.maximum(abs(v) - self.half_width, 0)
+            v = np.sign(v) * (np.minimum(abs(v), self.half_width) + excess / (1 + excess / self.bend_fade))
+        theta = self.curvature * u
+        axial = u * (np.sinc(theta / np.pi) - 1) - v * np.sin(theta)
+        sideways = (u * theta / 2 - v * theta**2 / 2) * np.sinc(theta / (2 * np.pi))**2
+        moved = sideways[:, None] * self.direction
+        moved[:, self.axis] = axial
+        delta[active] = weight[:, None] * moved
+        return delta
+
+    def _inverse(self, points: np.ndarray) -> np.ndarray:
+        if self.strength == 0:
+            return points
+        if self.mask is None and self.operation != "bend":
+            return self._radial_move(points, self._weight(points), inverse=True)
+        restored = points.copy()
+        active = np.flatnonzero(self._weight(points) > 0)
+        # 変位の Lipschitz 上界から逆写像の誤差を制限する。
+        tolerance = (1e-9 * (1 - self.contraction)
+                     + 4 * np.spacing(np.max(abs(points), axis=1)))
+        while len(active):
+            old = restored[active]
+            new = points[active] - self._displacement(old)
+            restored[active] = new
+            active = active[np.max(abs(new - old), axis=1) > tolerance[active]]
+        return restored
+
+    def _move_extent(self, extent: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
+        if extent is None:
+            return None
+        lo, hi = extent
+        if hi[self.axis] <= self.start or lo[self.axis] >= self.end:
+            return extent
+        pad = self.pad
+        if self.mask is None and self.operation != "bend":
+            pad = np.zeros(3)
+            cross = list(self.cross)
+            pad[cross] = abs(self.strength) * np.linalg.norm(
+                np.maximum(abs(lo - self.pivot), abs(hi - self.pivot))[cross]
+            )
+        return lo - pad, hi + pad
+
+    def _positive_extent(self, level: float) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._move_extent(self.child._positive_extent(level))
+
+    def eval_signed(self, points: np.ndarray) -> np.ndarray:
+        return self.child.eval_signed(self._inverse(points))
+
+    def material_roles(self, points: np.ndarray, default: str) -> np.ndarray:
+        return self.child.material_roles(self._inverse(points), self.role or default)
+
+    def protected_interior_points(self) -> tuple[Point, ...]:
+        points = np.asarray(self.child.protected_interior_points(), dtype=float).reshape(-1, 3)
+        return tuple(map(tuple, points + self._displacement(points)))
+
+    def cavity_extent(self) -> tuple[np.ndarray, np.ndarray] | None:
+        return self._move_extent(self.child.cavity_extent())
+
+    def eval_interior_cavity(self, points: np.ndarray) -> np.ndarray | None:
+        return self.child.eval_interior_cavity(self._inverse(points))
+
+
 def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
     """スキーマ検証済みの幾何木を部品の相対座標で連続場へ変換する。"""
     args = dict(node)
@@ -1651,7 +1866,7 @@ def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
             options = {"k": args["k"]} if kind in ("smooth_union", "chamfer_union") else {}
             children = (build_geometry_field(child) for child in args["children"])
             return reduce(lambda left, right: compose(left, right, role=role, **options), children)
-        if kind in ("offset_shell", "transform"):
+        if kind in ("offset_shell", "transform", "deform"):
             args["child"] = build_geometry_field(args["child"])
         if kind == "arch":
             width, height, depth = args["width"], args["height"], args["depth"]
@@ -1674,7 +1889,7 @@ def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
                 "box": BoxField, "sphere": SphereField, "spherical_shell": SphereShellField,
                 "cylinder": CylinderField, "revolved": RevolvedField, "loft": LoftField,
                 "polygon_offset": Polygon2DOffsetField, "offset_shell": OffsetShellField,
-                "curve_sweep": CurveSweepField, "transform": TransformField,
+                "curve_sweep": CurveSweepField, "transform": TransformField, "deform": DeformField,
             }[kind]
             field = constructor(**args)
         field.role = role

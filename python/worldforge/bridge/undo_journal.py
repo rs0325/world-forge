@@ -438,6 +438,7 @@ class LiveSessionManager:
 
         ``only_positions`` を指定した場合は最新ライブスナップショットを基準に、そのセル集合のみを
         ``target_volume`` で上書きする（同一外接箱内のプレイヤー手修正セルや他部品を保全する）。
+        通常更新で形状が変わる隣接階段も読戻しとジャーナルの対象に含める。
         """
         pos_filter: frozenset[Vec3] | None = (
             frozenset(only_positions) if only_positions is not None else None
@@ -465,9 +466,14 @@ class LiveSessionManager:
         if target_bounds is None:
             raise WorldForgeError("空の Volume には明示的な bounds を指定してください")
 
-        read_bounds, before_snapshot = _read_region_with_dynamic_chains(
-            self.bridge, target_bounds
-        )
+        placement_side_effects = getattr(self.bridge, "placement_side_effects", None)
+        observe_neighbors = not suppress_updates and callable(placement_side_effects)
+        read_target = target_bounds
+        if observe_neighbors:
+            # 隣接階段の形状判定には、さらにその水平隣接セルが必要になる。
+            margin = Vec3(1, 0, 1)
+            read_target = AABB(target_bounds.min - margin, target_bounds.max + margin)
+        read_bounds, before_snapshot = _read_region_with_dynamic_chains(self.bridge, read_target)
 
         canonicalize = getattr(self.bridge, "canonicalize_state", None)
         after_volume, after_nbt = _copy_snapshot_as_volume(before_snapshot)
@@ -502,12 +508,21 @@ class LiveSessionManager:
                     else:
                         after_nbt.pop(pos, None)
 
+        prepare_placement = getattr(self.bridge, "prepare_placement", None)
+        if callable(prepare_placement):
+            prepare_placement(after_volume, target_bounds, pos_filter, allow_strict_states=suppress_updates)
+
         diff = plan_three_phase_diff(
             before_snapshot.volume,
             after_volume,
             before_nbt=before_snapshot.nbt,
             after_nbt=after_nbt,
         )
+        touched = diff.touched_positions
+        side_effects = placement_side_effects(after_volume, touched) if observe_neighbors else {}
+        side_effect_bounds = AABB.from_points(side_effects)
+        applied_bounds = target_bounds.union(side_effect_bounds) if side_effect_bounds is not None else target_bounds
+        observed_positions = sorted(touched | side_effects.keys(), key=lambda p: (p.y, p.z, p.x))
 
         self._ensure_safe_block_entity_overwrites(
             before_snapshot,
@@ -564,7 +579,7 @@ class LiveSessionManager:
             readback_snapshot = self.bridge.read_region(read_bounds)
         except Exception as exc:
             readback_err = f"readback failed: {exc}"
-            for pos in sorted(diff.touched_positions, key=lambda p: (p.y, p.z, p.x)):
+            for pos in observed_positions:
                 if pos not in failed_pos_set and pos not in confirmed_ops:
                     failures.append((pos, readback_err))
                     failed_pos_set.add(pos)
@@ -582,11 +597,11 @@ class LiveSessionManager:
         before_cells: dict[Vec3, CellRecord] = {}
         applied_cells: dict[Vec3, CellRecord] = {}
         uncertain_cells: set[Vec3] = set()
-        for pos in sorted(diff.touched_positions, key=lambda p: (p.y, p.z, p.x)):
+        for pos in observed_positions:
             b_state = before_snapshot.state_at(pos)
             b_nbt = before_snapshot.nbt_at(pos)
             before_cells[pos] = CellRecord(state=b_state, nbt=b_nbt)
-            expected_state = after_volume.get(pos) or AIR
+            expected_state = side_effects.get(pos) or after_volume.get(pos) or AIR
             expected_nbt = after_nbt.get(pos)
 
             if readback_snapshot is not None:
@@ -602,7 +617,10 @@ class LiveSessionManager:
                     else:
                         uncertain_cells.add(pos)
                 else:
-                    applied_cells[pos] = CellRecord(state=r_state, nbt=r_nbt)
+                    if pos in side_effects and r_state not in (b_state, expected_state):
+                        uncertain_cells.add(pos)
+                    else:
+                        applied_cells[pos] = CellRecord(state=r_state, nbt=r_nbt)
                     if pos not in failed_pos_set:
                         if r_state != expected_state:
                             failures.append(
@@ -641,7 +659,7 @@ class LiveSessionManager:
         record = TransactionRecord(
             tx_id=tx_id,
             build_id=self.build_id,
-            bounds=target_bounds,
+            bounds=applied_bounds,
             before_cells=before_cells,
             applied_cells=applied_cells,
             partial_failures=tuple(failures),
@@ -653,7 +671,7 @@ class LiveSessionManager:
 
         return ApplyResult(
             tx_id=tx_id,
-            bounds=target_bounds,
+            bounds=applied_bounds,
             diff=diff,
             applied_count=applied_count,
             partial_failures=tuple(failures),

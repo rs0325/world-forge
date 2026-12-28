@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 from zlib import crc32
 
@@ -834,6 +835,7 @@ def _compile_authoring_plot(
     enforce_palette: bool,
     physical_shapes: Mapping[str, BlockPhysicalShape],
     palette_intent: PaletteIntent | None = None,
+    project_root: Path | None = None,
 ) -> tuple[BlockVolume, CompiledDistrictBuilding]:
     ir_copy, _ = prepare_plot_authoring_ir(
         plot,
@@ -846,6 +848,7 @@ def _compile_authoring_plot(
         ir_copy,
         physical_shapes=physical_shapes,
         target_stage=plot.building.target_stage,
+        project_root=project_root,
     )
     return finalize_compiled_authoring_plot(
         compiled,

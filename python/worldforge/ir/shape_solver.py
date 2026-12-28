@@ -21,7 +21,7 @@ from worldforge.blockdata.geometry import (
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.store import load_full_visual_shapes
 from worldforge.bridge.diff import AIR, is_block_entity
-from worldforge.contracts.types import OPPOSITE_FACE, BlockPhysicalShape
+from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker, _auto_kind, _is_air
 from worldforge.ir.constraints import PlacementConstraints, _has_support
 from worldforge.ir.geometry_field import GeometryField, _CELL_CENTERS, sample_cell_occupancy_mask
@@ -31,6 +31,7 @@ from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import CellAttributes, RegionVolume, Volume
+from worldforge.verify.connectivity import analyze_connectivity
 from worldforge.verify.contact import VisualShapeCache, analyze_contacts, is_valid_structural_contact
 from worldforge.verify.pinhole import (
     _EDGE_AXIS_PAIRS,
@@ -411,6 +412,7 @@ class VoxelShapeSolver:
         維持を選んだセルの属性と出典は保持し、追加・置換の出典は source_id とする。
         閉鎖殻または require_airtight 指定時は、保護空洞への漏洩が残る場合に
         WorldForgeError を送出し、Volume への書き込みは行わない。
+        閉鎖殻の各成分は有効な面接触で底層に接続し、修復できない場合も書き込まない。
         role_blocks は場のロールごとの候補材。carve_only では既存の占有形状から
         field を削り、残るセルの出典と属性を保持する。
         preserve_host は他の出典の編集可能セルを空気に置換しない。
@@ -873,12 +875,13 @@ class VoxelShapeSolver:
 
         def repair(
             positions: Collection[Vec3], acceptable: Callable[[Vec3, bytes, BlockState], bool], *,
-            backing: bool = False,
+            backing: bool | None = False,
+            preserves_orbit: Callable[[Mapping[Vec3, BlockState]], bool] | None = None,
         ) -> bool:
             ranked = []
             for pos in sorted(set(positions) - seals - seeds, key=tuple):
                 old_key = keys.get(pos, _AIR_KEY)
-                if (old_key == _AIR_KEY) != backing or old_key == _FULL_KEY:
+                if old_key == _FULL_KEY or (backing is not None and (old_key == _AIR_KEY) != backing):
                     continue
                 choices, plans, losses = {}, {}, {}
                 for key, state in candidates(pos):
@@ -893,7 +896,7 @@ class VoxelShapeSolver:
                     for point, proposed in updates.items():
                         states[point], shapes[point] = proposed, shape_cache.get(proposed)
                     try:
-                        valid = acceptable(pos, key, state)
+                        valid = acceptable(pos, key, state) and (preserves_orbit is None or preserves_orbit(updates))
                     finally:
                         for point, old in previous.items():
                             if old is None:
@@ -916,7 +919,7 @@ class VoxelShapeSolver:
                         {key: state for key, state in choices.items() if losses[key] == minimum}, self.masks,
                     )
                     key = self.masks.key(selected)
-                    ranked.append((key == _FULL_KEY, minimum, tuple(pos), plans[key]))
+                    ranked.append((backing is not None and key == _FULL_KEY, minimum, tuple(pos), plans[key]))
             if not ranked:
                 return False
             _, _, _, updates = min(ranked, key=lambda plan: plan[:3])
@@ -926,6 +929,9 @@ class VoxelShapeSolver:
                 keys[pos], states[pos], shapes[pos] = self.masks.key(state), state, shape_cache.get(state)
             repaired.update(updates)
             return True
+
+        def touches(pos: Vec3, face: str, other: Vec3) -> bool:
+            return is_valid_structural_contact(states[pos], shapes[pos], face, states[other], shapes[other])[0]
 
         while True:
             if path := air.leak_path(bounds, seeds, keys):
@@ -998,9 +1004,54 @@ class VoxelShapeSolver:
                     raise WorldForgeError(f"{source_id} の漏洩シームを再現して修復できません")
                 continue
 
-            floating = analyze_contacts(volume, ground_y=bounds.min.y - 1, cells=(states, shapes)).pseudo_floating
+            contact = analyze_contacts(volume, ground_y=bounds.min.y - 1, cells=(states, shapes))
+            floating = contact.pseudo_floating
             if not floating:
-                return
+                if not field.is_closed_shell:
+                    return
+                connectivity = analyze_connectivity(volume, contact_analysis=contact)
+                if not connectivity.ungrounded_components:
+                    return
+                labels = dict(zip(contact.positions, map(int, connectivity.labels), strict=True))
+                detached = {pos for component in connectivity.ungrounded_components for pos in component}
+                sites = set()
+                for pos in detached:
+                    for step in DIRECTIONS.values():
+                        other = pos + step
+                        if labels.get(other) == labels[pos]:
+                            continue
+                        sites.add(other)
+                        if other in labels:
+                            sites.add(pos)
+
+                def bridges(pos: Vec3, key: bytes, candidate: BlockState) -> bool:
+                    joined = {labels[pos]} if pos in labels else set()
+                    for face, step in DIRECTIONS.items():
+                        other = pos + step
+                        if other in labels and touches(pos, face, other):
+                            joined.add(labels[other])
+                    return len(joined) > 1 and bool(joined - connectivity.grounded_components)
+
+                def keeps_contacts(updates: Mapping[Vec3, BlockState]) -> bool:
+                    for pos in updates:
+                        idx = contact.pos_to_index.get(pos)
+                        if idx is None:
+                            if not any(
+                                (other := pos + step) in labels and touches(pos, face, other)
+                                for face, step in DIRECTIONS.items()
+                            ):
+                                return False
+                        elif any(
+                            contact.valid_contact6[idx, FACE_INDEX[face]] and not touches(pos, face, pos + step)
+                            for face, step in DIRECTIONS.items()
+                        ):
+                            return False
+                    return True
+
+                if repair(sites, bridges, backing=None, preserves_orbit=keeps_contacts):
+                    continue
+                first = connectivity.ungrounded_components[0]
+                raise WorldForgeError(f"{source_id} の非接地成分 {first[0]}（{len(first)} セル）を修復できません")
             for pos in floating:
                 def contacts(point: Vec3, key: bytes, candidate: BlockState) -> bool:
                     return any(

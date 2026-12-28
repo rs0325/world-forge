@@ -827,6 +827,58 @@
           }
         },
         {
+          "description": "局所変形。区間と transition はブロック単位、amount は断面倍率の増分、angle_deg は度数。",
+          "required": ["child", "operation"],
+          "properties": {
+            "type": { "const": "deform" },
+            "child": { "$ref": "#/$defs/GeometryNode" },
+            "operation": { "enum": ["taper", "twist", "bend", "bulge"] },
+            "axis": { "enum": ["x", "y", "z"] },
+            "pivot": { "$ref": "#/$defs/GeometryPoint3" },
+            "t_start": { "type": "number" },
+            "t_end": { "type": "number" },
+            "transition": { "$ref": "#/$defs/GeometryLength" },
+            "amount": { "type": "number" },
+            "angle_deg": { "type": "number" },
+            "direction": { "$ref": "#/$defs/GeometryPoint3" },
+            "mask": {
+              "oneOf": [
+                {
+                  "type": "object", "required": ["type", "center", "radius"], "additionalProperties": false,
+                  "properties": {
+                    "type": { "const": "sphere" },
+                    "center": { "$ref": "#/$defs/GeometryPoint3" },
+                    "radius": { "$ref": "#/$defs/GeometryLength" }
+                  }
+                },
+                {
+                  "type": "object", "required": ["type", "minimum", "maximum"], "additionalProperties": false,
+                  "properties": {
+                    "type": { "const": "box" },
+                    "minimum": { "$ref": "#/$defs/GeometryPoint3" },
+                    "maximum": { "$ref": "#/$defs/GeometryPoint3" }
+                  }
+                }
+              ]
+            }
+          },
+          "oneOf": [
+            { "required": ["mask"], "not": { "anyOf": [{ "required": ["t_start"] }, { "required": ["t_end"] }] } },
+            { "required": ["t_start", "t_end"], "not": { "required": ["mask"] } }
+          ],
+          "allOf": [
+            {
+              "if": { "properties": { "operation": { "enum": ["taper", "bulge"] } } },
+              "then": { "required": ["amount"], "not": { "required": ["angle_deg"] } },
+              "else": { "required": ["angle_deg"], "not": { "required": ["amount"] } }
+            },
+            {
+              "if": { "required": ["direction"] },
+              "then": { "properties": { "operation": { "const": "bend" } } }
+            }
+          ]
+        },
+        {
           "required": ["children", "k"],
           "properties": {
             "type": { "enum": ["smooth_union", "chamfer_union"] },

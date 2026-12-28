@@ -20,10 +20,11 @@ except ModuleNotFoundError:
 from mcp.types import CallToolResult
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry
-from worldforge.contracts.types import ShotSpec as ContractShotSpec, ViolationReport
+from worldforge.contracts.types import BlockPhysicalShape, ShotSpec as ContractShotSpec, ViolationReport
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.grading import deserialize_grading_context
-from worldforge.ir.schema import STAGE_INDEX, STAGES, CompileResult, load_parts_catalog
+from worldforge.ir.schema import STAGE_INDEX, STAGES, CompileResult, NormalizedIR, load_parts_catalog
 from worldforge.mcp.image_contract import (
     RenderedShotArtifact,
     build_l1_inspection_content,
@@ -81,12 +82,39 @@ class WorldForgeService:
         verification_engine: VerificationEngine | None = None,
         catalog: Mapping[str, Any] | None = None,
         lock_dir: Path | None = None,
+        project_root: str | Path | None = None,
     ) -> None:
         self.state_store = StateStore(state_root, lock_dir=lock_dir)
         self._assets_dir = Path(assets_dir).resolve() if assets_dir is not None else None
         self._physical_shapes = get_default_physical_shape_registry()
         self.verification_engine = verification_engine or VerificationEngine()
         self._catalog = catalog if catalog is not None else load_parts_catalog()
+        self.project_root = Path(project_root).resolve() if project_root is not None else Path.cwd()
+
+    @staticmethod
+    def _saved_constraints(current: BuildState) -> tuple[PlacementConstraints | None, bool]:
+        saved = current.metadata.get("constraints")
+        constraints = None
+        if saved is not None and current.metadata.get("placementConstraintsConfigured", True):
+            constraints = PlacementConstraints(
+                **(dict(saved) | {key: frozenset(saved[key]) for key in ("denied_blocks", "denied_tags")})
+            )
+        return constraints, saved is None
+
+    def _compile_saved(
+        self, current: BuildState, *, ir: NormalizedIR | None = None, target_stage: str | None = None,
+        physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+    ) -> CompileResult:
+        constraints, discover_constraints = self._saved_constraints(current)
+        return compile_authoring_ir(
+            current.ir if ir is None else ir,
+            physical_shapes=self._physical_shapes if physical_shapes is None else physical_shapes,
+            target_stage=target_stage if target_stage is not None else current.stage,
+            catalog=self._catalog,
+            constraints=constraints,
+            discover_constraints=discover_constraints,
+            project_root=self.project_root,
+        )
 
     def _render_dir(self, build_id: str, revision: int) -> Path:
         return self.state_store.root / "builds" / build_id / "renders" / f"rev_{revision}"
@@ -140,11 +168,15 @@ class WorldForgeService:
         target_stage: str | None = None,
         expected_revision: int | None = None,
         grading_context: Mapping[str, Any] | None = None,
+        constraints: Mapping[str, object] | None = None,
+        constraints_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """簡潔 Authoring IR をコンパイル・検証し、StateStore へ永続化する。
 
         既存 ``build_id`` を更新する場合は ``expected_revision`` の明示指定が必須であり、
         既存部品の確定 ``sourceId`` を保持したまま新規部品のみ採番する。
+        ``constraints`` または ``constraints_path`` でプロジェクトの配置制約を上書きできる。
+        既存ビルドの更新時に両方を省略すると保存済み制約を引き継ぐ。
         """
         resolved_build_id = build_id if build_id is not None else f"build_{uuid4().hex[:12]}"
         current = self.state_store.load(resolved_build_id)
@@ -171,6 +203,11 @@ class WorldForgeService:
             )
             existing_ir = current.ir if current.ir else None
 
+        resolved_constraints: PlacementConstraints | Mapping[str, object] | None = constraints
+        discover_constraints = True
+        if current is not None and constraints is None and constraints_path is None:
+            resolved_constraints, discover_constraints = self._saved_constraints(current)
+
         compile_result = compile_authoring_ir(
             authoring_ir,
             physical_shapes=self._physical_shapes,
@@ -178,6 +215,10 @@ class WorldForgeService:
             target_stage=target_stage,
             catalog=self._catalog,
             existing_ir=existing_ir,
+            constraints=resolved_constraints,
+            constraints_path=constraints_path,
+            discover_constraints=discover_constraints,
+            project_root=self.project_root,
         )
         effective_grading_ctx: dict[str, Any] | None = None
         if grading_context is not None:
@@ -194,6 +235,8 @@ class WorldForgeService:
         notices_json = [n.to_dict() for n in compile_result.notices]
 
         metadata_out: dict[str, Any] = {
+            **compile_result.metadata,
+            "placementConstraintsConfigured": compile_result.placement_constraints is not None,
             "lastReport": report.to_dict(),
             "changedBounds": None,
             "notices": notices_json,
@@ -215,6 +258,7 @@ class WorldForgeService:
         self.state_store.save(new_state, expected_revision=save_expected_revision)
 
         return {
+            **compile_result.metadata,
             "buildId": resolved_build_id,
             "revision": next_revision,
             "stage": compile_result.stage,
@@ -234,24 +278,14 @@ class WorldForgeService:
         if current is None:
             raise WorldForgeError(f"ビルドが見つかりません: {build_id!r}")
 
-        before_result = compile_authoring_ir(
-            current.ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current.stage,
-            catalog=self._catalog,
-        )
+        before_result = self._compile_saved(current)
         patched_ir = patch_part(
             current.ir,
             target_source_id,
             patch,
             catalog=self._catalog,
         )
-        after_result = compile_authoring_ir(
-            patched_ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current.stage,
-            catalog=self._catalog,
-        )
+        after_result = self._compile_saved(current, ir=patched_ir)
 
         next_revision = current.revision + 1
         changed_bounds = _compute_changed_bounds(before_result.volume, after_result.volume)
@@ -269,6 +303,8 @@ class WorldForgeService:
         notices_json = [n.to_dict() for n in after_result.notices]
 
         metadata_out: dict[str, Any] = {
+            **after_result.metadata,
+            "placementConstraintsConfigured": after_result.placement_constraints is not None,
             "lastReport": report.to_dict(),
             "changedBounds": _aabb_to_list(changed_bounds),
             "notices": notices_json,
@@ -292,6 +328,7 @@ class WorldForgeService:
         self.state_store.save(new_state, expected_revision=expected_revision)
 
         return {
+            **after_result.metadata,
             "buildId": build_id,
             "revision": next_revision,
             "stage": current.stage,
@@ -318,12 +355,7 @@ class WorldForgeService:
         if current is None:
             raise WorldForgeError(f"ビルドが見つかりません: {build_id!r}")
 
-        compile_result = compile_authoring_ir(
-            current.ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current.stage,
-            catalog=self._catalog,
-        )
+        compile_result = self._compile_saved(current)
         volume = compile_result.volume
 
         report_raw = current.metadata.get("lastReport")
@@ -482,6 +514,7 @@ class WorldForgeService:
             )
 
         summary = {
+            **compile_result.metadata,
             "buildId": build_id,
             "revision": current.revision,
             "stage": current.stage,
@@ -546,12 +579,7 @@ class WorldForgeService:
                 f"途中ステージを飛び越して遷移することはできません: {current.stage!r} -> {target_stage!r}"
             )
 
-        current_compile = compile_authoring_ir(
-            current.ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current.stage,
-            catalog=self._catalog,
-        )
+        current_compile = self._compile_saved(current)
         grading_ctx = (
             dict(current.metadata["gradingContext"])
             if isinstance(current.metadata.get("gradingContext"), Mapping)
@@ -587,12 +615,7 @@ class WorldForgeService:
             )
 
         next_revision = current.revision + 1
-        next_compile = compile_authoring_ir(
-            current.ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=target_stage,
-            catalog=self._catalog,
-        )
+        next_compile = self._compile_saved(current, target_stage=target_stage)
         next_report = self._verify_compile_result(
             next_compile,
             build_id=build_id,
@@ -606,6 +629,8 @@ class WorldForgeService:
         notices_json = [n.to_dict() for n in next_compile.notices]
 
         metadata_out: dict[str, Any] = {
+            **next_compile.metadata,
+            "placementConstraintsConfigured": next_compile.placement_constraints is not None,
             "lastReport": next_report.to_dict(),
             "changedBounds": None,
             "notices": notices_json,
@@ -630,6 +655,7 @@ class WorldForgeService:
         self.state_store.save(new_state, expected_revision=expected_revision)
 
         return {
+            **next_compile.metadata,
             "buildId": build_id,
             "previousStage": current.stage,
             "stage": target_stage,
@@ -662,12 +688,7 @@ class WorldForgeService:
                 f"(stage={current.stage!r}, finalized={bool(current.metadata.get('finalized', False))})"
             )
 
-        compile_result = compile_authoring_ir(
-            current.ir,
-            physical_shapes=self._physical_shapes,
-            target_stage=current.stage,
-            catalog=self._catalog,
-        )
+        compile_result = self._compile_saved(current)
         report = self._verify_compile_result(
             compile_result,
             build_id=build_id,
@@ -694,6 +715,7 @@ class WorldForgeService:
             )
 
         return {
+            **compile_result.metadata,
             "buildId": build_id,
             "revision": current.revision,
             "format": format,
@@ -723,6 +745,8 @@ def create_mcp_server(
         build_id: str | None = None,
         target_stage: str | None = None,
         expected_revision: int | None = None,
+        constraints: dict[str, Any] | None = None,
+        constraints_path: str | None = None,
     ) -> dict[str, Any]:
         """Authoring IR をコンパイル・検証し、ビルド状態を永続化する。"""
         return resolved_service.compose_scene(
@@ -730,6 +754,8 @@ def create_mcp_server(
             build_id=build_id,
             target_stage=target_stage,
             expected_revision=expected_revision,
+            constraints=constraints,
+            constraints_path=constraints_path,
         )
 
     @server.tool(name="patch_scene_part")

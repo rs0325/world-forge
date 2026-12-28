@@ -16,7 +16,6 @@ from typing import Any
 
 from mcp.types import ImageContent, TextContent
 
-from worldforge.ir.compiler import compile_authoring_ir
 from worldforge.mcp.server import WorldForgeService
 from worldforge.model.errors import WorldForgeError
 from worldforge.render.camera_planner import MAX_STAGE_SHOTS
@@ -59,6 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("WORLDFORGE_ASSETS_DIR"),
         help="Viewer レンダリング用アセットディレクトリ（任意）",
     )
+    parser.add_argument("--project-root", help="配置制約 TOML を検出するディレクトリ（既定は作業ディレクトリ）")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -68,6 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_compose.add_argument("--build-id", default=None, help="ビルド ID（省略時は自動生成）")
     p_compose.add_argument("--target-stage", default=None, help="対象ステージ名")
     p_compose.add_argument("--expected-revision", type=int, default=None, help="既存ビルド更新時の期待 revision")
+    p_compose.add_argument("--constraints", help="プロジェクト設定を上書きする配置制約 TOML")
 
     # patch
     p_patch = sub.add_parser("patch", help="単一 sourceId 部品を楽観ロック付きで局所修正する")
@@ -151,17 +152,14 @@ def _handle_verify(service: WorldForgeService, args: argparse.Namespace) -> tupl
     if current is None:
         raise WorldForgeError(f"ビルドが見つかりません: {args.build_id!r}")
     target_stage = args.stage if args.stage is not None else current.stage
-    compile_result = compile_authoring_ir(
-        current.ir,
-        target_stage=target_stage,
-        catalog=service._catalog,
-    )
+    compile_result = service._compile_saved(current, target_stage=target_stage)
     report = service._verify_compile_result(
         compile_result,
         build_id=args.build_id,
         revision=current.revision,
     )
     payload = {
+        **compile_result.metadata,
         "buildId": args.build_id,
         "revision": current.revision,
         "stage": target_stage,
@@ -181,6 +179,7 @@ def _handle_status(service: WorldForgeService, args: argparse.Namespace) -> dict
         "revision": current.revision,
         "stage": current.stage,
         "minecraftVersion": current.minecraft_version,
+        "constraints": current.metadata.get("constraints"),
         "dataVersion": current.data_version,
         "stageLocked": bool(current.metadata.get("stageLocked", False)),
         "finalized": bool(current.metadata.get("finalized", False)),
@@ -200,6 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     service = WorldForgeService(
         args.state_root,
         assets_dir=args.assets_dir,
+        project_root=args.project_root,
     )
 
     try:
@@ -210,6 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 build_id=args.build_id,
                 target_stage=args.target_stage,
                 expected_revision=args.expected_revision,
+                constraints_path=args.constraints,
             )
             _emit_json(payload)
             return 0
