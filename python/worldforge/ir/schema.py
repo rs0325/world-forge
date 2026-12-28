@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from jsonschema import Draft202012Validator, validators
+from jsonschema.exceptions import ValidationError
 
 from worldforge.ir.palette_resolver import PaletteIntent
 from worldforge.model.block import BlockState
@@ -125,7 +126,7 @@ _SHAPE_VALIDATOR = validators.extend(
 )
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=9)
 def _shape_props_validator(name: str) -> Draft202012Validator:
     path = (
         _PACKAGED_DATA / "authoring_ir.schema.json" if _PACKAGED_DATA.is_dir()
@@ -133,6 +134,19 @@ def _shape_props_validator(name: str) -> Draft202012Validator:
     )
     defs = json.loads(path.read_text(encoding="utf-8"))["$defs"]
     return _SHAPE_VALIDATOR({"$defs": defs, "$ref": f"#/$defs/{name}"})
+
+
+def _geometry_validation_error(error: ValidationError) -> ValidationError:
+    while error.validator == "oneOf" and isinstance(error.instance, Mapping):
+        kind = error.instance.get("type")
+        for i, branch in enumerate(error.schema["oneOf"]):
+            types = branch.get("properties", {}).get("type", {})
+            if ("const" in types and kind == types["const"]) or kind in types.get("enum", ()):
+                error = next(child for child in error.context if child.schema_path[0] == i)
+                break
+        else:
+            break
+    return error
 
 
 def basic_shape_args(
@@ -147,6 +161,8 @@ def basic_shape_args(
 
     error = next(_shape_props_validator(spec["propsSchema"]).iter_errors(props), None)
     if error is not None:
+        if part_type == "shape.geometry":
+            error = _geometry_validation_error(error)
         field = ".".join(map(str, error.absolute_path))
         fail(f"props.{field}" if field else "props", error.message)
     if size is not None and (len(size) != 2 or any(type(v) is not int or v < 1 for v in size)):
@@ -156,7 +172,16 @@ def basic_shape_args(
     width, height = size if size is not None else spec["defaultSize"]
     kind = spec["generator"]
     normal = host if host in ("north", "south", "east", "west") else "south"
-    if kind == "arch":
+    if kind == "geometry":
+        from worldforge.ir.geometry_field import build_geometry_field
+
+        try:
+            args["field"] = build_geometry_field(args["geometry"])
+        except WorldForgeError as exc:
+            fail("props.geometry", str(exc))
+        if args.get("carve_host") and args.get("mode") == "place":
+            fail("props.mode", "carve_host には difference を指定してください")
+    elif kind == "arch":
         args.setdefault("span", width)
         args.setdefault("height", height)
         args.setdefault("normal", normal)
@@ -320,6 +345,7 @@ class NormalizedPart:
     clearances: tuple[ClearanceReservation, ...] = ()
     mirrored: bool = False
     explicit_instance: bool = False
+    geometry_pose: tuple[float, float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -345,6 +371,8 @@ class NormalizedPart:
             result["mirrored"] = True
         if self.explicit_instance:
             result["explicitInstance"] = True
+        if self.geometry_pose is not None:
+            result["geometryPose"] = list(self.geometry_pose)
         return result
 
     @classmethod
@@ -374,6 +402,7 @@ class NormalizedPart:
             explicit_instance=bool(
                 data.get("explicitInstance", data.get("explicit_instance", False))
             ),
+            geometry_pose=tuple(data["geometryPose"]) if "geometryPose" in data else None,
         )
 
 

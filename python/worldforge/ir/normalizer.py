@@ -787,6 +787,7 @@ def _expanded_to_normalized_part(
         clearances=rebound_clearances,
         mirrored=bool(expanded.mirrored),
         explicit_instance=explicit_instance,
+        geometry_pose=expanded.geometry_pose,
     )
 
 

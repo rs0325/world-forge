@@ -344,6 +344,10 @@
         {
           "if": { "required": ["type"], "properties": { "type": { "const": "shape.profile_extrusion" } } },
           "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeProfileExtrusion" } }, "required": ["props"] }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "shape.geometry" } } },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicShapeGeometry" } }, "required": ["props"] }
         }
       ]
     },
@@ -530,6 +534,177 @@
         "corner_mode": {"enum": ["miter", "none"]},
         "closedLoop": {"type": "boolean"}
       }
+    },
+    "GeometryPoint2": {
+      "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }
+    },
+    "GeometryPoint3": {
+      "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" }
+    },
+    "GeometryLength": { "type": "number", "exclusiveMinimum": 0 },
+    "GeometryPositivePair": {
+      "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/GeometryLength" }
+    },
+    "BasicShapeGeometry": {
+      "description": "geometry は配置原点に対するワールド軸基準の連続座標。mode=difference では幾何木全体を切削工具とし、editable_source_ids を省略した場合は既存ホストを切削する。carve_host=true はホストの出典を切削対象に含める。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["geometry"],
+      "properties": {
+        "geometry": { "$ref": "#/$defs/GeometryNode" },
+        "block": { "type": "string", "minLength": 1 },
+        "carve_host": { "type": "boolean" },
+        "mode": { "enum": ["place", "difference"] },
+        "editable_source_ids": {
+          "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "LoftKeyframe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "profile"],
+      "properties": {
+        "t": { "type": "number", "minimum": 0, "maximum": 1 },
+        "profile": { "$ref": "#/$defs/LoftProfile" },
+        "scale": { "$ref": "#/$defs/GeometryPositivePair" },
+        "twist_deg": { "type": "number" },
+        "offset": { "$ref": "#/$defs/GeometryPoint2" }
+      }
+    },
+    "LoftProfile": {
+      "type": "object",
+      "required": ["type"],
+      "oneOf": [
+        {
+          "required": ["radius"],
+          "properties": { "type": { "const": "circle" }, "radius": { "$ref": "#/$defs/GeometryLength" } }
+        },
+        {
+          "required": ["radii"],
+          "properties": { "type": { "const": "ellipse" }, "radii": { "$ref": "#/$defs/GeometryPositivePair" } }
+        },
+        {
+          "required": ["width", "height"],
+          "properties": {
+            "type": { "enum": ["rect", "arch_profile"] },
+            "width": { "$ref": "#/$defs/GeometryLength" },
+            "height": { "$ref": "#/$defs/GeometryLength" },
+            "rise": { "$ref": "#/$defs/GeometryLength" }
+          },
+          "if": { "properties": { "type": { "const": "rect" } } },
+          "then": { "not": { "required": ["rise"] } }
+        },
+        {
+          "required": ["radius", "sides"],
+          "properties": {
+            "type": { "const": "regular_polygon" },
+            "radius": { "$ref": "#/$defs/GeometryLength" },
+            "sides": { "type": "integer", "minimum": 3 }
+          }
+        },
+        {
+          "required": ["vertices"],
+          "properties": {
+            "type": { "const": "polygon" },
+            "vertices": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/GeometryPoint2" } }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "GeometryNode": {
+      "type": "object",
+      "required": ["type"],
+      "properties": { "role": { "type": "string", "minLength": 1 } },
+      "oneOf": [
+        {
+          "required": ["minimum", "maximum"],
+          "properties": {
+            "type": { "const": "box" },
+            "minimum": { "$ref": "#/$defs/GeometryPoint3" },
+            "maximum": { "$ref": "#/$defs/GeometryPoint3" }
+          }
+        },
+        {
+          "required": ["center", "radius"],
+          "properties": {
+            "type": { "const": "sphere" },
+            "center": { "$ref": "#/$defs/GeometryPoint3" },
+            "radius": { "$ref": "#/$defs/GeometryLength" }
+          }
+        },
+        {
+          "required": ["center", "outer_radius"],
+          "oneOf": [{ "required": ["thickness"] }, { "required": ["inner_radius"] }],
+          "properties": {
+            "type": { "const": "spherical_shell" },
+            "center": { "$ref": "#/$defs/GeometryPoint3" },
+            "outer_radius": { "$ref": "#/$defs/GeometryLength" },
+            "inner_radius": { "$ref": "#/$defs/GeometryLength" },
+            "thickness": { "$ref": "#/$defs/GeometryLength" },
+            "y_min": { "type": "number" }
+          }
+        },
+        {
+          "required": ["center", "radius", "height"],
+          "properties": {
+            "type": { "const": "cylinder" },
+            "center": { "$ref": "#/$defs/GeometryPoint3" },
+            "radius": { "$ref": "#/$defs/GeometryLength" },
+            "height": { "$ref": "#/$defs/GeometryLength" },
+            "axis": { "enum": ["x", "y", "z"] },
+            "inner_radius": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "required": ["center", "y_min", "y_max", "radii"],
+          "properties": {
+            "type": { "const": "revolved" },
+            "center": { "$ref": "#/$defs/GeometryPoint3" },
+            "y_min": { "type": "number" },
+            "y_max": { "type": "number" },
+            "radii": { "type": "array", "minItems": 2, "items": { "type": "number", "minimum": 0 } },
+            "thickness": { "$ref": "#/$defs/GeometryLength" },
+            "closed_shell": { "type": "boolean" },
+            "cavity_y": { "type": "number" }
+          }
+        },
+        {
+          "description": "原点は外形の中心。X が幅、Y が高さ、Z が奥行き。thickness を指定すると下に開いたアーチを作る。",
+          "required": ["width", "height", "depth"],
+          "properties": {
+            "type": { "const": "arch" },
+            "width": { "$ref": "#/$defs/GeometryLength" },
+            "height": { "$ref": "#/$defs/GeometryLength" },
+            "depth": { "$ref": "#/$defs/GeometryLength" },
+            "thickness": { "$ref": "#/$defs/GeometryLength" }
+          }
+        },
+        {
+          "required": ["start", "end", "keyframes"],
+          "properties": {
+            "type": { "const": "loft" },
+            "start": { "$ref": "#/$defs/GeometryPoint3" },
+            "end": { "$ref": "#/$defs/GeometryPoint3" },
+            "up": { "$ref": "#/$defs/GeometryPoint3" },
+            "keyframes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/LoftKeyframe" } },
+            "interpolation": { "enum": ["linear", "cubic"] },
+            "closed_ends": { "type": "boolean" },
+            "shell_thickness": { "$ref": "#/$defs/GeometryLength" }
+          }
+        },
+        {
+          "required": ["children"],
+          "properties": {
+            "type": { "enum": ["union", "difference", "intersection"] },
+            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNode" } }
+          },
+          "if": { "properties": { "type": { "const": "difference" } } },
+          "then": { "properties": { "children": { "maxItems": 2 } } }
+        }
+      ],
+      "unevaluatedProperties": false
     },
     "PartTemplateNode": {
       "type": "object",

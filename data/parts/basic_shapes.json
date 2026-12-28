@@ -176,6 +176,18 @@
       "stage": "props_weathering",
       "structural": false
     },
+    "shape.geometry": {
+      "shortType": "geometry",
+      "category": "basic_shape",
+      "generator": "geometry",
+      "propsSchema": "BasicShapeGeometry",
+      "allowedHosts": ["north", "south", "east", "west", "floor", "ceiling"],
+      "minSize": [1, 1],
+      "defaultSize": [1, 1],
+      "role": "wall",
+      "stage": "openings_trims",
+      "structural": false
+    },
     "shape.profile_extrusion": {
       "shortType": "profile_extrusion",
       "category": "basic_shape",

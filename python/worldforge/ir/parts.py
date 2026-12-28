@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from worldforge.blockdata.index import default_block_index
@@ -2132,6 +2134,95 @@ def _expand_basic_shape(
     return [*result.clearances, *clearances], notices, result.locked_stair_positions
 
 
+def _expand_geometry(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    origin: Vec3,
+    clearances: Sequence[ClearanceReservation],
+    locked_positions: set[Vec3] | None,
+    host_source_ids: Sequence[str] | None,
+) -> tuple[list[ClearanceReservation], frozenset[Vec3]]:
+    import numpy as np
+
+    from worldforge.ir.constraints import PlacementConstraints
+    from worldforge.ir.geometry_field import TransformedField
+    from worldforge.ir.shape_solver import VoxelShapeSolver
+    from worldforge.model.transform import Transform
+
+    props = basic_shape_args(part.part_type, part.props, part.size, part.host, part.source_id)
+    node = props["geometry"]
+    field = props["field"]
+    angle, dx, dy, dz = part.geometry_pose or (0.0, 0.0, 0.0, 0.0)
+    radians = math.radians(angle)
+    c, s = round(math.cos(radians), 15), round(math.sin(radians), 15)
+    reflection = -1 if part.mirrored else 1
+    matrix = np.array(((c, 0, -reflection * s), (0, 1, 0), (s, 0, reflection * c)))
+    shift = np.asarray(tuple(origin), dtype=float) + (dx, dy, dz) + 0.5 - matrix.sum(axis=1) / 2
+    field = TransformedField(field, matrix, tuple(shift))
+
+    zero = Vec3(0, 0, 0)
+    orientation = Transform.rotation(round(angle / 90) * 90 % 360, zero)
+    if part.mirrored:
+        orientation = Transform.mirror("z", 0).then(orientation)
+    editable = set(props.get("editable_source_ids", ()))
+    carve = props.get("carve_host", False) or props.get("mode") == "difference"
+    if props.get("carve_host") or (carve and not editable):
+        editable.update(host_source_ids if host_source_ids is not None else getattr(volume, "roof_host_sources", ()))
+
+    constraints = getattr(volume, "geometry_constraints", None) or PlacementConstraints()
+    solver = VoxelShapeSolver(constraints=constraints)
+    # 材料の検証時点では隣接セルが未確定なので、支持と接続はソルバーで判定する。
+    material_constraints = replace(
+        constraints, normal_placement_only=False, survival_state_only=False, respect_physics=False,
+    )
+
+    def explicit(state: BlockState, field_name: str, role: str) -> BlockState:
+        try:
+            return material_constraints.resolve_explicit(state, solver.index)
+        except WorldForgeError as exc:
+            raise WorldForgeError(f"{part.source_id} の {field_name}（ロール {role}）: {exc}") from exc
+
+    default_role = "wall"
+    block = resolve_role_block(part.roles, default_role, "minecraft:stone_bricks")
+    if "block" in props:
+        block = explicit(BlockState.parse(props["block"]), "props.block", default_role)
+
+    role_blocks = {}
+    if not carve:
+        pending = [(node, default_role)]
+        used_roles: dict[str, None] = {}
+        while pending:
+            child, inherited_role = pending.pop()
+            role = child.get("role", inherited_role)
+            children = child.get("children", ())
+            if children:
+                material_children = children[:1] if child["type"] == "difference" else children
+                pending.extend((item, role) for item in reversed(material_children))
+            else:
+                used_roles[role] = None
+        if "block" not in props and (
+            default_role in used_roles or any(role not in part.roles for role in used_roles)
+        ) and default_role in part.roles:
+            block = explicit(block, f"roles.{default_role}", default_role)
+        for role in used_roles:
+            if role != default_role and role in part.roles:
+                state = resolve_role_block(part.roles, role, str(block))
+                role_blocks[role] = orientation.apply_state(explicit(state, f"roles.{role}", role))
+
+    result = solver.solve(
+        field, volume, orientation.apply_state(block), source_id=part.source_id,
+        role=default_role, role_blocks=role_blocks, carve_only=carve,
+        face={"floor": "up", "ceiling": "down"}.get(part.host, part.host),
+        editable_source_ids=editable, locked_positions=locked_positions or (),
+        clearances=(*clearances, *getattr(volume, "geometry_clearances", ())),
+    )
+    openings = (
+        [ClearanceReservation(part.source_id, "opening", AABB(pos, pos)) for pos in result.carved_cells]
+        if carve else []
+    )
+    return openings, result.locked_stair_positions
+
+
 def compile_part(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -2146,6 +2237,7 @@ def compile_part(
     enable_window_trim: bool = True,
     existing_clearances: Sequence[ClearanceReservation] = (),
     locked_stairs_out: set[Vec3] | None = None,
+    geometry_host_source_ids: Sequence[str] | None = None,
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
@@ -2153,7 +2245,13 @@ def compile_part(
         tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
         target = tracker if tracker is not None else volume
         origin = frame.to_world(part.u or 0, part.v or 0, part.w)
-        clearances, notices, newly_locked = _expand_basic_shape(target, part, origin, existing_clearances)
+        if part.part_type == "shape.geometry":
+            clearances, newly_locked = _expand_geometry(
+                target, part, origin, existing_clearances, locked_stairs_out, geometry_host_source_ids,
+            )
+            notices = []
+        else:
+            clearances, notices, newly_locked = _expand_basic_shape(target, part, origin, existing_clearances)
         if locked_stairs_out is not None and tracker is not None:
             locked_stairs_out.difference_update(tracker.written_positions)
             locked_stairs_out.update(newly_locked)

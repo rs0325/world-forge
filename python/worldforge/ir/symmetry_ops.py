@@ -138,6 +138,7 @@ class ExpandedPart:
     side: str | None
     clearances: tuple[ClearanceReservation, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    geometry_pose: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1157,6 +1158,7 @@ def _resolve_leaf(
             f_ang, _ = _apply_direction_angle(f_ang, step, u_axis=u_axis)
         transformed_props["facing"] = _nearest_cardinal_direction(f_ang)
 
+    geometry_pose = None
     if shape is not None:
         raw_props = resolved_node.get("props", {})
         if not isinstance(raw_props, Mapping):
@@ -1186,11 +1188,17 @@ def _resolve_leaf(
         if mirrored:
             orientation = Transform.mirror("z", 0).then(orientation)
         final_tf = Transform(orientation.rows, Vec3(*(round(value) for value in moved_origin)))
-        transformed_props, offset = _transform_basic_shape(
-            shape["generator"], shape_props, args, final_tf, east_angle,
-        )
-        if "block" in shape_props and "block" not in merged_props:
-            merged_roles[role] = transformed_props.pop("block")
+        if shape["generator"] == "geometry":
+            transformed_props = dict(merged_props)
+            offset = zero
+            if position is not None:
+                geometry_pose = (east_angle, *(value - cell for value, cell in zip(cur, position, strict=True)))
+        else:
+            transformed_props, offset = _transform_basic_shape(
+                shape["generator"], shape_props, args, final_tf, east_angle,
+            )
+            if "block" in shape_props and "block" not in merged_props:
+                merged_roles[role] = transformed_props.pop("block")
         if host_initial in _CARDINAL_HOST_ANGLE:
             host = final_tf.apply_direction(host_initial)
         if position is not None:
@@ -1247,6 +1255,7 @@ def _resolve_leaf(
         side=state.side,
         clearances=transformed_clearances,
         metadata=slot_meta,
+        geometry_pose=geometry_pose,
     )
     out_parts.append(expanded)
     out_clearances.extend(transformed_clearances)
