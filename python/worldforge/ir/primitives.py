@@ -21,7 +21,7 @@ from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.contracts.types import OPPOSITE_FACE
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import BoxField, CylinderField, GeometryField, Point, RevolvedField, TransformedField
+from worldforge.ir.geometry_field import BoxField, CylinderField, GeometryField, Point, TransformedField
 from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation
 from worldforge.ir.parts import (
     _compute_mullion_columns,
@@ -1882,13 +1882,128 @@ def _revolved_step_states(
     return states
 
 
+def _axis_cavity_intervals(
+    wall: np.ndarray, thickness: float, bottom: float, top: float,
+) -> list[tuple[float, float]]:
+    # 壁の各線分を中心とするカプセルと軸との交差区間を除く。
+    blocked = []
+    for a, b in zip(wall[:-1], wall[1:], strict=True):
+        hits = []
+        for radius, y in (a, b):
+            if radius <= thickness:
+                half = math.sqrt((thickness - radius) * (thickness + radius))
+                hits.extend((y - half, y + half))
+        dr, dy = b - a
+        if dr:
+            normal = thickness * np.array((dy, -dr)) / math.hypot(dr, dy)
+            for start in (a + normal, a - normal):
+                t = -start[0] / dr
+                if 0 <= t <= 1:
+                    hits.append(float(start[1] + t * dy))
+        if hits:
+            blocked.append((min(hits), max(hits)))
+    cavities = []
+    cursor = bottom
+    for lo, hi in sorted(blocked):
+        if cursor < min(lo, top):
+            cavities.append((cursor, min(lo, top)))
+        cursor = max(cursor, hi)
+    if cursor < top:
+        cavities.append((cursor, top))
+    return cavities
+
+
+def _revolved_surface_field(
+    center: Vec3, radii: Sequence[float], thickness: float, cap_bottom: bool, cap_top: bool,
+    *, interpolation: Literal["linear", "pchip"] = "linear",
+) -> GeometryField:
+    x, y, z = center.x + 0.5, center.y, center.z + 0.5
+    height = len(radii)
+    top = y + height
+    samples = np.asarray(radii)
+    max_radius = float(samples.max())
+    if not np.isfinite(samples).all() or max_radius <= 0:
+        raise ValueError("回転体の最大半径は有限の正数でなければなりません")
+    knots = y + np.arange(height) + 0.5
+    if interpolation == "pchip" and height > 1:
+        from scipy.interpolate import PchipInterpolator
+
+        profile = PchipInterpolator(knots, samples)
+        knots = np.linspace(knots[0], knots[-1], 32 * (height - 1) + 1)
+        samples = profile(knots)
+    heights = np.r_[y, knots, top]
+    profile_radii = np.r_[samples[0], samples, samples[-1]]
+    wall = np.column_stack((profile_radii, heights))
+    if cap_bottom:
+        wall = np.vstack(((0, y), wall))
+    if cap_top:
+        wall = np.vstack((wall, (0, top)))
+    starts = wall[:-1]
+    edges = np.diff(wall, axis=0)
+    lengths = np.sum(edges**2, axis=1)
+    segments = tuple((*a, *edge, length) for a, edge, length in zip(starts, edges, lengths, strict=True) if length > 0)
+
+    def distance(points: np.ndarray) -> np.ndarray:
+        xx, yy, zz = points.T
+        radial = np.hypot(xx - x, zz - z)
+        radius = np.interp(yy, heights, profile_radii)
+        nearest = np.full(len(points), np.inf)
+        for r, h, dr, dy, squared in segments:
+            a, b = radial - r, yy - h
+            t = np.clip((a * dr + b * dy) / squared, 0, 1)
+            np.minimum(nearest, (a - dr * t)**2 + (b - dy * t)**2, out=nearest)
+        # 開口端では側面を延長してから侵食し、端面で殻の外周だけを切る。
+        if not cap_bottom:
+            nearest = np.where(yy < y, np.minimum(nearest, (radial - profile_radii[0])**2), nearest)
+        if not cap_top:
+            nearest = np.where(yy > top, np.minimum(nearest, (radial - profile_radii[-1])**2), nearest)
+        inside = radial < radius
+        if cap_bottom:
+            inside &= yy >= y
+        if cap_top:
+            inside &= yy <= top
+        distance = np.sqrt(nearest)
+        return np.where(inside, -distance, distance)
+
+    def evaluate(points: np.ndarray) -> np.ndarray:
+        outer = distance(points)
+        yy = points[:, 1]
+        return np.maximum(np.maximum(outer, np.maximum(y - yy, yy - top)), -outer - thickness)
+
+    bottom_open = not cap_bottom and radii[0] > thickness
+    top_open = not cap_top and radii[-1] > thickness
+    seeds = tuple(
+        (x, (lo + hi) / 2, z) for lo, hi in _axis_cavity_intervals(wall, thickness, y, top)
+        if not ((lo == y and bottom_open) or (hi == top and top_open))
+    )
+    field = _SurfaceField(
+        (x - max_radius, y, z - max_radius), (x + max_radius, top, z + max_radius),
+        evaluate, cavity=lambda points: distance(points) + thickness, seeds=seeds,
+    )
+    field.symmetry_transforms = ("mirror_x", "mirror_z", "rot90_y")
+    if cap_bottom == cap_top and np.array_equal(radii, np.asarray(radii)[::-1]):
+        field.symmetry_transforms += ("mirror_y",)
+        if cap_bottom and seeds and height % 2 == 1 and field.bounds.size.x == height and radii[0] > 0:
+            # 同心球の間隔で、方位角も含めた軸交換後の境界のずれを上から抑える。
+            relative = wall - (0, y + height / 2)
+            t = np.clip(np.divide(
+                -np.sum(relative[:-1] * edges, axis=1), lengths,
+                out=np.zeros_like(lengths), where=lengths > 0,
+            ), 0, 1)
+            inner = np.linalg.norm(relative[:-1] + t[:, None] * edges, axis=1).min()
+            outer = np.linalg.norm(relative, axis=1).max()
+            if outer - inner <= 0.5:
+                field.symmetry_transforms += ("rot90_x", "rot90_z")
+    return field
+
+
 def generate_revolved_shell(
     volume: Volume,
     center: Vec3,
     height: int,
     radius_fn: Callable[[float], float] | Sequence[float],
     *,
-    thickness: int = 1,
+    thickness: float = 1,
     block: BlockState | str = "minecraft:stone_bricks",
     stair_block: BlockState | str | None = None,
     slab_block: BlockState | str | None = None,
@@ -1936,39 +2051,7 @@ def generate_revolved_shell(
 
     state = _to_block_state(block)
     if _uses_surface(solver):
-        x, y, z = center.x + 0.5, center.y, center.z + 0.5
-        knots = np.arange(height) + y + 0.5
-        samples = np.maximum(radii, 0.5)
-
-        def radius(ys):
-            return np.interp(ys, knots, samples)
-
-        outer = RevolvedField((x, y, z), y, y + height, profile=radius, max_radius=float(samples.max()))
-        bottom, top = y + int(cap_bottom), y + height - int(cap_top)
-
-        def cavity(points):
-            xx, yy, zz = points.T
-            radial = np.hypot(xx - x, zz - z) - radius(yy) + thickness
-            if cap_bottom:
-                radial = np.maximum(radial, bottom - yy)
-            if cap_top:
-                radial = np.maximum(radial, yy - top)
-            return radial
-
-        seeds = []
-        if bottom < top and (cap_bottom or radii[0] <= thickness) and (cap_top or radii[-1] <= thickness):
-            heights = np.unique(np.clip(np.r_[bottom, knots, top], bottom, top))
-            inside = radius(heights) > thickness
-            starts = np.flatnonzero(inside & ~np.r_[False, inside[:-1]])
-            stops = np.flatnonzero(inside & ~np.r_[inside[1:], False])
-            for start, stop in zip(starts, stops, strict=True):
-                middle = float((heights[start] + heights[stop]) / 2)
-                seeds.append((x, middle, z))
-        field = _SurfaceField(
-            *outer.extent, lambda points: np.maximum(outer.eval_signed(points), -cavity(points)),
-            cavity=cavity, seeds=tuple(seeds),
-        )
-        field.symmetry_transforms = outer.symmetry_transforms
+        field = _revolved_surface_field(center, radii, thickness, cap_bottom, cap_top)
         return _solve_surface(
             volume, field, state, source_id, constraints,
             palette=(stair_block, slab_block) if smooth_profile else (), exact=not smooth_profile,

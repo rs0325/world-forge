@@ -14,6 +14,7 @@ from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.ndimage import label, minimum_position
 from scipy.sparse import coo_array
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from worldforge.blockdata.geometry import pack_occupancy16
@@ -1510,19 +1511,23 @@ class CurveSweepField(GeometryField):
     円弧の開始方向は回転軸に最も垂直なワールド軸を回転平面へ射影して求める。
     """
 
+    _HORIZONTAL_EPSILON = 1e-12
+
+    # upright はワールド Y を上とし、鉛直接線の近傍だけ方位を補間する。
     def __init__(
         self, path: Mapping[str, Any], profile: Mapping[str, Any], *, closed: bool = False,
         up: Point | None = None, scale: Sequence[float] = (1, 1), twist_deg: float = 0,
-        keyframes: Sequence[Mapping[str, Any]] = (),
+        keyframes: Sequence[Mapping[str, Any]] = (), frame_mode: str = "transport",
     ) -> None:
         try:
-            self._initialize(path, profile, closed, up, scale, twist_deg, keyframes)
+            self._initialize(path, profile, closed, up, scale, twist_deg, keyframes, frame_mode)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise WorldForgeError(f"curve_sweep の入力が不正です: {exc}") from exc
 
     def _initialize(
         self, path: Mapping[str, Any], profile: Mapping[str, Any], closed: bool, up: Point | None,
         scale: Sequence[float], twist_deg: float, keyframes: Sequence[Mapping[str, Any]],
+        frame_mode: str,
     ) -> None:
         self._points = _sample_sweep_path(path, closed)
         self._closed = closed
@@ -1544,7 +1549,10 @@ class CurveSweepField(GeometryField):
         if np.any(np.linalg.norm(tangents, axis=1) < 1e-10):
             raise ValueError("経路の折返しには方向を定められる曲がり角が必要です")
         self._tangents = _unit_vectors(tangents)
-        self._u = self._transport(up, closed)
+        if frame_mode not in ("transport", "upright"):
+            raise ValueError("frame_mode は transport または upright を指定してください")
+        self._upright = self._vertical_intervals() if frame_mode == "upright" else ()
+        self._u = self._transport(up, closed) if frame_mode == "transport" else None
         self._profile = _Profile(profile)
         frames = keyframes or ({"t": 0}, {"t": 1})
         self._keys = np.array([key["t"] for key in frames], dtype=float)
@@ -1565,6 +1573,9 @@ class CurveSweepField(GeometryField):
         if self._offset_uses_signed:
             self.lipschitz_bound = 1.0
         self._radius = float(np.linalg.norm(self._profile.size * self._params[:, :2].max(axis=0)))
+        self._segment_lo = np.minimum(self._points[:-1], self._points[1:])
+        self._segment_hi = np.maximum(self._points[:-1], self._points[1:])
+        self._vertices = cKDTree(self._points)
         self.extent = self._points.min(axis=0) - self._radius, self._points.max(axis=0) + self._radius
         self.bounds = _cell_bounds(*self.extent)
 
@@ -1590,10 +1601,71 @@ class CurveSweepField(GeometryField):
             u = Rotation.from_rotvec(tangent * (angle * self._arc)[:, None]).apply(u)
         return u
 
+    def _vertical_intervals(self) -> tuple[tuple[float, float, float, float], ...]:
+        # 方位が途切れる区間のみ、その前後の方位角をつなぐ。
+        horizontal = self._tangents[:, (0, 2)]
+        epsilon = self._HORIZONTAL_EPSILON
+        intervals: list[tuple[float, float, bool]] = []
+        for i, (start, end) in enumerate(zip(horizontal[:-1], horizontal[1:], strict=True)):
+            delta = end - start
+            squared = delta @ delta
+            middle = -(start @ delta) / squared if squared > 0 else 0.0
+            clearance = 0.05**2 - np.sum((start + middle * delta)**2)
+            if clearance <= 0:
+                continue
+            half = math.sqrt(clearance / squared) if squared > 0 else math.inf
+            lo, hi = i + max(0.0, middle - half), i + min(1.0, middle + half)
+            if lo >= hi:
+                continue
+            vertical = np.linalg.norm(start + np.clip(middle, 0, 1) * delta) <= epsilon
+            if intervals and intervals[-1][1] == lo:
+                intervals[-1] = intervals[-1][0], hi, intervals[-1][2] or vertical
+            else:
+                intervals.append((lo, hi, vertical))
+        length = len(horizontal) - 1
+        if self._closed and len(intervals) > 1 and intervals[0][0] == 0 and intervals[-1][1] == length:
+            first, last = intervals[0], intervals[-1]
+            intervals = [*intervals[1:-1], (last[0], length + first[1], last[2] or first[2])]
+
+        knots = np.arange(len(horizontal))
+        result = []
+        for lo, hi, vertical in intervals:
+            if not vertical:
+                continue
+            right = hi if hi <= length else hi - length
+            positions = np.r_[lo, knots[(knots > lo) & (knots < hi)], right]
+            directions = np.column_stack([np.interp(positions, knots, v) for v in horizontal.T])
+            valid = directions[np.linalg.norm(directions, axis=1) > epsilon]
+            if len(valid):
+                a = math.atan2(valid[0, 1], valid[0, 0])
+                b = math.atan2(valid[-1, 1], valid[-1, 0])
+            else:
+                a = b = 0.0
+            result.append((lo, hi, a, math.remainder(b - a, math.tau)))
+        return tuple(result)
+
+    def _section_u(self, tangent: np.ndarray, segments: np.ndarray, f: np.ndarray) -> np.ndarray:
+        if self._u is not None:
+            return (1 - f) * self._u[segments] + f * self._u[segments + 1]
+        u = np.cross(tangent, (0, 1, 0))
+        position = segments + f[:, 0]
+        for lo, hi, angle, turn in self._upright:
+            arc = position
+            if hi > len(self._edges):
+                arc = np.where(position < lo, position + len(self._edges), position)
+            selected = (arc >= lo) & (arc <= hi)
+            if abs(turn) <= self._HORIZONTAL_EPSILON:
+                selected &= np.hypot(u[:, 0], u[:, 2]) <= self._HORIZONTAL_EPSILON
+            t = (arc[selected] - lo) / (hi - lo)
+            heading = angle + turn * t * t * (3 - 2 * t)
+            u[selected, 0] = -np.sin(heading)
+            u[selected, 2] = np.cos(heading)
+        return u
+
     def _section(self, points: np.ndarray, segments: np.ndarray, fractions: np.ndarray) -> np.ndarray:
         f = fractions[:, None]
         tangent = _unit_vectors((1 - f) * self._tangents[segments] + f * self._tangents[segments + 1])
-        u = (1 - f) * self._u[segments] + f * self._u[segments + 1]
+        u = self._section_u(tangent, segments, f)
         u = _unit_vectors(u - np.sum(u * tangent, axis=1, keepdims=True) * tangent)
         v = np.cross(u, tangent)
         t = self._arc[segments] + fractions * self._lengths[segments] / self._total_length
@@ -1604,17 +1676,38 @@ class CurveSweepField(GeometryField):
         x, y = np.sum(delta * u, axis=1), np.sum(delta * v, axis=1)
         return self._profile.signed(np.column_stack((x * cos + y * sin, y * cos - x * sin)), params[:, :2])
 
+    def _segment_candidates(self, batch: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        # 頂点までの距離を上界として、半径外でも最近傍線分と同距離の候補を残す。
+        _, vertex = self._vertices.query(batch)
+        distance = np.linalg.norm(batch - self._points[vertex], axis=1)
+        pad = np.maximum(self._radius, distance)
+        pad += 8 * np.spacing(np.abs(batch).max(axis=1) + pad)
+        lo, hi = batch - pad[:, None], batch + pad[:, None]
+        local = np.flatnonzero(np.all(
+            (self._segment_lo <= hi.max(axis=0)) & (self._segment_hi >= lo.min(axis=0)), axis=1,
+        ))
+        a, b = self._segment_lo[local], self._segment_hi[local]
+        candidates = (lo[:, 0, None] <= b[:, 0]) & (hi[:, 0, None] >= a[:, 0])
+        for axis in (1, 2):
+            candidates &= (lo[:, axis, None] <= b[:, axis]) & (hi[:, axis, None] >= a[:, axis])
+        rows, columns = np.nonzero(candidates)
+        segments = local[columns]
+        left = batch[rows] - self._points[segments]
+        edge = self._edges[segments]
+        chord = np.clip(np.einsum("ij,ij->i", left, edge) / self._lengths[segments] ** 2, 0, 1)
+        distance = np.linalg.norm(left - chord[:, None] * edge, axis=1)
+        nearest = np.full(len(batch), np.inf)
+        np.minimum.at(nearest, rows, distance)
+        selected = distance <= np.maximum(self._radius, nearest[rows])
+        return rows[selected], segments[selected], chord[selected]
+
     def eval_signed(self, points: np.ndarray) -> np.ndarray:
         values = np.empty(len(points))
         batch_size = max(1, 65536 // len(self._edges))
         for start in range(0, len(points), batch_size):
             batch = points[start:start + batch_size]
-            delta = batch[:, None, :] - self._points[:-1]
-            chord = np.clip(np.einsum("ijk,jk->ij", delta, self._edges) / self._lengths ** 2, 0, 1)
-            distance = np.linalg.norm(delta - chord[..., None] * self._edges, axis=2)
-            # 断面が届く全区間を比較し、経路が接近しても別の枝を見落とさない。
-            rows, segments = np.nonzero(distance <= np.maximum(self._radius, distance.min(axis=1, keepdims=True)))
-            left = delta[rows, segments]
+            rows, segments, chord = self._segment_candidates(batch)
+            left = batch[rows] - self._points[segments]
             edge = self._edges[segments]
             a, b = self._tangents[segments], self._tangents[segments + 1]
             begin = np.sum(left * a, axis=1)
@@ -1623,7 +1716,7 @@ class CurveSweepField(GeometryField):
             linear = np.sum(left * (b - a) - edge * a, axis=1)
             quadratic = -np.sum(edge * (b - a), axis=1)
             slope = -linear + np.sqrt(np.maximum(linear ** 2 - 4 * quadratic * begin, 0))
-            fraction = np.divide(2 * begin, slope, out=chord[rows, segments], where=slope > 0)
+            fraction = np.divide(2 * begin, slope, out=chord, where=slope > 0)
             fraction = np.where(begin <= 0, 0, np.where(end >= 0, 1, np.clip(fraction, 0, 1)))
             signed = self._section(batch[rows], segments, fraction)
             outside = (begin < 0) | (end > 0)
@@ -1700,7 +1793,7 @@ class DeformField(GeometryField):
         radial = 0.0 if region is None else float(np.linalg.norm(
             np.maximum(abs(region[0] - self.pivot), abs(region[1] - self.pivot))[list(self.cross)]
         ))
-        gradient = 1.5 / self.transition
+        gradient = (1.875 if operation == "bend" else 1.5) / self.transition
         if mask is not None and mask["type"] == "box":
             gradient *= math.sqrt(3)
         strength = abs(self.strength)
@@ -1724,8 +1817,14 @@ class DeformField(GeometryField):
             cross_width = self.half_width + (self.bend_fade if mask is None else 0)
             axial_width = max(abs(lo - self.pivot[self.axis]), abs(hi - self.pivot[self.axis]))
             theta = abs(self.curvature) * axial_width
-            displacement = theta * (axial_width / 2 + cross_width)
-            self.contraction = theta + abs(self.curvature) * cross_width + gradient * displacement
+            axial = np.array((lo, hi)) - self.pivot[self.axis]
+            self.bend_chord = self._bend_offset(axial)
+            sagitta = strength * (hi - lo) / 8
+            displacement = math.hypot(sagitta, axial_width * theta**2 / 6) + cross_width * theta
+            self.contraction = (
+                math.hypot(strength / 2, theta**2 / 2)
+                + abs(self.curvature) * cross_width + theta + gradient * displacement
+            )
             pad[:] = displacement
         else:
             if operation == "taper":
@@ -1743,9 +1842,10 @@ class DeformField(GeometryField):
         self.bounds = None if self.extent is None else _cell_bounds(*self.extent)
         self.is_closed_shell = child.is_closed_shell
 
-    @staticmethod
-    def _smooth(value: np.ndarray) -> np.ndarray:
+    def _smooth(self, value: np.ndarray) -> np.ndarray:
         t = np.clip(value, 0, 1)
+        if self.operation == "bend":
+            return t**3 * (10 + t * (-15 + 6 * t))
         return t * t * (3 - 2 * t)
 
     def _weight(self, points: np.ndarray) -> np.ndarray:
@@ -1777,7 +1877,12 @@ class DeformField(GeometryField):
         result[:, a], result[:, b] = x + self.pivot[a], y + self.pivot[b]
         return result
 
+    def _bend_offset(self, axial: np.ndarray) -> np.ndarray:
+        theta = self.curvature * axial
+        return axial * theta / 2 * np.sinc(theta / (2 * np.pi))**2
+
     def _displacement(self, points: np.ndarray) -> np.ndarray:
+        points = np.asarray(points, dtype=float)
         weight = self._weight(points)
         delta = np.zeros_like(points)
         active = weight > 0
@@ -1794,13 +1899,17 @@ class DeformField(GeometryField):
             v = np.sign(v) * (np.minimum(abs(v), self.half_width) + excess / (1 + excess / self.bend_fade))
         theta = self.curvature * u
         axial = u * (np.sinc(theta / np.pi) - 1) - v * np.sin(theta)
-        sideways = (u * theta / 2 - v * theta**2 / 2) * np.sinc(theta / (2 * np.pi))**2
+        # 弦を基準にすると中心線の反りが中央で最大になり、端部は窓で滑らかに固定される。
+        t = (local[:, self.axis] - self.start) / (self.end - self.start)
+        chord = (1 - t) * self.bend_chord[0] + t * self.bend_chord[1]
+        sideways = chord - self._bend_offset(u) - 2 * v * np.sin(theta / 2)**2
         moved = sideways[:, None] * self.direction
         moved[:, self.axis] = axial
         delta[active] = weight[:, None] * moved
         return delta
 
     def _inverse(self, points: np.ndarray) -> np.ndarray:
+        points = np.asarray(points, dtype=float)
         if self.strength == 0:
             return points
         if self.mask is None and self.operation != "bend":
@@ -1810,12 +1919,16 @@ class DeformField(GeometryField):
         # 変位の Lipschitz 上界から逆写像の誤差を制限する。
         tolerance = (1e-9 * (1 - self.contraction)
                      + 4 * np.spacing(np.max(abs(points), axis=1)))
-        while len(active):
+        for _ in range(512):
+            if not len(active):
+                return restored
             old = restored[active]
             new = points[active] - self._displacement(old)
+            if not np.isfinite(new).all():
+                break
             restored[active] = new
             active = active[np.max(abs(new - old), axis=1) > tolerance[active]]
-        return restored
+        raise WorldForgeError("変形の逆写像が収束しません")
 
     def _move_extent(self, extent: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
         if extent is None:
