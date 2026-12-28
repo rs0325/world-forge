@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from itertools import islice, product
 from math import floor, sqrt
+from typing import Literal
 
 import numpy as np
-from scipy.ndimage import label
+from scipy.ndimage import gaussian_filter, label
 
 from worldforge.blockdata.geometry import (
     occupancy_xor_counts,
@@ -69,11 +70,40 @@ _SUBCELLS = np.arange(4096).reshape(16, 16, 16)
 _COARSE = _SUBCELLS[np.ix_((1, 5, 10, 14), (1, 5, 10, 14), (1, 5, 10, 14))].ravel()
 _MEDIUM_AXES = (1, 2, 5, 6, 9, 10, 13, 14)
 _MEDIUM = _SUBCELLS[np.ix_(_MEDIUM_AXES, _MEDIUM_AXES, _MEDIUM_AXES)].ravel()
-_FINE = _SUBCELLS.ravel()
 _FACE_SLICES = {
     "up": (15, slice(None), slice(None)), "down": (0, slice(None), slice(None)),
     "south": (slice(None), 15, slice(None)), "north": (slice(None), 0, slice(None)),
     "east": (slice(None), slice(None), 15), "west": (slice(None), slice(None), 0),
+}
+_FACES = tuple(sorted(FACE_INDEX, key=FACE_INDEX.__getitem__))
+_STEPS = tuple(DIRECTIONS[face] for face in _FACES)
+_HALO = tuple((Vec3(x, y, z), (slice(4 + 4*y, 8 + 4*y), slice(4 + 4*z, 8 + 4*z),
+                              slice(4 + 4*x, 8 + 4*x)))
+              for x, y, z in product(range(-1, 2), repeat=3))
+_CENTER = (slice(4, 8),) * 3
+_AXES = (0, 1, 2)  # Y、Z、X
+_LOOKAHEAD_KINDS = ("wall", "pane", "fence", "stairs")
+_TOP_K = 8
+# 半セルの近似幅に、4³ の距離標本の半ピッチを加えた突出の上限。
+_MAX_OUTWARD_DISTANCE = 0.5 + 0.125
+
+QualityProfile = Literal["precision", "balanced", "smoothness"]
+
+
+@dataclass(frozen=True, slots=True)
+class SolverWeights:
+    iou_loss: float
+    distance: float
+    normal: float
+    curvature: float
+    continuity: float
+    thickness: float
+
+
+_WEIGHTS = {
+    "precision": SolverWeights(0.005, 6, 1, 0.25, 1, 0.75),
+    "balanced": SolverWeights(0.020, 3, 2, 0.5, 2, 1.5),
+    "smoothness": SolverWeights(0.050, 2, 3, 1, 3, 2),
 }
 
 
@@ -154,6 +184,8 @@ class _VisualMasks:
         self.by_id: dict[int, bytes] = {}
         self.by_state: dict[BlockState, bytes] = {}
         self.masks = {_AIR_KEY: _EMPTY}
+        self.volumes = {_AIR_KEY: 0}
+        self.faces: dict[bytes, tuple[int, ...]] = {}
         self.symmetries: dict[bytes, tuple[bytes, ...]] = {}
 
     def key(self, state: BlockState) -> bytes:
@@ -167,14 +199,21 @@ class _VisualMasks:
             if shape_id not in self.by_id:
                 mask = self.store.mask_index.masks[shape_id]
                 self.by_id[shape_id] = mask.tobytes()
-                self.masks[self.by_id[shape_id]] = mask
+                key = self.by_id[shape_id]
+                self.masks[key] = mask
+                self.volumes[key] = int(self.store.mask_index.counts[shape_id])
+                self.faces[key] = _visual_boundaries(mask, self.store.mask_index.faces[shape_id])
             key = self.by_id[shape_id]
         else:
             grid = np.zeros((16, 16, 16), dtype=np.bool_)
-            rasterize_boxes16(grid, 0, 0, 0, self.index.visual_shape(state).vis_boxes16)
+            shape = self.index.visual_shape(state)
+            rasterize_boxes16(grid, 0, 0, 0, shape.vis_boxes16)
             mask = pack_occupancy16(grid)
             key = mask.tobytes()
-            self.masks.setdefault(key, mask)
+            if key not in self.masks:
+                self.masks[key] = mask
+                self.volumes[key] = int(np.count_nonzero(grid))
+                self.faces[key] = _visual_boundaries(mask, shape.vis_face16)
         self.by_state[state] = key
         return key
 
@@ -194,12 +233,10 @@ def _symmetry_views(mask: np.ndarray) -> tuple[bytes, ...]:
     )
 
 
-def _repair_symmetry_group(field: GeometryField) -> tuple[Transform, ...]:
+def _symmetry_generators(field: GeometryField) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     bounds = field.bounds
     lo, hi = field.extent if field.extent is not None else (tuple(bounds.min), np.asarray(tuple(bounds.max)) + 1)
     center = (np.asarray(lo) + hi - 1) / 2
-    identity = Transform.identity()
-    generators = []
     for name in field.symmetry_transforms:
         if name == "identity":
             continue
@@ -214,7 +251,13 @@ def _repair_symmetry_group(field: GeometryField) -> tuple[Transform, ...]:
             matrix[u, v], matrix[v, u] = -1, 1
         else:
             continue
-        offset = center - matrix @ center
+        yield matrix, center - matrix @ center
+
+
+def _repair_symmetry_group(field: GeometryField) -> tuple[Transform, ...]:
+    identity = Transform.identity()
+    generators = []
+    for matrix, offset in _symmetry_generators(field):
         if np.allclose(offset, np.rint(offset), rtol=0, atol=1e-9):
             generators.append(Transform(tuple(map(tuple, matrix.tolist())), Vec3(*map(round, offset))))
     group = [identity]
@@ -228,12 +271,24 @@ def _repair_symmetry_group(field: GeometryField) -> tuple[Transform, ...]:
     return tuple(group)
 
 
+def _transform_mask(mask: np.ndarray, transform: Transform) -> bytes:
+    axes = (1, 2, 0)
+    rows = tuple(transform.rows[axis] for axis in axes)
+    order = tuple(axes.index(next(i for i, value in enumerate(row) if value)) for row in rows)
+    flipped = tuple(i for i, row in enumerate(rows) if -1 in row)
+    return pack_occupancy16(np.flip(unpack_occupancy16(mask).transpose(order), axis=flipped)).tobytes()
+
+
 class _Target:
-    def __init__(self, mask: np.ndarray) -> None:
+    def __init__(self, mask: np.ndarray, count: int | None = None, distance: np.ndarray | None = None,
+                 smooth: bool = False) -> None:
         self.mask = mask
+        self.count = int(occupancy_xor_counts(_EMPTY, mask[None, :])[0]) if count is None else count
+        self.distance = distance
+        self.smooth = smooth
         self.errors: dict[bytes, int] = {}
         self.frames: tuple[int, ...] = ()
-        self.ranks: dict[bytes, tuple[int, bytes]] = {}
+        self.ranks: dict[bytes, tuple[int, tuple[int, ...]]] = {}
         self.symmetry_costs: dict[bytes, int] = {}
 
     def best(
@@ -263,15 +318,20 @@ class _Target:
             return candidates[tied[0]]
         self._find_frames()
 
-        # 最小誤差の中では、目標の対称変換で変わる形状が少ない候補を優先する。
-        def rank(key: bytes) -> tuple[int, bytes]:
-            if key not in self.ranks:
-                views = masks.views(key)
-                orbit = {views[i] for i in self.frames}
-                self.ranks[key] = len(orbit), min(orbit)
-            return self.ranks[key]
+        return candidates[min(tied, key=lambda key: (*self.frame_rank(key, masks), candidates[key].to_string()))]
 
-        return candidates[min(tied, key=rank)]
+    def frame_rank(self, key: bytes, masks: _VisualMasks) -> tuple[int, tuple[int, ...]]:
+        if key not in self.ranks:
+            self._find_frames()
+            views = masks.views(key)
+            orbit = {views[i] for i in self.frames}
+            profiles = []
+            for view in orbit:
+                grid = unpack_occupancy16(np.frombuffer(view, dtype=np.uint64))
+                profiles.append(tuple(int(n) for axis in _AXES
+                                      for n in np.moveaxis(grid, axis, 0).sum(axis=(1, 2))))
+            self.ranks[key] = len(orbit), min(profiles)
+        return self.ranks[key]
 
     def _find_frames(self) -> None:
         if not self.frames:
@@ -280,27 +340,45 @@ class _Target:
             self.frames = tuple(i for i, view in enumerate(views) if view == canonical)
 
 
-def _probe_cell_without_bound(field: GeometryField, pos: Vec3) -> tuple[np.ndarray, int]:
+def _sample_target(field: GeometryField, pos: Vec3, *, probe: bool) -> _Target:
     points = _CELL_CENTERS + tuple(pos)
-    occupied = np.zeros(4096, dtype=np.bool_)
-    sampled = np.zeros(4096, dtype=np.bool_)
-    for level in (_COARSE, _MEDIUM, _FINE):
-        pending = level[~sampled[level]]
-        occupied[pending] = field.eval_signed(points[pending]) < 0.0
-        sampled[pending] = True
-        count = np.count_nonzero(occupied[level])
-        if level is not _FINE and 0 < count < len(level):
-            # 符号が混在するセルは境界と確定できるので、残りを一括で評価する。
-            occupied[~sampled] = field.eval_signed(points[~sampled]) < 0.0
-            break
-    return pack_occupancy16(occupied.reshape(16, 16, 16)), int(np.count_nonzero(occupied))
+    if probe:
+        values = np.empty(4096)
+        sampled = np.zeros(4096, dtype=bool)
+        for level in (_COARSE, _MEDIUM):
+            pending = level[~sampled[level]]
+            values[pending] = field.eval_signed(points[pending])
+            sampled[pending] = True
+            signs = values[level] < 0
+            if signs.any() and not signs.all():
+                break
+        values[~sampled] = field.eval_signed(points[~sampled])
+    else:
+        values = field.eval_signed(points)
+    grid = values.reshape(16, 16, 16)
+    occupied = grid < 0
+    count = int(np.count_nonzero(occupied))
+    if count in (0, 4096):
+        return _Target(_FULL if count else _EMPTY, count)
+    gradient = np.stack(np.gradient(grid, 1 / 16))
+    magnitude = np.maximum(np.linalg.norm(gradient, axis=0), 1e-8)
+    distance = np.minimum(np.abs(grid) / magnitude, 1)
+    near = distance <= 1 / 8
+    directions = gradient[:, near] / magnitude[near]
+    # 符号場の法線が急に切り替わる稜線・端面では曲率を評価しない。
+    smooth = False
+    if directions.size:
+        axis = directions.mean(axis=1)
+        strength = np.linalg.norm(axis)
+        smooth = bool(strength >= 0.92 and (axis @ directions).min() >= 0.8 * strength)
+    return _Target(pack_occupancy16(occupied), count, _macro_mean(distance).ravel(), smooth)
 
 
 def _targets(
     field: GeometryField, cells: Iterator[tuple[Vec3, BlockState]],
 ) -> Iterator[tuple[Vec3, BlockState, _Target]]:
     bound = field.lipschitz_bound
-    uniform = (_Target(_EMPTY), _Target(_FULL))
+    uniform = (_Target(_EMPTY, 0), _Target(_FULL, 4096))
     while batch := list(islice(cells, 4096)):
         if bound is None:
             interior = exterior = np.zeros(len(batch), dtype=np.bool_)
@@ -313,13 +391,265 @@ def _targets(
             if inside or outside:
                 target = uniform[int(inside)]
             else:
-                mask, count = (
-                    _probe_cell_without_bound(field, pos)
-                    if bound is None else sample_cell_occupancy_mask(field, pos)
-                )
-                target = _Target(mask) if 0 < count < 4096 else uniform[int(count == 4096)]
+                target = _sample_target(field, pos, probe=bound is None)
+                if target.count in (0, 4096):
+                    target = uniform[int(target.count == 4096)]
             if target.mask is not _EMPTY or old != AIR:
                 yield pos, old, target
+
+
+def _macro_mean(grid: np.ndarray) -> np.ndarray:
+    return grid.reshape(4, 4, 4, 4, 4, 4).mean(axis=(1, 3, 5), dtype=np.float32)
+
+
+def _face_bits(grid: np.ndarray) -> tuple[int, ...]:
+    return tuple(int.from_bytes(np.packbits(grid[_FACE_SLICES[face]], bitorder="little"), "little")
+                 for face in _FACES)
+
+
+def _visual_boundaries(mask: np.ndarray, stored: np.ndarray) -> tuple[int, ...]:
+    visual = tuple(int.from_bytes(row.astype("<u8", copy=False).tobytes(), "little") for row in stored)
+    occupied = _face_bits(unpack_occupancy16(mask))
+    # 小数座標の箱は端面に届かなくても、占有格子では端のボクセルに入る。
+    return visual if visual == occupied else occupied
+
+
+def _internal_areas(grid: np.ndarray) -> tuple[int, ...]:
+    areas = []
+    for axis in _AXES:
+        lines = np.moveaxis(grid, axis, 0)
+        before, after = lines[:-1], lines[1:]
+        areas.extend((int(np.count_nonzero(~before & after)), int(np.count_nonzero(before & ~after))))
+    return tuple(areas)
+
+
+class _FaceTable:
+    def __init__(self, masks: _VisualMasks) -> None:
+        self.masks = masks
+        self.rows: dict[bytes, int] = {}
+        self.boundaries: list[tuple[int, ...]] = []
+        self.internal: list[tuple[int, ...]] = []
+        self.exposed = np.empty((6, 0, 0), dtype=np.uint16)
+        self.xor = np.empty((3, 0, 0), dtype=np.uint16)
+
+    def include(self, keys: Collection[bytes]) -> None:
+        start = len(self.rows)
+        for key in dict.fromkeys(keys):
+            if key in self.rows:
+                continue
+            self.rows[key] = len(self.rows)
+            grid = unpack_occupancy16(self.masks.masks[key])
+            self.boundaries.append(self.masks.faces.get(key, (0,) * 6))
+            self.internal.append(_internal_areas(grid))
+        size = len(self.rows)
+        if size == start:
+            return
+        exposed = np.empty((6, size, size), dtype=np.uint16)
+        xor = np.empty((3, size, size), dtype=np.uint16)
+        exposed[:, :start, :start] = self.exposed
+        xor[:, :start, :start] = self.xor
+        for i in range(start, size):
+            for j in range(size):
+                a, b = self.boundaries[i], self.boundaries[j]
+                for face in range(6):
+                    exposed[face, i, j] = (a[face] & ~b[face ^ 1]).bit_count()
+                    exposed[face, j, i] = (b[face] & ~a[face ^ 1]).bit_count()
+                for axis in _AXES:
+                    negative, positive = 2 * axis, 2 * axis + 1
+                    xor[axis, i, j] = (a[positive] ^ b[negative]).bit_count()
+                    xor[axis, j, i] = (b[positive] ^ a[negative]).bit_count()
+        self.exposed, self.xor = exposed, xor
+
+    def areas(self, row: int, neighbors: Sequence[int]) -> np.ndarray:
+        return self.exposed[np.arange(6), row, neighbors].astype(np.float64) + self.internal[row]
+
+
+@dataclass(frozen=True, slots=True)
+class _Features:
+    normal: np.ndarray
+    coherence: float
+    curvature: float | None
+
+
+def _features(pos: Vec3, density_at: Callable[[Vec3], np.ndarray], smooth: bool) -> _Features:
+    density = np.empty((12, 12, 12), dtype=np.float32)
+    for offset, region in _HALO:
+        density[region] = density_at(pos + offset)
+    smoothed = gaussian_filter(density, 2, mode="nearest")
+    gradient = -np.stack(np.gradient(smoothed, 0.25))
+    local = gradient[(slice(None), *_CENTER)].reshape(3, 64)
+    mean = local.mean(axis=1)
+    strength = np.linalg.norm(mean)
+    coherence = float(strength / max(np.linalg.norm(local, axis=0).mean(), 1e-8))
+    if coherence < 0.5:
+        # 表裏が打ち消し合う場合は符号に依存しない主方向を使う。
+        _, axes = np.linalg.eigh(local @ local.T)
+        return _Features(axes[:, -1] if np.any(local) else mean, coherence, None)
+    curvature = None
+    if smooth:
+        unit = gradient / np.maximum(np.linalg.norm(gradient, axis=0), 1e-8)
+        curvature = float(sum(np.gradient(unit[axis], 0.25, axis=axis)[_CENTER].mean()
+                              for axis in _AXES) / 2)
+    return _Features(mean / strength, coherence, curvature)
+
+
+def _thickness_rays(normal: np.ndarray) -> tuple[tuple[np.ndarray, ...], np.ndarray, float]:
+    axis = int(np.argmax(np.abs(normal)))
+    transverse = tuple(i for i in _AXES if i != axis)
+    slope = normal / normal[axis]
+    depth = np.arange(16)[:, None]
+    origins = np.indices((32, 32)).reshape(2, -1) - 8
+    points = [depth] * 3
+    for i, origin in zip(transverse, origins, strict=True):
+        points[i] = origin + np.rint((depth - 7.5) * slope[i]).astype(int)
+    valid = ((0 <= points[0]) & (points[0] < 16) & (0 <= points[1]) & (points[1] < 16)
+             & (0 <= points[2]) & (points[2] < 16))
+    return tuple(np.clip(p, 0, 15) for p in points), valid, 1 / (16 * abs(normal[axis]))
+
+
+def _thickness(grid: np.ndarray, rays: tuple[tuple[np.ndarray, ...], np.ndarray, float]) -> float:
+    points, valid, step = rays
+    occupied = grid[points] & valid
+    depths = np.arange(1, 17)[:, None]
+    last_empty = np.maximum.accumulate(np.where(occupied, 0, depths), axis=0)
+    longest = np.where(occupied, depths - last_empty, 0).max(axis=0)
+    return float(longest.sum() * step / max(1, np.count_nonzero(longest)))
+
+
+def _volume_errors(target: _Target, keys: Sequence[bytes], masks: _VisualMasks) -> tuple[np.ndarray, np.ndarray]:
+    candidates = np.stack([masks.masks[key] for key in keys])
+    xor = occupancy_xor_counts(target.mask, candidates).astype(np.int32)
+    size = np.array([masks.volumes[key] for key in keys])
+    deficit = (xor + target.count - size) // 2
+    return deficit, xor - deficit
+
+
+def _top_candidates(
+    candidates: Mapping[BlockState, bytes], target: _Target, masks: _VisualMasks,
+    original: BlockState | None, current: BlockState, virtual: Mapping[BlockState, bytes],
+) -> tuple[BlockState, ...]:
+    keys = tuple(dict.fromkeys(candidates.values()))
+    missing, excess = _volume_errors(target, keys, masks)
+    counts = dict(zip(keys, zip(missing, excess, strict=True), strict=True))
+
+    def rank(key: bytes) -> tuple[int, int]:
+        miss, extra = counts[key]
+        return 100 * miss + 115 * extra, miss + extra
+
+    labels = {}
+    for state, key in candidates.items():
+        name = state.to_string()
+        labels[key] = min(labels.get(key, name), name)
+    ranked = sorted(keys, key=lambda key: (*rank(key), labels[key]))
+    selected = set(ranked[:_TOP_K]) | {_AIR_KEY, _FULL_KEY}
+    kept = {original, current}
+    for kind in _LOOKAHEAD_KINDS:
+        states = [state for state in virtual if _auto_kind(state) == kind]
+        if states:
+            missing, excess = _volume_errors(target, [virtual[state] for state in states], masks)
+            scores = 100 * missing + 115 * excess
+            minimum = scores.min()
+            kept.update(state for state, score in zip(states, scores, strict=True) if score == minimum)
+    return tuple(state for state, key in candidates.items() if key in selected or state in kept)
+
+
+def _quality_scores(
+    target: _Target, features: _Features, keys: Sequence[bytes], neighbor_keys: Sequence[bytes],
+    neighbor_targets: Sequence[_Target | None], faces: _FaceTable, weights: SolverWeights,
+    neighbor_normals: Sequence[np.ndarray | None],
+) -> np.ndarray:
+    faces.include((*keys, *neighbor_keys))
+    neighbors = tuple(faces.rows[key] for key in neighbor_keys)
+    grid = unpack_occupancy16(target.mask)
+    distance = target.distance
+    normal = features.normal
+    thin = features.coherence < 0.5 and np.any(normal)
+    target_faces = _face_bits(grid)
+    target_areas = np.array(_internal_areas(grid))
+    edges = []
+    for i, other in enumerate(neighbor_targets):
+        other_face = 0 if other is None else _face_bits(unpack_occupancy16(other.mask))[i ^ 1]
+        target_areas[i] += (target_faces[i] & ~other_face).bit_count()
+        if other is not None and other.count:
+            edges.append((i, (target_faces[i] ^ other_face).bit_count()))
+    use_curvature = features.curvature is not None and any(n is not None for n in neighbor_normals)
+    weight_sum = (weights.distance * (distance is not None) + weights.normal * bool(np.any(normal))
+                  + weights.continuity * bool(edges) + weights.thickness * thin
+                  + weights.curvature * use_curvature)
+    rays = _thickness_rays(normal) if thin else None
+    target_thickness = _thickness(grid, rays) if rays is not None else 0
+    thin_neighbors = []
+    if rays is not None:
+        for face, other in enumerate(neighbor_targets):
+            if other is None or abs(normal[face // 2]) >= 0.5 or not 0 < other.count < 4096:
+                continue
+            actual = unpack_occupancy16(faces.masks.masks[neighbor_keys[face]])
+            expected = unpack_occupancy16(other.mask)
+            volume_jump = (faces.masks.volumes[neighbor_keys[face]] - other.count) / 4096
+            length_jump = _thickness(actual, rays) - _thickness(expected, rays)
+            thin_neighbors.append((volume_jump, length_jump))
+    missing, excess = _volume_errors(target, keys, faces.masks)
+    scores = np.zeros(len(keys))
+    if not weight_sum:
+        return scores
+    for i, key in enumerate(keys):
+        row = faces.rows[key]
+        candidate = unpack_occupancy16(faces.masks.masks[key])
+        cost = 0.0
+        if distance is not None:
+            error = _macro_mean(grid ^ candidate) + 0.15 * _macro_mean(candidate & ~grid)
+            cost += weights.distance * float(error.ravel() @ distance) / max(1.15 * float(distance.sum()), 1e-8)
+        areas = faces.areas(row, neighbors)
+        total = areas.sum()
+        vector = (areas[1::2] - areas[::2]) / max(total, 1)
+        if np.any(normal):
+            if not total:
+                normal_error = target.count / 4096
+            elif thin:
+                normal_error = 1 - float((areas[::2] + areas[1::2]) @ np.abs(normal)) / total
+            else:
+                alignment = (1 - float(vector @ normal)) / 2
+                folded = np.minimum(areas[::2], areas[1::2])
+                unwanted = np.maximum(0, areas - target_areas)
+                across = (unwanted[::2] + unwanted[1::2]) @ (1 - np.abs(normal))
+                normal_error = (alignment + 2 * float(folded.sum()) / total
+                                + min(1.0, float(across) / 256)) / 3
+            cost += weights.normal * normal_error
+        if edges:
+            jumps = []
+            for face, expected in edges:
+                axis = face // 2
+                a, b = (row, neighbors[face]) if face % 2 else (neighbors[face], row)
+                actual = int(faces.xor[axis, a, b])
+                jumps.append(max(0, actual - expected) / 256)
+            cost += weights.continuity * sum(jumps) / len(jumps)
+        if rays is not None:
+            volume_delta = int(excess[i] - missing[i]) / 4096
+            jump = abs(volume_delta)
+            length_delta = _thickness(candidate, rays) - target_thickness
+            error = abs(length_delta)
+            if thin_neighbors:
+                jump = (jump + sum(abs(volume_delta - v) / 2 for v, _ in thin_neighbors)
+                        / len(thin_neighbors)) / 2
+                error = (error + sum(abs(length_delta - t) for _, t in thin_neighbors) / len(thin_neighbors)) / 2
+            relative = error / max(target_thickness, 1 / 16)
+            cost += weights.thickness * (jump + relative / (1 + relative)) / 2
+        if features.curvature is not None and use_curvature:
+            direction = vector / max(np.linalg.norm(vector), 1e-8)
+            divergence = 0.0
+            # セル間隔は 1。両側があれば中心差分、片側だけなら片側差分を使う。
+            for axis in _AXES:
+                lower, upper = neighbor_normals[2 * axis:2 * axis + 2]
+                if lower is not None and upper is not None:
+                    divergence += (upper[axis] - lower[axis]) / 2
+                elif upper is not None:
+                    divergence += upper[axis] - direction[axis]
+                elif lower is not None:
+                    divergence += direction[axis] - lower[axis]
+            residual = abs(divergence / 2 - features.curvature)
+            cost += weights.curvature * residual / (1 + residual)
+        scores[i] = cost / weight_sum
+    return scores
 
 
 class VoxelShapeSolver:
@@ -332,6 +662,7 @@ class VoxelShapeSolver:
         constraints: PlacementConstraints = PlacementConstraints(),
         allow_strict_states: bool | None = None,
         runtime_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+        quality_profile: QualityProfile = "balanced",
     ) -> None:
         self.index = index if index is not None else default_block_index()
         self.constraints = constraints
@@ -342,6 +673,7 @@ class VoxelShapeSolver:
         )
         self.linker = AutoStateLinker(runtime_shapes=runtime_shapes)
         self.masks = _VisualMasks(self.index)
+        self.quality_profile = quality_profile
 
     def _palette(self, block: BlockState | str, palette: Sequence[BlockState | str]) -> tuple[BlockState, ...]:
         base = BlockState.parse(block) if isinstance(block, str) else block
@@ -404,6 +736,7 @@ class VoxelShapeSolver:
         carve_only: bool = False,
         preserve_host: bool = False,
         require_placement: bool = False,
+        quality_profile: QualityProfile | None = None,
     ) -> ShapeSolveResult:
         """範囲内の候補を選定し、空気と指定の出典に属するセルだけを更新する。
 
@@ -417,7 +750,9 @@ class VoxelShapeSolver:
         field を削り、残るセルの出典と属性を保持する。
         preserve_host は他の出典の編集可能セルを空気に置換しない。
         require_placement は制約で全候補が脱落した場合に、書き込み前にエラーを返す。
+        quality_profile を指定すると、この呼び出しの IoU 許容幅と品質項の重みを上書きする。
         """
+        weights = _WEIGHTS[self.quality_profile if quality_profile is None else quality_profile]
         if field.bounds is None:
             return ShapeSolveResult((), (), (), (), frozenset())
         editable = set(editable_source_ids) | {source_id}
@@ -644,16 +979,19 @@ class VoxelShapeSolver:
             else:
                 rejection = WorldForgeError(f"{state}: 配置制約を満たす候補状態がありません")
 
+        def bases_with_original(pos: Vec3, bases: Sequence[BlockState]) -> Sequence[BlockState]:
+            previous = original[pos]
+            if carve_only or role is None or previous in pool_at(pos):
+                return (previous, *bases)
+            return bases
+
         def best_state(pos: Vec3, bases: Sequence[BlockState]) -> BlockState:
             target = targets[pos]
             if target.mask is _EMPTY and preserves_neighbors(pos, AIR):
                 return AIR
             adjacent = neighbors_at(pos)
             candidates = {_AIR_KEY: AIR} if preserves_neighbors(pos, AIR) else {}
-            previous = original[pos]
-            if carve_only or role is None or previous in pool_at(pos):
-                bases = (previous, *bases)
-            for base in bases:
+            for base in bases_with_original(pos, bases):
                 resolved = self._connected(pos, base, read, locks)
                 if not self._allows(resolved, adjacent):
                     record_rejection(pos, resolved, adjacent)
@@ -771,6 +1109,248 @@ class VoxelShapeSolver:
                 repair_candidates, apply_repair,
             )
 
+        if not carve_only:
+            faces = _FaceTable(self.masks)
+            symmetry = _repair_symmetry_group(field)[1:]
+            fractional_symmetry = []
+            for matrix, offset in _symmetry_generators(field):
+                if not np.allclose(offset, np.rint(offset), rtol=0, atol=1e-9):
+                    transform = Transform(tuple(map(tuple, matrix.tolist())), Vec3(0, 0, 0))
+                    start, shift = np.divmod(np.rint(offset * 16).astype(int), 16)
+                    fractional_symmetry.append((transform, Vec3(*map(int, start)), shift))
+            @cache
+            def visual_key(state: BlockState) -> bytes | None:
+                try:
+                    return self.masks.key(state)
+                except WorldForgeError:
+                    return None
+
+            def read_key(pos: Vec3) -> bytes | None:
+                state = read(pos)
+                return _AIR_KEY if _is_air(state) else visual_key(state)
+
+            @lru_cache(maxsize=512)
+            def density_at(pos: Vec3) -> np.ndarray:
+                target = targets.get(pos)
+                if target is None:
+                    if field.bounds.contains(pos) and editable_at(pos) is None:
+                        return _macro_mean(unpack_occupancy16(sample_cell_occupancy_mask(field, pos)[0]))
+                    return np.zeros((4, 4, 4), dtype=np.float32)
+                return _macro_mean(unpack_occupancy16(target.mask))
+
+            @cache
+            def transformed_key(key: bytes, transform: Transform) -> bytes:
+                return _transform_mask(self.masks.masks[key], transform)
+
+            def symmetry_cost(pos: Vec3, key: bytes) -> int:
+                error = sum(
+                    (int.from_bytes(transformed_key(key, transform)) ^ int.from_bytes(other_key)).bit_count()
+                    for transform in symmetry if field.bounds.contains(other := transform.apply(pos))
+                    if (other_key := key if other == pos else read_key(other)) is not None
+                )
+                for transform, offset, shift in fractional_symmetry:
+                    base = transform.apply(pos) + offset
+                    actual = np.empty((16, 16, 16), dtype=bool)
+                    steps = tuple(Vec3(*coords) for coords in product(*(range(1 + int(v != 0)) for v in shift)))
+                    keys = tuple(key if base + step == pos else read_key(base + step) for step in steps)
+                    if None in keys:
+                        continue
+                    for step, other_key in zip(steps, keys, strict=True):
+                        source, dest = [], []
+                        for axis in (1, 2, 0):
+                            begin = max(0, 16 * step[axis] - shift[axis])
+                            end = min(16, 16 * (step[axis] + 1) - shift[axis])
+                            start = begin + shift[axis] - 16 * step[axis]
+                            source.append(slice(start, start + end - begin))
+                            dest.append(slice(begin, end))
+                        actual[tuple(dest)] = unpack_occupancy16(self.masks.masks[other_key])[tuple(source)]
+                    expected = np.frombuffer(transformed_key(key, transform), dtype=np.uint64)
+                    error += int(occupancy_xor_counts(expected, pack_occupancy16(actual)[None, :])[0])
+                return error
+
+            def can_update(pos: Vec3, candidate: BlockState) -> bool:
+                if not preserves_neighbors(pos, candidate):
+                    return False
+
+                def proposed(point: Vec3) -> BlockState | None:
+                    return candidate if point == pos else read(point)
+
+                candidate_locks = locks if (pos in locks) == fixed_corner(candidate) else locks ^ {pos}
+                for offset in _REPAIR_NEIGHBORS:
+                    other = pos + offset
+                    if other == pos or other not in states or _is_air(state := states[other]):
+                        continue
+                    if (offset in _STEPS and self.constraints.respect_physics
+                            and not self._allows(state, neighbors_at(other, proposed))):
+                        return False
+                    if (offset in _CONNECTION_OFFSETS and _auto_kind(state) in _CONNECTION_KINDS
+                            and self._connected(other, state, proposed, candidate_locks) != state):
+                        return False
+                return True
+
+            def preserves_shell(pos: Vec3, candidate: BlockState) -> bool:
+                if not closed:
+                    return True
+
+                def proposed(point: Vec3) -> BlockState | None:
+                    return candidate if point == pos else read(point)
+
+                try:
+                    self._seal_shell(field, volume, source_id, clearances, seeds, proposed, targets,
+                                     lambda point: (), lambda updates, commit: False)
+                except WorldForgeError:
+                    return False
+                return True
+
+            def candidate_table(
+                pos: Vec3,
+            ) -> tuple[dict[BlockState, bytes], dict[BlockState, bytes], BlockState | None]:
+                current = states[pos]
+                actual = {current: self.masks.key(current)}
+                virtual = {}
+                original_state = None
+                adjacent = neighbors_at(pos)
+                for base in bases_with_original(pos, (AIR, *pool_at(pos))):
+                    state = self._connected(pos, base, read, locks)
+                    if (pos in host_cells and _is_air(state)) or not self._allows(state, adjacent):
+                        continue
+                    try:
+                        actual[state] = self.masks.key(state)
+                    except WorldForgeError:
+                        if base != original[pos] or base in pool:
+                            raise
+                        continue
+                    if base == original[pos]:
+                        original_state = state
+                    kind = _auto_kind(base)
+                    if kind not in _LOOKAHEAD_KINDS or fixed_corner(base):
+                        continue
+
+                    def virtual_read(point: Vec3) -> BlockState | None:
+                        neighbor = read(point)
+                        target = targets.get(point)
+                        if neighbor is not None and _auto_kind(neighbor) == kind:
+                            return neighbor
+                        if not _is_air(neighbor) or (target is not None and target.count >= 256):
+                            return assumed
+                        return neighbor
+
+                    if kind == "stairs":
+                        # 仮の直交階段は、左右どちらからでも接続できるか調べる。
+                        directions = ("east", "west") if base.get("facing") in ("north", "south") else (
+                            "north", "south",
+                        )
+                        assumptions = tuple(base.with_property("facing", face) for face in directions)
+                    else:
+                        assumptions = (base,)
+                    keys = {virtual.get(state, actual[state]): None}
+                    for assumed in assumptions:
+                        connected = self.linker.resolve_local_state(pos, base, virtual_read, locked_positions=locks)
+                        keys[self.masks.key(connected)] = None
+                    missing, excess = _volume_errors(targets[pos], tuple(keys), self.masks)
+                    virtual[state] = tuple(keys)[int(np.argmin(100 * missing + 115 * excess))]
+                return actual, virtual, original_state
+
+            def boundary_normal(pos: Vec3) -> np.ndarray | None:
+                keys = (read_key(pos), *(read_key(pos + step) for step in _STEPS))
+                if None in keys:
+                    return None
+                faces.include(keys)
+                areas = faces.areas(faces.rows[keys[0]], [faces.rows[key] for key in keys[1:]])
+                normal = areas[1::2] - areas[::2]
+                magnitude = np.linalg.norm(normal)
+                return normal / magnitude if magnitude else None
+
+            boundary = []
+            target_volume = missing_total = excess_total = 0
+            for pos, target in targets.items():
+                current_key = read_key(pos)
+                if current_key is None:
+                    continue
+                target_volume += target.count
+                if (target.mask is _FULL and current_key == _FULL_KEY
+                        or target.mask is _EMPTY and current_key == _AIR_KEY):
+                    continue
+                misses, extras = _volume_errors(target, (current_key,), self.masks)
+                missing, excess = int(misses[0]), int(extras[0])
+                missing_total += missing
+                excess_total += excess
+                if target.distance is not None and missing + excess:
+                    boundary.append(pos)
+            minimum_iou = ((target_volume - missing_total) / max(1, target_volume + excess_total)
+                           - weights.iou_loss)
+
+            for pos in boundary:
+                target = targets[pos]
+                current = states[pos]
+                points = tuple(pos + step for step in _STEPS)
+                neighbor_keys = tuple(map(read_key, points))
+                if None in neighbor_keys:
+                    continue
+                actual, virtual, original_state = candidate_table(pos)
+                candidates = _top_candidates(actual, target, self.masks, original_state, current, virtual)
+                keys = tuple(dict.fromkeys(actual[state] for state in candidates))
+                missing, excess = _volume_errors(target, keys, self.masks)
+                volumes = dict(zip(keys, zip(map(int, missing), map(int, excess), strict=True), strict=True))
+                old_key = actual[current]
+                old_missing, old_excess = volumes[old_key]
+                far = target.distance.reshape(4, 4, 4) >= _MAX_OUTWARD_DISTANCE
+                distant = (
+                    pack_occupancy16(far.repeat(4, axis=0).repeat(4, axis=1).repeat(4, axis=2))
+                    & ~target.mask & ~self.masks.masks[old_key]
+                    if far.any() else _EMPTY
+                )
+                allowed = [current]
+                for candidate in candidates:
+                    key = actual[candidate]
+                    if key == old_key:
+                        continue
+                    miss, extra = volumes[key]
+                    iou = (target_volume - missing_total + old_missing - miss) / max(
+                        1, target_volume + excess_total - old_excess + extra,
+                    )
+                    if (iou >= minimum_iou and not np.any(self.masks.masks[key] & distant)
+                            and can_update(pos, candidate)):
+                        allowed.append(candidate)
+                if len(allowed) == 1:
+                    continue
+                # 単セル更新で既存の対称関係を崩す候補は、軌道を扱う後段へ残す。
+                symmetry_costs = {actual[state]: symmetry_cost(pos, actual[state]) for state in allowed}
+                allowed = [state for state in allowed
+                           if symmetry_costs[actual[state]] <= symmetry_costs[old_key]]
+                if len(allowed) == 1:
+                    continue
+                features = _features(pos, density_at, target.smooth)
+                adjacent_targets = tuple(
+                    targets[other] if other in targets and cell_role(other) == cell_role(pos) else None
+                    for other in points
+                )
+                normals = tuple(
+                    boundary_normal(other) if features.curvature is not None and other_target is not None
+                    and other_target.smooth else None
+                    for other, other_target in zip(points, adjacent_targets, strict=True)
+                )
+                keys = tuple(dict.fromkeys(actual[state] for state in allowed))
+                quality = _quality_scores(
+                    target, features, keys, neighbor_keys, adjacent_targets, faces, weights, normals,
+                )
+                energy = dict(zip(keys, quality, strict=True))
+                target._find_frames()
+
+                def rank(state: BlockState) -> tuple[float, int, bool, int, tuple[int, tuple[int, ...]], str]:
+                    key = actual[state]
+                    return (round(energy[key] - energy[old_key], 9), sum(volumes[key]), state != current,
+                            symmetry_costs[key], target.frame_rank(key, self.masks), state.to_string())
+
+                for selected in sorted(allowed, key=rank):
+                    if selected == current:
+                        break
+                    if preserves_shell(pos, selected) and apply_updates({pos: selected}):
+                        miss, extra = volumes[actual[selected]]
+                        missing_total += miss - old_missing
+                        excess_total += extra - old_excess
+                        break
+
         if rejection is not None and not any(
             not _is_air(state) and (state != original[pos] or state in pool_at(pos))
             for pos, state in states.items()
@@ -845,12 +1425,7 @@ class VoxelShapeSolver:
         def transformed_key(key: bytes, transform: Transform) -> bytes:
             if key == _FULL_KEY or transform == symmetry[0]:
                 return key
-            axes = (1, 2, 0)
-            rows = tuple(transform.rows[axis] for axis in axes)
-            order = tuple(axes.index(next(i for i, value in enumerate(row) if value)) for row in rows)
-            flipped = tuple(i for i, row in enumerate(rows) if -1 in row)
-            grid = unpack_occupancy16(self.masks.masks[key]).transpose(order)
-            return pack_occupancy16(np.flip(grid, axis=flipped)).tobytes()
+            return _transform_mask(self.masks.masks[key], transform)
 
         def orbit(pos: Vec3, state: BlockState, key: bytes) -> dict[Vec3, BlockState] | None:
             members: dict[Vec3, BlockState] = {}
