@@ -82,6 +82,26 @@ from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume, CellAttributes
 
 
+class _AuthoringVolume(BlockVolume):
+    """屋根と各階の部品展開で幾何ソルバーの施工条件を共有する。"""
+
+    def __init__(self, constraints: PlacementConstraints | None) -> None:
+        super().__init__()
+        self.geometry_constraints = constraints
+        self.geometry_clearances: tuple[ClearanceReservation, ...] = ()
+        self.roof_host_sources: tuple[str, ...] = ()
+
+
+def _roof_geometry_sources(building: NormalizedBuilding) -> tuple[str, ...]:
+    roof = building.roof
+    if roof is None:
+        return ()
+    return tuple(
+        f"{roof.source_id}.{suffix}"
+        for suffix in ("slope", "backing", "gable_wall", "gable", "bargeboard", "ridge", "hip", "valley")
+    )
+
+
 def _should_stage_run(stage_name: str, target_stage: str) -> bool:
     return STAGE_INDEX[stage_name] <= STAGE_INDEX[target_stage]
 
@@ -439,6 +459,7 @@ def _compile_story_parts(
                 enable_window_trim=enable_window_trim,
                 existing_clearances=all_clearances,
                 locked_stairs_out=locked_stairs_out,
+                geometry_host_source_ids=(f"{story.source_id}.walls.{part.host}",),
             )
             clearances.extend(c)
             notices.extend(n)
@@ -448,6 +469,12 @@ def _compile_story_parts(
                 part.host, building.facing, building.origin, building.size, surface_y
             )
             span = horizontal_host_span(building.facing, building.size)
+            if part.host == "floor":
+                geometry_sources = (f"{story.source_id}.floor",)
+            elif not is_top_story:
+                geometry_sources = (f"{building.stories[story_index + 1].source_id}.floor",)
+            else:
+                geometry_sources = _roof_geometry_sources(building)
             c, n = compile_part(
                 volume,
                 part,
@@ -458,6 +485,7 @@ def _compile_story_parts(
                 snap_ceiling_support=(part.host == "ceiling" and is_top_story and building.roof is not None),
                 existing_clearances=(*existing_clearances, *clearances),
                 locked_stairs_out=locked_stairs_out,
+                geometry_host_source_ids=geometry_sources,
             )
             clearances.extend(c)
             notices.extend(n)
@@ -688,7 +716,7 @@ def compile_authoring_ir(
         constraints=constraints,
     )
 
-    volume = BlockVolume()
+    volume = _AuthoringVolume(constraints)
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
     extra_structural_ids: set[str] = set()
@@ -718,8 +746,17 @@ def compile_authoring_ir(
                 building_profile, eff_density
             )
 
+    volume.geometry_clearances = tuple(
+        clearance
+        for building in normalized.buildings
+        for scope in (*building.stories, building.roof)
+        if scope is not None
+        for part in scope.parts
+        for clearance in part.clearances
+    )
     for building in normalized.buildings:
         outline = _building_outline(building) if building.envelope == "box" else {}
+        volume.roof_host_sources = _roof_geometry_sources(building)
         comp = building.composition
         resolved_decor = resolved_decor_by_building.get(building.id)
         promote_compound = (
@@ -1031,6 +1068,7 @@ def _apply_part_patch(
         clearances=part.clearances,
         mirrored=part.mirrored,
         explicit_instance=part.explicit_instance,
+        geometry_pose=part.geometry_pose if new_type == part.part_type else None,
     )
 
 

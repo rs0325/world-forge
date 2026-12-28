@@ -363,6 +363,10 @@ class VoxelShapeSolver:
         block_entity_positions: Collection[Vec3] = (),
         locked_positions: Collection[Vec3] = (),
         require_airtight: bool = False,
+        role: str | None = None,
+        role_blocks: Mapping[str, BlockState | str] | None = None,
+        face: str | None = None,
+        carve_only: bool = False,
     ) -> ShapeSolveResult:
         """範囲内の候補を選定し、空気と指定の出典に属するセルだけを更新する。
 
@@ -371,7 +375,11 @@ class VoxelShapeSolver:
         維持を選んだセルの属性と出典は保持し、追加・置換の出典は source_id とする。
         閉鎖殻または require_airtight 指定時は、保護空洞への漏洩が残る場合に
         WorldForgeError を送出し、Volume への書き込みは行わない。
+        role_blocks は場のロールごとの候補材。carve_only では既存の占有形状から
+        field を削り、残るセルの出典と属性を保持する。
         """
+        if field.bounds is None:
+            return ShapeSolveResult((), (), (), (), frozenset())
         editable = set(editable_source_ids) | {source_id}
         entities = set(block_entity_positions)
         write_bounds = volume.region if isinstance(volume, RegionVolume) else getattr(volume, "_write_bounds", None)
@@ -389,7 +397,7 @@ class VoxelShapeSolver:
             if any(clearance.bounds.contains(pos) for clearance in clearances):
                 return None
             if state is None or _is_air(state):
-                return AIR
+                return None if carve_only else AIR
             return state if volume.source_id_at(pos) in editable else None
 
         def editable_cells() -> Iterator[tuple[Vec3, BlockState]]:
@@ -401,9 +409,15 @@ class VoxelShapeSolver:
         original: dict[Vec3, BlockState] = {}
         targets: dict[Vec3, _Target] = {}
         for pos, state, target in _targets(field, editable_cells()):
+            if carve_only:
+                old_mask = self.masks.masks[self.masks.key(state)]
+                remaining = old_mask & ~target.mask
+                if np.array_equal(remaining, old_mask):
+                    continue
+                target = _Target(remaining if np.any(remaining) else _EMPTY)
             original[pos] = state
             targets[pos] = target
-        closed = field.is_closed_shell or require_airtight
+        closed = not carve_only and (field.is_closed_shell or require_airtight)
         seeds = {
             Vec3(*(floor(coordinate) for coordinate in point))
             for point in field.protected_interior_points()
@@ -413,12 +427,39 @@ class VoxelShapeSolver:
         for pos in seeds & targets.keys():
             targets[pos] = _Target(_EMPTY)
         pool = self._palette(block, palette)
+
+        @cache
+        def cell_role(pos: Vec3) -> str | None:
+            if role is None:
+                return None
+            center = np.array(tuple(pos), dtype=float) + 0.5
+            if field.eval_signed(center[None, :])[0] >= 0:
+                grid = unpack_occupancy16(targets[pos].mask).ravel()
+                if np.any(grid):
+                    points = _CELL_CENTERS[grid]
+                    center = points[np.argmin(np.sum((points - 0.5) ** 2, axis=1))] + tuple(pos)
+            return field.material_roles(center[None, :], role)[0]
+
+        @cache
+        def material_pool(selected: str) -> tuple[BlockState, ...]:
+            return self._palette(role_blocks[selected], ()) if role_blocks and selected in role_blocks else pool
+
+        @cache
+        def original_pool(state: BlockState) -> tuple[BlockState, ...]:
+            return self._palette(state, ())
+
+        def pool_at(pos: Vec3) -> tuple[BlockState, ...]:
+            if carve_only:
+                return original_pool(original[pos])
+            selected = cell_role(pos)
+            return material_pool(selected) if selected is not None else pool
+
         cross_axes = [axes for name, axes in (("rot90_x", (0, 1)), ("rot90_z", (2, 0)))
                       if name in field.symmetry_transforms]
         rotation_penalty = None
         if closed and cross_axes:
             # 鉛直軸を交換すると再現しにくい部分形状は、回転後の最小 XOR も適合度に加える。
-            keys = {self.masks.key(state) for state in pool} | {_AIR_KEY}
+            keys = {self.masks.key(state) for pos in targets for state in pool_at(pos)} | {_AIR_KEY}
             masks = np.stack([self.masks.masks[key] for key in keys])
 
             @cache
@@ -536,6 +577,9 @@ class VoxelShapeSolver:
                 return AIR
             adjacent = neighbors_at(pos)
             candidates = {_AIR_KEY: AIR} if preserves_neighbors(pos, AIR) else {}
+            previous = original[pos]
+            if carve_only or role is None or previous in pool_at(pos):
+                bases = (previous, *bases)
             for base in bases:
                 resolved = self._connected(pos, base, read, locks)
                 if not self._allows(resolved, adjacent) or not preserves_neighbors(pos, resolved):
@@ -546,27 +590,30 @@ class VoxelShapeSolver:
                     if base != original[pos] or base in pool:
                         raise
                     continue
+                if carve_only and np.any(self.masks.masks[key] & ~self.masks.masks[self.masks.key(original[pos])]):
+                    continue
                 candidates.setdefault(key, resolved)
             return target.best(
                 candidates, self.masks, rotation_penalty, prefer_symmetry=closed,
             ) if candidates else states[pos]
 
         # 一様な深部には全占有候補を先に置き、境界の接続評価から参照できるようにする。
-        full_pool = tuple(
-            state for state in pool if self.masks.key(state) == _FULL_KEY
-        )
+        @cache
+        def full_pool(bases: tuple[BlockState, ...]) -> tuple[BlockState, ...]:
+            return tuple(state for state in bases if self.masks.key(state) == _FULL_KEY)
+
         for pos, target in targets.items():
             if target.mask is _EMPTY:
-                apply_updates({pos: best_state(pos, (original[pos], *pool))})
+                apply_updates({pos: best_state(pos, pool_at(pos))})
         for pos, target in targets.items():
             if target.mask is _FULL:
-                apply_updates({pos: best_state(pos, (original[pos], *full_pool))})
+                apply_updates({pos: best_state(pos, full_pool(pool_at(pos)))})
 
         for _ in range(_PASSES):
             updated = {
-                pos: best_state(pos, (original[pos], *pool))
+                pos: best_state(pos, pool_at(pos))
                 for pos, target in targets.items()
-                if target.mask is not _FULL or states[pos] not in full_pool
+                if target.mask is not _FULL or states[pos] not in full_pool(pool_at(pos))
                 or self.constraints.respect_physics
             }
             if not apply_updates(updated):
@@ -596,7 +643,7 @@ class VoxelShapeSolver:
                 break
 
         if closed:
-            def repair_candidates(pos: Vec3, bases: Sequence[BlockState]) -> dict[bytes, BlockState]:
+            def repair_candidates(pos: Vec3) -> dict[bytes, BlockState]:
                 if pos in seeds:
                     return {}
                 if pos not in states:
@@ -607,7 +654,7 @@ class VoxelShapeSolver:
                     targets[pos] = _Target(sample_cell_occupancy_mask(field, pos)[0])
                 adjacent = neighbors_at(pos)
                 candidates = {}
-                for base in bases:
+                for base in pool_at(pos):
                     resolved = self._connected(pos, base, read, locks)
                     if resolved == states[pos] or not self._allows(resolved, adjacent):
                         continue
@@ -637,7 +684,7 @@ class VoxelShapeSolver:
 
             self._seal_shell(
                 field, volume, source_id, clearances, seeds, read, targets,
-                lambda pos: repair_candidates(pos, pool),
+                repair_candidates,
                 lambda pos, state: apply_updates({pos: state}),
             )
 
@@ -647,14 +694,29 @@ class VoxelShapeSolver:
             if state == old:
                 if not _is_air(state):
                     maintained.append(pos)
-                continue
-            if _is_air(state):
+                if role is None or carve_only or _is_air(state) or state not in pool_at(pos):
+                    continue
+            elif _is_air(state):
                 carved.append(pos)
             elif _is_air(old):
                 added.append(pos)
             else:
                 replaced.append(pos)
-            volume.set(pos, state, _ATTRIBUTES, source_id=source_id)
+            if carve_only:
+                attrs, owner = volume.attributes(pos), volume.source_id_at(pos)
+            else:
+                selected = cell_role(pos)
+                base = role_blocks.get(selected, block) if role_blocks and selected is not None else block
+                base = BlockState.parse(base) if isinstance(base, str) else base
+                axis_auto = state.get("axis") is not None and base.get("axis") is None
+                attrs = (
+                    CellAttributes(role=selected, element="basic_shape", face=face, axis_auto=axis_auto)
+                    if role is not None else _ATTRIBUTES
+                )
+                owner = source_id
+            if state == old and attrs == volume.attributes(pos) and owner == volume.source_id_at(pos):
+                continue
+            volume.set(pos, state, attrs, source_id=owner)
         return ShapeSolveResult(
             tuple(maintained), tuple(replaced), tuple(added), tuple(carved), frozenset(locks - external_locks),
         )
