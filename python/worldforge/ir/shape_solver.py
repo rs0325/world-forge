@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from itertools import islice, product
-from math import floor, sqrt
+from math import floor, fsum, sqrt
 from typing import Literal
 
 import numpy as np
@@ -31,7 +31,7 @@ from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
-from worldforge.storage.volume import CellAttributes, RegionVolume, Volume
+from worldforge.storage.volume import BlockVolume, CellAttributes, RegionVolume, Volume
 from worldforge.verify.connectivity import analyze_connectivity
 from worldforge.verify.contact import VisualShapeCache, analyze_contacts, is_valid_structural_contact
 from worldforge.verify.pinhole import (
@@ -51,6 +51,8 @@ _FULL_KEY = _FULL.tobytes()
 _CORNER_STAIRS = ("outer_left", "outer_right", "inner_left", "inner_right")
 _ATTRIBUTES = CellAttributes(element="basic_shape")
 _PASSES = 8
+_COORDINATE_PASSES = 3
+_PAIR_PASSES = 2
 _CONNECTION_KINDS = frozenset({"stairs", "fence", "pane", "wall", "fence_gate"})
 _HORIZONTAL_STEPS = (Vec3(0, 0, 0), *(DIRECTIONS[face] for face in HORIZONTAL))
 # 塀は上段の水平接続も参照し、各水平接続は隣の階段の解決済み状態を読む。
@@ -58,6 +60,7 @@ _CONNECTION_OFFSETS = frozenset(
     a + b + vertical for a in _HORIZONTAL_STEPS for b in _HORIZONTAL_STEPS
     for vertical in (Vec3(0, 0, 0), DIRECTIONS["down"])
 )
+_CONNECTION_READERS = tuple(sorted(_CONNECTION_OFFSETS, key=tuple))
 _REPAIR_NEIGHBORS = _CONNECTION_OFFSETS | {offset * -1 for offset in _CONNECTION_OFFSETS} | set(DIRECTIONS.values())
 _STATE_AXES = {
     "slab": ("type",),
@@ -164,13 +167,17 @@ def _is_protected_block(state: BlockState | None) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ShapeSolveResult:
-    """書き込み対象セルの操作別座標と、固定するコーナー階段の座標。"""
+    """操作別の座標、階段ロック、各巡の検証後に残った近傍更新の実績。"""
 
     maintained_cells: tuple[Vec3, ...]
     replaced_cells: tuple[Vec3, ...]
     added_cells: tuple[Vec3, ...]
     carved_cells: tuple[Vec3, ...]
     locked_stair_positions: frozenset[Vec3]
+    orbit_updates: int = 0
+    pair_updates: int = 0
+    neighborhood_pass_limit_reached: bool = False
+    neighborhood_energy_delta: float = 0.0
 
     @property
     def placed_cells(self) -> tuple[Vec3, ...]:
@@ -524,6 +531,13 @@ def _volume_errors(target: _Target, keys: Sequence[bytes], masks: _VisualMasks) 
     return deficit, xor - deficit
 
 
+def _distant_mask(target: _Target) -> np.ndarray:
+    if target.distance is None:
+        return ~target.mask if target.count == 0 else _EMPTY
+    far = target.distance.reshape(4, 4, 4) >= _MAX_OUTWARD_DISTANCE
+    return pack_occupancy16(far.repeat(4, 0).repeat(4, 1).repeat(4, 2)) & ~target.mask
+
+
 def _top_candidates(
     candidates: Mapping[BlockState, bytes], target: _Target, masks: _VisualMasks,
     original: BlockState | None, current: BlockState, virtual: Mapping[BlockState, bytes],
@@ -556,7 +570,7 @@ def _top_candidates(
 def _quality_scores(
     target: _Target, features: _Features, keys: Sequence[bytes], neighbor_keys: Sequence[bytes],
     neighbor_targets: Sequence[_Target | None], faces: _FaceTable, weights: SolverWeights,
-    neighbor_normals: Sequence[np.ndarray | None],
+    neighbor_normals: Sequence[np.ndarray | tuple[float, ...] | None],
 ) -> np.ndarray:
     faces.include((*keys, *neighbor_keys))
     neighbors = tuple(faces.rows[key] for key in neighbor_keys)
@@ -650,6 +664,38 @@ def _quality_scores(
             cost += weights.curvature * residual / (1 + residual)
         scores[i] = cost / weight_sum
     return scores
+
+
+def _resolve_trial(
+    updates: Mapping[Vec3, BlockState], states: Mapping[Vec3, BlockState],
+    read: Callable[[Vec3], BlockState | None],
+    resolve: Callable[[Vec3, BlockState, Callable[[Vec3], BlockState | None]], BlockState],
+) -> dict[Vec3, BlockState] | None:
+    """配置差分上で接続を確定する。収束しない候補には差分を返さない。"""
+    trial = {pos: state for pos, state in updates.items() if state != states[pos]}
+
+    def proposed(pos: Vec3) -> BlockState | None:
+        return trial[pos] if pos in trial else read(pos)
+
+    frontier = trial.keys()
+    for _ in range(_PASSES):
+        changes = {}
+        readers = {point for pos in frontier for point in _connection_readers(pos)}
+        for pos in sorted(readers & states.keys(), key=tuple):
+            state = proposed(pos)
+            if (_auto_kind(state) in _CONNECTION_KINDS
+                    and (resolved := resolve(pos, state, proposed)) != state):
+                changes[pos] = resolved
+        if not changes:
+            return {pos: state for pos, state in trial.items() if state != states[pos]}
+        trial.update(changes)
+        frontier = changes
+    return None
+
+
+@lru_cache(maxsize=2048)
+def _connection_readers(pos: Vec3) -> tuple[Vec3, ...]:
+    return tuple(pos + offset for offset in _CONNECTION_READERS)
 
 
 class VoxelShapeSolver:
@@ -767,7 +813,8 @@ class VoxelShapeSolver:
             if not all(lo[i] <= pos[i] <= hi[i] for i in range(3)):
                 return None
             state = volume.get(pos)
-            if pos in entities or _is_protected_block(state) or volume.attributes(pos).reserved:
+            if (pos in entities or pos in locked_positions or _is_protected_block(state)
+                    or volume.attributes(pos).reserved):
                 return None
             if any(clearance.bounds.contains(pos) for clearance in clearances):
                 return None
@@ -1058,9 +1105,27 @@ class VoxelShapeSolver:
                 locks = external_locks | {pos for pos, state in states.items() if fixed_corner(state)}
                 break
 
+        ground_y = None
         if closed:
+            repair_locks: Collection[Vec3] = ()
+            box = field.bounds
+            shape_cache = VisualShapeCache(self.index.visual_shape)
+
+            @cache
+            def floor_cells(y: int) -> tuple[Vec3, ...]:
+                return tuple(Vec3(x, y, z) for x, z in product(
+                    range(box.min.x, box.max.x + 1), range(box.min.z, box.max.z + 1),
+                ))
+
+            def has_anchor(y: int, get_block: Callable[[Vec3], BlockState | None]) -> bool:
+                return any(not _is_air(state := get_block(pos)) and shape_cache.get(state).vis_boxes16
+                           for pos in floor_cells(y))
+
+            def ground_level(get_block: Callable[[Vec3], BlockState | None] = read) -> int | None:
+                return next((y for y in range(box.min.y, box.max.y + 1) if has_anchor(y, get_block)), None)
+
             def repair_site(pos: Vec3) -> bool:
-                if pos in seeds:
+                if pos in seeds or pos in repair_locks:
                     return False
                 if pos not in states:
                     old = editable_at(pos)
@@ -1104,11 +1169,21 @@ class VoxelShapeSolver:
                     locks.update(proposed_locks)
                 return True
 
-            self._seal_shell(
-                field, volume, source_id, clearances, seeds, read, targets,
-                repair_candidates, apply_repair,
-            )
+            def seal(preserve_locks: bool = False) -> None:
+                nonlocal repair_locks
+                repair_locks = locks.copy() if preserve_locks else ()
+                self._seal_shell(
+                    field, volume, source_id, clearances, seeds, read, targets,
+                    repair_candidates, apply_repair,
+                )
 
+            seal()
+            # 先行単セル更新から、初回修復で確定した接地層を維持する。
+            ground_y = ground_level()
+
+        orbit_updates = pair_updates = 0
+        pass_limit_reached = False
+        neighborhood_delta = 0.0
         if not carve_only:
             faces = _FaceTable(self.masks)
             symmetry = _repair_symmetry_group(field)[1:]
@@ -1125,8 +1200,8 @@ class VoxelShapeSolver:
                 except WorldForgeError:
                     return None
 
-            def read_key(pos: Vec3) -> bytes | None:
-                state = read(pos)
+            def read_key(pos: Vec3, get_block: Callable[[Vec3], BlockState | None] = read) -> bytes | None:
+                state = get_block(pos)
                 return _AIR_KEY if _is_air(state) else visual_key(state)
 
             @lru_cache(maxsize=512)
@@ -1142,17 +1217,57 @@ class VoxelShapeSolver:
             def transformed_key(key: bytes, transform: Transform) -> bytes:
                 return _transform_mask(self.masks.masks[key], transform)
 
-            def symmetry_cost(pos: Vec3, key: bytes) -> int:
-                error = sum(
-                    (int.from_bytes(transformed_key(key, transform)) ^ int.from_bytes(other_key)).bit_count()
-                    for transform in symmetry if field.bounds.contains(other := transform.apply(pos))
-                    if (other_key := key if other == pos else read_key(other)) is not None
+            @lru_cache(maxsize=8192)
+            def lattice_error(key: bytes, transform: Transform, other: bytes) -> int:
+                return (int.from_bytes(transformed_key(key, transform)) ^ int.from_bytes(other)).bit_count()
+
+            identity = Transform.identity()
+            inverse = {step: next(other for other in symmetry if step.then(other) == identity)
+                       for step in symmetry}
+
+            @lru_cache(maxsize=4096)
+            def symmetry_endpoints(pos: Vec3) -> tuple[tuple[Vec3 | None, Vec3], ...]:
+                return tuple(
+                    (point if field.bounds.contains(point := step.apply(pos)) else None, inverse[step].apply(pos))
+                    for step in symmetry
                 )
+
+            def lattice_delta(
+                changed: Collection[Vec3], before: Callable[[Vec3], bytes | None],
+                after: Callable[[Vec3], bytes | None],
+            ) -> int | None:
+                changed_set = set(changed)
+                endpoints = [(before(pos), after(pos), symmetry_endpoints(pos)) for pos in changed]
+                delta = 0
+                for i, transform in enumerate(symmetry):
+                    old_error = new_error = 0
+                    for old, new, points in endpoints:
+                        dest, source = points[i]
+                        if dest is not None:
+                            if old is not None and (other := before(dest)) is not None:
+                                old_error += lattice_error(old, transform, other)
+                            if new is not None and (other := after(dest)) is not None:
+                                new_error += lattice_error(new, transform, other)
+                        if source not in changed_set and source in targets:
+                            other = before(source)
+                            if other is not None and old is not None:
+                                old_error += lattice_error(other, transform, old)
+                            if other is not None and new is not None:
+                                new_error += lattice_error(other, transform, new)
+                    if old_error == 0 and new_error > 0:
+                        return None
+                    delta += new_error - old_error
+                return delta
+
+            def fractional_cost(
+                pos: Vec3, key: bytes, get_key: Callable[[Vec3], bytes | None],
+            ) -> int:
+                error = 0
                 for transform, offset, shift in fractional_symmetry:
                     base = transform.apply(pos) + offset
                     actual = np.empty((16, 16, 16), dtype=bool)
                     steps = tuple(Vec3(*coords) for coords in product(*(range(1 + int(v != 0)) for v in shift)))
-                    keys = tuple(key if base + step == pos else read_key(base + step) for step in steps)
+                    keys = tuple(key if base + step == pos else get_key(base + step) for step in steps)
                     if None in keys:
                         continue
                     for step, other_key in zip(steps, keys, strict=True):
@@ -1167,6 +1282,13 @@ class VoxelShapeSolver:
                     expected = np.frombuffer(transformed_key(key, transform), dtype=np.uint64)
                     error += int(occupancy_xor_counts(expected, pack_occupancy16(actual)[None, :])[0])
                 return error
+
+            def symmetry_cost(pos: Vec3, key: bytes) -> int:
+                return sum(
+                    lattice_error(key, transform, other_key)
+                    for transform in symmetry if field.bounds.contains(other := transform.apply(pos))
+                    if (other_key := key if other == pos else read_key(other)) is not None
+                ) + fractional_cost(pos, key, read_key)
 
             def can_update(pos: Vec3, candidate: BlockState) -> bool:
                 if not preserves_neighbors(pos, candidate):
@@ -1195,6 +1317,8 @@ class VoxelShapeSolver:
                 def proposed(point: Vec3) -> BlockState | None:
                     return candidate if point == pos else read(point)
 
+                if ground_y is not None and pos.y <= ground_y and ground_level(proposed) != ground_y:
+                    return False
                 try:
                     self._seal_shell(field, volume, source_id, clearances, seeds, proposed, targets,
                                      lambda point: (), lambda updates, commit: False)
@@ -1202,17 +1326,22 @@ class VoxelShapeSolver:
                     return False
                 return True
 
-            def candidate_table(
-                pos: Vec3,
-            ) -> tuple[dict[BlockState, bytes], dict[BlockState, bytes], BlockState | None]:
+            @lru_cache(maxsize=8192)
+            def errors(pos: Vec3, key: bytes) -> tuple[int, int]:
+                missing, excess = _volume_errors(targets[pos], (key,), self.masks)
+                return int(missing[0]), int(excess[0])
+
+            def candidate_sources(pos: Vec3, check_placement: bool):
                 current = states[pos]
                 actual = {current: self.masks.key(current)}
-                virtual = {}
+                sources = []
                 original_state = None
-                adjacent = neighbors_at(pos)
+                adjacent = neighbors_at(pos) if check_placement else {}
                 for base in bases_with_original(pos, (AIR, *pool_at(pos))):
                     state = self._connected(pos, base, read, locks)
-                    if (pos in host_cells and _is_air(state)) or not self._allows(state, adjacent):
+                    if (pos in host_cells and _is_air(state)) or (
+                        check_placement and not self._allows(state, adjacent)
+                    ):
                         continue
                     try:
                         actual[state] = self.masks.key(state)
@@ -1243,23 +1372,55 @@ class VoxelShapeSolver:
                         assumptions = tuple(base.with_property("facing", face) for face in directions)
                     else:
                         assumptions = (base,)
-                    keys = {virtual.get(state, actual[state]): None}
+                    lookahead = []
                     for assumed in assumptions:
                         connected = self.linker.resolve_local_state(pos, base, virtual_read, locked_positions=locks)
-                        keys[self.masks.key(connected)] = None
-                    missing, excess = _volume_errors(targets[pos], tuple(keys), self.masks)
-                    virtual[state] = tuple(keys)[int(np.argmin(100 * missing + 115 * excess))]
+                        lookahead.append((assumed, self.masks.key(connected)))
+                    sources.append((base, state, lookahead))
+                return actual, sources, original_state
+
+            pair_sources = {}
+
+            def candidate_table(
+                pos: Vec3, partner: Vec3 | None = None,
+            ) -> tuple[dict[BlockState, bytes], dict[BlockState, bytes], BlockState | None]:
+                if partner is None:
+                    actual, sources, original_state = candidate_sources(pos, check_placement=True)
+                else:
+                    if pos not in pair_sources:
+                        pair_sources[pos] = candidate_sources(pos, check_placement=False)
+                    actual, sources, original_state = pair_sources[pos]
+
+                def rank(key: bytes) -> int:
+                    missing, excess = errors(pos, key)
+                    return 100 * missing + 115 * excess
+
+                virtual = {}
+                for base, state, lookahead in sources:
+                    keys = [virtual.get(state, actual[state])]
+                    for assumed, key in lookahead:
+                        keys.append(key)
+                        if partner is not None:
+                            connected = self.linker.resolve_local_state(
+                                pos, base, lambda point: assumed if point == partner else read(point),
+                                locked_positions=locks,
+                            )
+                            keys.append(self.masks.key(connected))
+                    virtual[state] = min(keys, key=rank)
                 return actual, virtual, original_state
 
-            def boundary_normal(pos: Vec3) -> np.ndarray | None:
-                keys = (read_key(pos), *(read_key(pos + step) for step in _STEPS))
+            @lru_cache(maxsize=4096)
+            def normal_from_keys(keys: tuple[bytes | None, ...]) -> tuple[float, ...] | None:
                 if None in keys:
                     return None
                 faces.include(keys)
                 areas = faces.areas(faces.rows[keys[0]], [faces.rows[key] for key in keys[1:]])
                 normal = areas[1::2] - areas[::2]
                 magnitude = np.linalg.norm(normal)
-                return normal / magnitude if magnitude else None
+                return tuple(normal / magnitude) if magnitude else None
+
+            def boundary_normal(pos: Vec3) -> tuple[float, ...] | None:
+                return normal_from_keys(tuple(read_key(point) for point in (pos, *(pos + s for s in _STEPS))))
 
             boundary = []
             target_volume = missing_total = excess_total = 0
@@ -1318,6 +1479,12 @@ class VoxelShapeSolver:
                 symmetry_costs = {actual[state]: symmetry_cost(pos, actual[state]) for state in allowed}
                 allowed = [state for state in allowed
                            if symmetry_costs[actual[state]] <= symmetry_costs[old_key]]
+                if fractional_symmetry and symmetry:
+                    allowed = [
+                        state for state in allowed if state == current or lattice_delta(
+                            (pos,), read_key, lambda point: actual[state] if point == pos else read_key(point),
+                        ) is not None
+                    ]
                 if len(allowed) == 1:
                     continue
                 features = _features(pos, density_at, target.smooth)
@@ -1351,11 +1518,445 @@ class VoxelShapeSolver:
                         excess_total += extra - old_excess
                         break
 
+            def optimize_neighborhood() -> tuple[int, int, bool, float]:
+                authored_open = not closed and role is not None
+                current_keys = {pos: read_key(pos) for pos in states}
+
+                @lru_cache(maxsize=4096)
+                def outside_key(pos: Vec3) -> bytes | None:
+                    return read_key(pos, volume.get)
+
+                def key_at(pos: Vec3) -> bytes | None:
+                    return current_keys[pos] if pos in current_keys else outside_key(pos)
+
+                def volume_error(
+                    positions: Collection[Vec3], get_key: Callable[[Vec3], bytes | None],
+                ) -> tuple[int, int]:
+                    counts = [errors(pos, key) for pos in positions if (key := get_key(pos)) is not None]
+                    return sum(missing for missing, _ in counts), sum(excess for _, excess in counts)
+
+                @lru_cache(maxsize=1024)
+                def neighbors(pos: Vec3) -> tuple[Vec3, ...]:
+                    return tuple(pos + step for step in _STEPS)
+
+                @cache
+                def feature_at(pos: Vec3) -> _Features:
+                    return _features(pos, density_at, targets[pos].smooth)
+
+                def adjacent_targets(pos: Vec3) -> tuple[_Target | None, ...]:
+                    return tuple(targets.get(other) if other in targets and cell_role(other) == cell_role(pos)
+                                 else None for other in neighbors(pos))
+
+                @lru_cache(maxsize=8192)
+                def quality(
+                    pos: Vec3, key: bytes, adjacent: tuple[bytes, ...],
+                    normals: tuple[tuple[float, ...] | None, ...],
+                ) -> float:
+                    return float(_quality_scores(
+                        targets[pos], feature_at(pos), (key,), adjacent, adjacent_targets(pos),
+                        faces, weights, normals,
+                    )[0])
+
+                def local_quality(pos: Vec3, get_key: Callable[[Vec3], bytes | None]) -> float:
+                    key = get_key(pos)
+                    points = neighbors(pos)
+                    adjacent = tuple(get_key(point) for point in points)
+                    if key is None or None in adjacent:
+                        return 0.0
+                    normals = (None,) * 6
+                    if feature_at(pos).curvature is not None:
+                        normals = tuple(
+                            normal_from_keys((get_key(point), *map(get_key, neighbors(point))))
+                            if target is not None and target.smooth else None
+                            for point, target in zip(points, adjacent_targets(pos), strict=True)
+                        )
+                    return quality(pos, key, adjacent, normals)
+
+                @lru_cache(maxsize=512)
+                def geometry_readers(pos: Vec3) -> frozenset[Vec3]:
+                    first = neighbors(pos)
+                    return frozenset((pos, *first, *(other for point in first for other in neighbors(point))))
+
+                # 部分セル位相では変換先の複数セルから元セルを逆引きする。
+                fractional_readers: dict[Vec3, set[Vec3]] = {}
+                for pos in targets:
+                    for transform, offset, shift in fractional_symmetry:
+                        base = transform.apply(pos) + offset
+                        for step in product(*(range(1 + int(v != 0)) for v in shift)):
+                            fractional_readers.setdefault(base + Vec3(*step), set()).add(pos)
+
+                @lru_cache(maxsize=1024)
+                def symmetry_readers(pos: Vec3) -> frozenset[Vec3]:
+                    return frozenset((pos, *fractional_readers.get(pos, ())))
+
+                @lru_cache(maxsize=4096)
+                def lattice_partners(pos: Vec3) -> tuple[tuple[Transform, Vec3], ...]:
+                    return tuple((transform, point) for transform in symmetry
+                                 if field.bounds.contains(point := transform.apply(pos)))
+
+                def fractional_quality(pos: Vec3, get_key: Callable[[Vec3], bytes | None]) -> int:
+                    key = get_key(pos)
+                    return 0 if key is None else fractional_cost(pos, key, get_key)
+
+                @cache
+                def planar_column(pos: Vec3) -> bool:
+                    target = targets[pos]
+                    return target.distance is not None and all(
+                        point in targets and np.array_equal(target.mask, targets[point].mask)
+                        for point in neighbors(pos)[:2]
+                    )
+
+                def horizontal_exposure(pos: Vec3, get_key: Callable[[Vec3], bytes | None]) -> tuple[int, int]:
+                    keys = (get_key(pos), *map(get_key, neighbors(pos)[:2]))
+                    if None in keys:
+                        return 0, 0
+                    faces.include(keys)
+                    row, below, above = map(faces.rows.__getitem__, keys)
+                    down = int(faces.internal[row][0] + faces.exposed[0, row, below])
+                    up = int(faces.internal[row][1] + faces.exposed[1, row, above])
+                    return down + up, min(down, up)
+
+                def energy_delta(
+                    changed: Collection[Vec3], before: Callable[[Vec3], bytes | None],
+                    after: Callable[[Vec3], bytes | None],
+                ) -> float:
+                    first_ring = {point for pos in changed for point in (pos, *neighbors(pos))} & targets.keys()
+                    # 鉛直に一定な断面では、中央層に新しい水平露出面を増やさない。
+                    exposure = folds = 0
+                    for pos in first_ring:
+                        if planar_column(pos):
+                            old_exposure, old_folds = horizontal_exposure(pos, before)
+                            new_exposure, new_folds = horizontal_exposure(pos, after)
+                            exposure += new_exposure - old_exposure
+                            folds += new_folds - old_folds
+                    if exposure > 0 or folds > 0:
+                        return float("inf")
+                    symmetry_delta = lattice_delta(changed, before, after) if symmetry else 0
+                    if symmetry_delta is None:
+                        return float("inf")
+                    if fractional_symmetry:
+                        symmetric = {point for pos in changed for point in symmetry_readers(pos)} & targets.keys()
+                        symmetry_delta += sum(fractional_quality(pos, after) - fractional_quality(pos, before)
+                                              for pos in sorted(symmetric, key=tuple))
+                    geometry = first_ring | {
+                        point for pos in changed for point in geometry_readers(pos)
+                        if point in targets and point not in first_ring and feature_at(point).curvature is not None
+                    }
+                    return fsum((
+                        fsum(local_quality(pos, after) - local_quality(pos, before)
+                             for pos in sorted(geometry, key=tuple)),
+                        0.15 * symmetry_delta / (4096 * max(1, len(symmetry) + len(fractional_symmetry))),
+                        0.005 * sum(int(after(pos) != _AIR_KEY) - int(before(pos) != _AIR_KEY) for pos in changed),
+                    ))
+
+                @cache
+                def distant_mask(pos: Vec3) -> np.ndarray:
+                    return _distant_mask(targets[pos])
+
+                def precision_allows(
+                    changed: Collection[Vec3], before: Callable[[Vec3], bytes | None],
+                    after: Callable[[Vec3], bytes | None], missing: int, excess: int,
+                ) -> bool:
+                    for pos in changed:
+                        new = self.masks.masks[after(pos)]
+                        old = self.masks.masks.get(before(pos), _EMPTY)
+                        if authored_open and np.any((new ^ old) & (new ^ targets[pos].mask)):
+                            return False
+                        if np.any(new & ~old & distant_mask(pos)):
+                            return False
+                    return (target_volume - missing) / max(1, target_volume + excess) >= minimum_iou
+
+                @cache
+                def placement_key(state: BlockState) -> BlockState:
+                    kind = _auto_kind(state)
+                    automatic = {
+                        "wall": (*HORIZONTAL, "up"), "fence": HORIZONTAL, "pane": HORIZONTAL,
+                        "fence_gate": ("in_wall",), "leaves": ("persistent",),
+                        "stairs": () if self.fixed_corners else ("shape",),
+                    }.get(kind, ())
+                    record = self.index.get(state.id)
+                    if record is not None:
+                        state = state.with_defaults(record.default_properties)
+                    return BlockState(state.id, tuple(item for item in state.properties if item[0] not in automatic))
+
+                @cache
+                def placements_at(pos: Vec3) -> frozenset[BlockState]:
+                    return frozenset(placement_key(state) for state in bases_with_original(pos, pool_at(pos)))
+
+                neighbor_sensitive = (self.constraints.respect_physics or self.constraints.normal_placement_only
+                                      or self.constraints.survival_state_only)
+
+                @lru_cache(maxsize=8192)
+                def allowed_with_neighbors(state: BlockState, adjacent: tuple[BlockState | None, ...]) -> bool:
+                    return self._allows(state, {face: other for face, other in zip(_FACES, adjacent)
+                                                if other is not None})
+
+                def hard_allows(
+                    updates: Mapping[Vec3, BlockState], proposed: Callable[[Vec3], BlockState | None],
+                    proposed_locks: Collection[Vec3],
+                ) -> bool:
+                    for pos, state in updates.items():
+                        # 開いた役割付き形状では、基準配置の占有範囲を維持する。
+                        if authored_open and _is_air(state) != _is_air(states[pos]):
+                            return False
+                        if (pos in locks or pos in seeds or (pos in host_cells and _is_air(state))
+                                or (not _is_air(state) and placement_key(state) not in placements_at(pos))):
+                            return False
+                    affected = set(updates)
+                    if neighbor_sensitive:
+                        affected.update(point for pos in updates for point in neighbors(pos) if point in states)
+                    return (
+                        all(_is_air(state := proposed(pos)) or allowed_with_neighbors(
+                            state, tuple(map(proposed, neighbors(pos))) if neighbor_sensitive else (),
+                        ) for pos in affected)
+                        and all(preserves_neighbors(pos, state, proposed, proposed_locks)
+                                for pos, state in updates.items())
+                    )
+
+                total_missing, total_excess = volume_error(states.keys(), key_at)
+                sweep_delta = 0.0
+
+                def choose(
+                    plans: Iterable[dict[Vec3, BlockState]], orbit_pos: Vec3 | None = None, *, pair: bool = False,
+                ) -> bool:
+                    nonlocal total_missing, total_excess, sweep_delta
+                    best_delta = -1e-9
+                    best = None
+                    for plan in plans:
+                        if not plan or any(pos in locks for pos in plan):
+                            continue
+                        proposed_locks = locks | {pos for pos, state in plan.items() if fixed_corner(state)}
+                        trial = _resolve_trial(
+                            plan, states, read, lambda pos, state, proposed:
+                            state if pos in proposed_locks else self._connected(pos, state, proposed, proposed_locks),
+                        )
+                        if not trial or (pair and not plan.keys() <= trial.keys()):
+                            continue
+
+                        def proposed(pos: Vec3) -> BlockState | None:
+                            return trial[pos] if pos in trial else read(pos)
+
+                        if not hard_allows(trial, proposed, proposed_locks):
+                            continue
+                        if (ground_y is not None and any(pos.y == ground_y for pos in trial)
+                                and not has_anchor(ground_y, proposed)):
+                            continue
+                        keys = {pos: self.masks.key(state) for pos, state in trial.items()}
+
+                        def after(pos: Vec3) -> bytes | None:
+                            return keys[pos] if pos in keys else key_at(pos)
+
+                        if orbit_pos is not None and any(
+                            after(point) != transformed_key(after(orbit_pos), transform)
+                            for transform, point in lattice_partners(orbit_pos)
+                        ):
+                            continue
+                        changed = tuple(pos for pos in keys if keys[pos] != key_at(pos))
+                        if not changed:
+                            continue
+                        old_missing, old_excess = volume_error(changed, key_at)
+                        new_missing, new_excess = volume_error(changed, after)
+                        missing = total_missing - old_missing + new_missing
+                        excess = total_excess - old_excess + new_excess
+                        if not precision_allows(changed, key_at, after, missing, excess):
+                            continue
+                        delta = energy_delta(changed, key_at, after)
+                        if delta < best_delta:
+                            best_delta, best = delta, (trial, missing, excess)
+                    if best is None:
+                        return False
+                    updates, total_missing, total_excess = best
+                    states.update(updates)
+                    current_keys.update((pos, self.masks.key(state)) for pos, state in updates.items())
+                    locks.update(pos for pos, state in updates.items() if fixed_corner(state))
+                    # 仮想接続の読み取り範囲が変わった候補表だけを破棄する。
+                    if pair_sources:
+                        for pos in updates:
+                            for reader in _connection_readers(pos):
+                                pair_sources.pop(reader, None)
+                    sweep_delta += best_delta
+                    return True
+
+                def orbit_plan(pos: Vec3, state: BlockState) -> dict[Vec3, BlockState]:
+                    members = {pos: state}
+                    record = None if _is_air(state) else self.index.get(state.id)
+                    for transform, point in lattice_partners(pos):
+                        if point not in states or point in locks or point in seeds:
+                            return {}
+                        proposed = transform.apply_state(state)
+                        if point in members and members[point] != proposed:
+                            return {}
+                        if not _is_air(proposed) and placement_key(proposed) not in placements_at(point):
+                            return {}
+                        if record is not None and any(
+                            value not in record.properties.get(name, ()) for name, value in proposed.properties
+                        ):
+                            return {}
+                        members[point] = proposed
+                    return members
+
+                def finish_pass(previous: dict[Vec3, BlockState], previous_locks: set[Vec3]) -> bool:
+                    nonlocal total_missing, total_excess, target_volume, sweep_delta
+                    if not closed:
+                        return True
+
+                    try:
+                        seal(preserve_locks=True)
+                        current_keys.update((pos, read_key(pos)) for pos in states)
+                        target_volume = sum(target.count for target in targets.values())
+                        total_missing, total_excess = volume_error(states.keys(), key_at)
+
+                        @cache
+                        def before(pos: Vec3) -> bytes | None:
+                            if pos in previous:
+                                return visual_key(previous[pos])
+                            return outside_key(pos)
+
+                        changed = tuple(pos for pos in states if key_at(pos) != before(pos))
+                        if (ground_level() == ground_y
+                                and precision_allows(changed, before, key_at, total_missing, total_excess)):
+                            sweep_delta = energy_delta(changed, before, key_at)
+                            if sweep_delta < -1e-9:
+                                return True
+                    except WorldForgeError:
+                        pass
+                    states.update(previous)
+                    for pos in states.keys() - previous.keys():
+                        del states[pos], original[pos], targets[pos]
+                    current_keys.clear()
+                    current_keys.update((pos, read_key(pos)) for pos in states)
+                    target_volume = sum(target.count for target in targets.values())
+                    locks.clear()
+                    locks.update(previous_locks)
+                    total_missing, total_excess = volume_error(states.keys(), key_at)
+                    return False
+
+                def candidates_at(pos: Vec3, partner: Vec3 | None = None) -> tuple[BlockState, ...]:
+                    actual, virtual, old = candidate_table(pos, partner)
+                    current = states[pos]
+                    candidates = _top_candidates(actual, targets[pos], self.masks, old, current, virtual)
+
+                    def rank(state: BlockState) -> tuple[int, int, bool, str]:
+                        missing, excess = errors(pos, virtual.get(state, actual[state]))
+                        return 100 * missing + 115 * excess, missing + excess, state != current, state.to_string()
+
+                    ranked = sorted(candidates, key=rank)
+                    if partner is None:
+                        return tuple(ranked)
+                    unique = {}
+                    for state in ranked:
+                        if state != current:
+                            unique.setdefault((actual[state], virtual.get(state), _auto_kind(state)), state)
+                    shortlist = list(islice(unique.values(), 3))
+                    connection = next((state for state in unique.values()
+                                       if state in virtual and virtual[state] != actual[state]), None)
+                    if connection is not None and connection not in shortlist:
+                        shortlist[-1] = connection
+                    return tuple(shortlist)
+
+                ordered = tuple(sorted(boundary, key=tuple))
+                accepted_orbits = accepted_pairs = 0
+                limit = False
+                total_delta = 0.0
+                for sweep in range(_COORDINATE_PASSES):
+                    previous, previous_locks = states.copy(), locks.copy()
+                    sweep_delta = 0.0
+                    orbits = singles = 0
+                    visited = set()
+                    tested_orbits = set()
+                    for pos in ordered:
+                        if pos in visited or pos in locks:
+                            continue
+                        candidates = candidates_at(pos)
+                        if symmetry and not fractional_symmetry and pos not in tested_orbits:
+                            tested_orbits.update(point for _, point in lattice_partners(pos))
+                            plans = tuple(plan for state in candidates if len(plan := orbit_plan(pos, state)) > 1)
+                            if plans and choose(plans, orbit_pos=pos):
+                                visited.update(plans[0])
+                                orbits += 1
+                                continue
+                        singles += choose({pos: state} for state in candidates)
+                    if not (orbits or singles) or not finish_pass(previous, previous_locks):
+                        break
+                    accepted_orbits += orbits
+                    total_delta += sweep_delta
+                    limit |= sweep == _COORDINATE_PASSES - 1
+
+                active = set(ordered)
+
+                @cache
+                def target_faces(pos: Vec3) -> tuple[int, ...]:
+                    return _face_bits(unpack_occupancy16(targets[pos].mask))
+
+                for sweep in range(_PAIR_PASSES):
+                    pair_sources.clear()
+                    edges = []
+                    for pos in ordered:
+                        if pos in locks:
+                            continue
+                        for face, step in enumerate(_STEPS):
+                            other = pos + step
+                            if (other not in targets or other in locks or not targets[other].count
+                                    or (other in active and face % 2 == 0) or cell_role(pos) != cell_role(other)):
+                                continue
+                            left, right = (pos, other) if face % 2 else (other, pos)
+                            a, b = key_at(left), key_at(right)
+                            if a is None or b is None:
+                                continue
+                            faces.include((a, b))
+                            axis = face // 2
+                            expected = (target_faces(left)[axis * 2 + 1]
+                                        ^ target_faces(right)[axis * 2]).bit_count()
+                            jump = max(0, int(faces.xor[axis, faces.rows[a], faces.rows[b]]) - expected) / 256
+                            if not jump and other not in active:
+                                continue
+                            cost = jump + local_quality(pos, key_at) + local_quality(other, key_at)
+                            if cost > 1e-9:
+                                edges.append((cost, left, right))
+                    previous, previous_locks = states.copy(), locks.copy()
+                    sweep_delta = 0.0
+                    pairs = 0
+                    for _, pos, other in sorted(edges, key=lambda edge: (-edge[0], tuple(edge[1]), tuple(edge[2]))):
+                        if pos in locks or other in locks:
+                            continue
+                        pairs += choose(
+                            ({pos: a, other: b}
+                             for a, b in product(candidates_at(pos, other), candidates_at(other, pos))),
+                            pair=True,
+                        )
+                    if not pairs or not finish_pass(previous, previous_locks):
+                        break
+                    accepted_pairs += pairs
+                    total_delta += sweep_delta
+                    limit |= sweep == _PAIR_PASSES - 1
+                return accepted_orbits, accepted_pairs, limit, total_delta
+
+            if any((weights.distance, weights.normal, weights.curvature, weights.continuity, weights.thickness)):
+                orbit_updates, pair_updates, pass_limit_reached, neighborhood_delta = optimize_neighborhood()
+
         if rejection is not None and not any(
             not _is_air(state) and (state != original[pos] or state in pool_at(pos))
             for pos, state in states.items()
         ):
             raise WorldForgeError(f"{source_id} の明示材を配置できません: {rejection}") from rejection
+
+        if self.constraints.normal_placement_only and not carve_only:
+            trial_volume = BlockVolume(write_bounds=write_bounds)
+            for pos, state in volume:
+                if pos not in states:
+                    trial_volume.set(pos, state)
+            for pos, state in states.items():
+                if not _is_air(state):
+                    trial_volume.set(pos, state)
+            if self.linker.apply(trial_volume, locked_positions=locked_positions).modified_cells:
+                # 全体を照合し、既存配置で既に生じる解決差分を除く。
+                baseline = BlockVolume(write_bounds=write_bounds)
+                for pos, state in volume:
+                    baseline.set(pos, state)
+                self.linker.apply(baseline, locked_positions=locked_positions)
+                if any(state != read(pos) and (read(pos) != volume.get(pos) or state != baseline.get(pos))
+                       for pos, state in trial_volume):
+                    raise WorldForgeError(f"{source_id} の通常配置で接続状態が安定しません")
 
         maintained, replaced, added, carved = [], [], [], []
         for pos, state in states.items():
@@ -1388,6 +1989,7 @@ class VoxelShapeSolver:
             volume.set(pos, state, attrs, source_id=owner)
         return ShapeSolveResult(
             tuple(maintained), tuple(replaced), tuple(added), tuple(carved), frozenset(locks - external_locks),
+            orbit_updates, pair_updates, pass_limit_reached, neighborhood_delta,
         )
 
     def _seal_shell(
