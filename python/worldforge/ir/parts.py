@@ -2016,7 +2016,7 @@ def _expand_basic_shape(
     part: NormalizedPart,
     origin: Vec3,
     existing_clearances: Sequence[ClearanceReservation],
-) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
+) -> tuple[list[ClearanceReservation], list[CompileNotice], frozenset[Vec3]]:
     from worldforge.ir.micro_ops import _ClearanceGuardedVolume
     from worldforge.ir.primitives import (
         CylinderOpening,
@@ -2129,7 +2129,7 @@ def _expand_basic_shape(
         volume.set(pos, state, CellAttributes(
             role=role, element="basic_shape", face=cell_face, axis_auto=axis_auto,
         ), source_id=part.source_id)
-    return [*result.clearances, *clearances], notices
+    return [*result.clearances, *clearances], notices, result.locked_stair_positions
 
 
 def compile_part(
@@ -2153,10 +2153,12 @@ def compile_part(
         tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
         target = tracker if tracker is not None else volume
         origin = frame.to_world(part.u or 0, part.v or 0, part.w)
-        result = _expand_basic_shape(target, part, origin, existing_clearances)
+        clearances, notices, newly_locked = _expand_basic_shape(target, part, origin, existing_clearances)
         if locked_stairs_out is not None and tracker is not None:
             locked_stairs_out.difference_update(tracker.written_positions)
-        return result
+            locked_stairs_out.update(newly_locked)
+            _reconcile_locked_stairs(volume, locked_stairs_out)
+        return clearances, notices
     chosen_type, eff_size, notices = resolve_part_template(part, host_span, resolved_catalog)
     spec = resolved_catalog["parts"][chosen_type]
     generator = str(spec["generator"])

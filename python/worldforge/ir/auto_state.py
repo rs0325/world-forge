@@ -260,8 +260,7 @@ class AutoStateLinker:
                     if in_core(pos):
                         locked_skipped.add(pos)
                     continue
-                shape = self.stair_shape(pos, cur, get0)
-                new_state = cur.with_property("shape", shape)
+                new_state = self._local_stage1(pos, cur, get0)
                 if new_state != cur:
                     stage1[pos] = new_state
             elif kind == "leaves":
@@ -269,7 +268,7 @@ class AutoStateLinker:
                     if in_core(pos):
                         locked_skipped.add(pos)
                     continue
-                new_state = cur.with_property("persistent", "true")
+                new_state = self._local_stage1(pos, cur, get0)
                 if new_state != cur:
                     stage1[pos] = new_state
             elif kind == "chest":
@@ -305,14 +304,7 @@ class AutoStateLinker:
                 locked_skipped.add(pos)
                 continue
 
-            if kind in ("fence", "pane"):
-                updates = self._compute_four_way_connections(pos, cur, get1)
-            elif kind == "wall":
-                updates = self._compute_wall_state(pos, cur, get1)
-            else:
-                updates = self._compute_fence_gate_state(pos, cur, get1)
-
-            new_state = _with_properties(cur, updates)
+            new_state = self._local_stage2(pos, cur, get1)
             if new_state != cur:
                 stage2[pos] = new_state
 
@@ -362,6 +354,54 @@ class AutoStateLinker:
         )
 
     # --- 個別ブロック解決規則 -------------------------------------------------
+
+    def resolve_local_state(
+        self,
+        pos: Vec3,
+        state: BlockState,
+        get_block: Callable[[Vec3], BlockState | None],
+        *,
+        locked_positions: Collection[Vec3] = (),
+    ) -> BlockState:
+        """候補を仮置きし、1-ring を参照する接続規則を適用した状態を返す。
+
+        locked_positions は周辺の固定状態を参照するために使う。
+        チェストのペアリングは対象外。読み取り元や候補セルには書き込まない。
+        """
+        def get0(point: Vec3) -> BlockState | None:
+            return state if point == pos else get_block(point)
+
+        def get1(point: Vec3) -> BlockState | None:
+            current = get0(point)
+            if current is None or point in locked_positions:
+                return current
+            return self._local_stage1(point, current, get0)
+
+        return self._local_stage2(pos, self._local_stage1(pos, state, get0), get1)
+
+    def _local_stage1(
+        self, pos: Vec3, state: BlockState, get_block: Callable[[Vec3], BlockState | None],
+    ) -> BlockState:
+        kind = _auto_kind(state)
+        if kind == "stairs":
+            return state.with_property("shape", self.stair_shape(pos, state, get_block))
+        if kind == "leaves":
+            return state.with_property("persistent", "true")
+        return state
+
+    def _local_stage2(
+        self, pos: Vec3, state: BlockState, get_block: Callable[[Vec3], BlockState | None],
+    ) -> BlockState:
+        kind = _auto_kind(state)
+        if kind in ("fence", "pane"):
+            updates = self._compute_four_way_connections(pos, state, get_block)
+        elif kind == "wall":
+            updates = self._compute_wall_state(pos, state, get_block)
+        elif kind == "fence_gate":
+            updates = self._compute_fence_gate_state(pos, state, get_block)
+        else:
+            return state
+        return _with_properties(state, updates)
 
     def _is_different_stairs(
         self,

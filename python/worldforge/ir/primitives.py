@@ -115,6 +115,7 @@ class PrimitiveResult:
     end_pos: Vec3 | None = None
     notices: tuple[SectionContactNotice, ...] = ()
     auto_axis_cells: frozenset[Vec3] = frozenset()
+    locked_stair_positions: frozenset[Vec3] = frozenset()
 
 
 def _to_block_state(block: BlockState | str) -> BlockState:
@@ -2356,10 +2357,16 @@ def extrude_profile_section(
 
     _resolve_section_axes(volume, placed_map, axis_directions, index)
     placed_cells = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    locked_stairs = frozenset(
+        pos for pos, state in placed_map.items()
+        if state.id.endswith("_stairs") and state.get("shape") in (
+            "outer_left", "outer_right", "inner_left", "inner_right",
+        )
+    )
     for pos in placed_cells:
         volume.set(pos, placed_map[pos], source_id=source_id)
     if auto_connect:
-        linker.apply(volume, target_positions=placed_cells)
+        linker.apply(volume, target_positions=placed_cells, locked_positions=locked_stairs)
 
     return PrimitiveResult(
         source_id=source_id,
@@ -2368,4 +2375,5 @@ def extrude_profile_section(
         end_pos=segments[-1][1],
         notices=notices,
         auto_axis_cells=frozenset(axis_directions),
+        locked_stair_positions=locked_stairs,
     )
