@@ -33,6 +33,63 @@ from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
 Box16 = tuple[float, float, float, float, float, float]
 
 _EPS = 1e-6
+_BYTE_POPCOUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
+
+
+def _subvoxel_span(lo: float, hi: float) -> tuple[int, int]:
+    return max(0, min(16, math.floor(lo + _EPS))), max(0, min(16, math.ceil(hi - _EPS)))
+
+
+def rasterize_boxes16(
+    grid: np.ndarray, oy: int, oz: int, ox: int, boxes: Sequence[Box16]
+) -> None:
+    """0..16 の AABB 群を (Y, Z, X) 順の配列の指定オフセットへ加算描画する。"""
+    for x0, y0, z0, x1, y1, z1 in boxes:
+        ix0, ix1 = _subvoxel_span(x0, x1)
+        iy0, iy1 = _subvoxel_span(y0, y1)
+        iz0, iz1 = _subvoxel_span(z0, z1)
+        if ix1 > ix0 and iy1 > iy0 and iz1 > iz0:
+            grid[oy + iy0 : oy + iy1, oz + iz0 : oz + iz1, ox + ix0 : ox + ix1] = True
+
+
+def pack_occupancy16(grid: np.ndarray) -> np.ndarray:
+    """(16, 16, 16) bool 配列を uint64[64] に詰める。ビット番号は y*256+z*16+x。"""
+    return np.packbits(grid, bitorder="little").view("<u8").astype(np.uint64, copy=False)
+
+
+def unpack_occupancy16(mask: np.ndarray) -> np.ndarray:
+    """uint64[64] を (Y, Z, X) 順の (16, 16, 16) bool 配列に戻す。"""
+    words = np.ascontiguousarray(mask, dtype="<u8")
+    return np.unpackbits(words.view(np.uint8), bitorder="little").view(np.bool_).reshape(16, 16, 16)
+
+
+def occupancy_xor_counts(target: np.ndarray, candidates: np.ndarray) -> np.ndarray:
+    """目標の bool 格子または uint64[64] と uint64[K, 64] の対称差を uint16[K] で返す。"""
+    if target.dtype == np.bool_:
+        target = pack_occupancy16(target)
+    xor = np.ascontiguousarray(np.bitwise_xor(candidates, target))
+    return _BYTE_POPCOUNT[xor.view(np.uint8)].sum(axis=1, dtype=np.uint16)
+
+
+class BlockVisualMaskIndex:
+    """固有形状 ID を行番号とする、読み取り専用の占有・体積・接触面マスク。"""
+
+    def __init__(self, pool: Sequence[tuple[np.ndarray, tuple[Box16, ...]]]) -> None:
+        masks = np.empty((len(pool), 64), dtype=np.uint64)
+        counts = np.empty(len(pool), dtype=np.uint16)
+        faces = np.empty((len(pool), 6, 4), dtype=np.uint64)
+        grid = np.empty((16, 16, 16), dtype=np.bool_)
+        for sid, (vis_face16, boxes) in enumerate(pool):
+            grid.fill(False)
+            rasterize_boxes16(grid, 0, 0, 0, boxes)
+            masks[sid] = pack_occupancy16(grid)
+            counts[sid] = np.count_nonzero(grid)
+            faces[sid] = vis_face16
+        for array in (masks, counts, faces):
+            array.setflags(write=False)
+        self.masks = masks
+        self.counts = counts
+        self.faces = faces
 
 
 def _normalize_model_id(model_id: str) -> str:
@@ -194,10 +251,8 @@ def _clip_box16(box: Box16) -> Box16 | None:
 
 
 def _fill_rect(mask_words: np.ndarray, u0: float, u1: float, v0: float, v1: float) -> None:
-    iu0 = max(0, min(16, int(math.floor(u0 + _EPS))))
-    iu1 = max(0, min(16, int(math.ceil(u1 - _EPS))))
-    iv0 = max(0, min(16, int(math.floor(v0 + _EPS))))
-    iv1 = max(0, min(16, int(math.ceil(v1 - _EPS))))
+    iu0, iu1 = _subvoxel_span(u0, u1)
+    iv0, iv1 = _subvoxel_span(v0, v1)
     if iu1 <= iu0 or iv1 <= iv0:
         return
     row_bits = ((1 << (iu1 - iu0)) - 1) << iu0
