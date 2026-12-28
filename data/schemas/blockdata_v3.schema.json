@@ -8,6 +8,7 @@
     "minecraftVersion",
     "dataVersion",
     "blocks",
+    "blockTags",
     "families",
     "physicalShapes"
   ],
@@ -29,6 +30,15 @@
       "minProperties": 1,
       "additionalProperties": {
         "$ref": "#/$defs/BlockEntryV3"
+      }
+    },
+    "blockTags": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$" },
+      "additionalProperties": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$" }
       }
     },
     "families": {
@@ -350,6 +360,41 @@
         }
       }
     },
+    "SurvivalMeta": {
+      "type": "object",
+      "required": ["obtainable", "constructible"],
+      "additionalProperties": false,
+      "properties": {
+        "obtainable": { "type": "boolean" },
+        "constructible": { "type": "boolean" }
+      },
+      "if": { "properties": { "obtainable": { "const": true } } },
+      "then": { "properties": { "constructible": { "const": true } } }
+    },
+    "DynamicDegradation": {
+      "type": "object",
+      "required": ["kind", "degradingBlock"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["copper_oxidation", "coral_dry", "leaf_decay", "ice_melt"] },
+        "stableBlock": { "type": "string", "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$" },
+        "degradingBlock": { "type": "string", "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$" },
+        "nextBlock": { "type": "string", "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$" },
+        "stateProperty": { "const": "persistent" },
+        "stableValue": { "const": "true" },
+        "degradingValue": { "const": "false" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "enum": ["copper_oxidation", "coral_dry", "leaf_decay"] } } },
+          "then": { "required": ["stableBlock"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "leaf_decay" } } },
+          "then": { "required": ["stateProperty", "stableValue", "degradingValue"] }
+        }
+      ]
+    },
     "BlockEntryV3": {
       "type": "object",
       "required": [
@@ -360,7 +405,8 @@
         "contextTags",
         "physicsFlags",
         "supportProfiles",
-        "survivalRule"
+        "survivalRule",
+        "survivalMeta"
       ],
       "additionalProperties": false,
       "properties": {
@@ -384,6 +430,8 @@
           "additionalProperties": { "type": "string" }
         },
         "oxidation": { "$ref": "#/$defs/OxidationSpec" },
+        "survivalMeta": { "$ref": "#/$defs/SurvivalMeta" },
+        "dynamicDegradation": { "$ref": "#/$defs/DynamicDegradation" },
         "attributes": { "$ref": "#/$defs/SemanticAttributes" },
         "modelFlags": {
           "type": "object",

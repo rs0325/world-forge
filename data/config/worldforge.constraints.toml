@@ -1,0 +1,9 @@
+[constraints]
+survival_obtainable_only = false
+survival_constructible_only = false
+normal_placement_only = false
+survival_state_only = false
+respect_physics = false
+use_degrading_blocks = false
+denied_blocks = []
+denied_tags = []
