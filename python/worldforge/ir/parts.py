@@ -2041,6 +2041,9 @@ def _expand_basic_shape(
     if "block" not in args:
         args["block"] = resolve_role_block(part.roles, role, fallback)
     args["source_id"] = part.source_id
+    surface = args.get("solver") == "surface"
+    if surface:
+        args["constraints"] = getattr(volume, "geometry_constraints", None)
     if isinstance(args.get("slope_ratio"), list):
         args["slope_ratio"] = tuple(args["slope_ratio"])
 
@@ -2048,7 +2051,7 @@ def _expand_basic_shape(
     clearances: list[ClearanceReservation] = []
     if kind == "arch":
         result = generate_arch(volume, origin, **args)
-        if result.clearances:
+        if result.clearances and not surface:
             core = result.clearances[0].bounds
             columns: dict[tuple[int, int], tuple[int, int]] = {}
             for pos in result.carved_cells:
@@ -2090,12 +2093,17 @@ def _expand_basic_shape(
         result = generate_pitched_join(volume, origin, auto_connect=False, **args)
     elif kind == "depth_relief":
         args["edge_profile"] = args.pop("edgeProfile", "square")
-        guarded = _ClearanceGuardedVolume(volume, tuple(c.bounds for c in existing_clearances))
-        result = generate_depth_relief(guarded, origin, auto_connect=False, **args)
-        if guarded.skipped:
+        if surface:
+            result = generate_depth_relief(volume, origin, auto_connect=False, **args)
+            skipped = volume.geometry_skipped_positions
+        else:
+            guarded = _ClearanceGuardedVolume(volume, tuple(c.bounds for c in existing_clearances))
+            result = generate_depth_relief(guarded, origin, auto_connect=False, **args)
+            skipped = guarded.skipped
+        if skipped:
             notices.append(CompileNotice(
                 "RELIEF_CLEARANCE_PROTECTED", part.source_id,
-                f"クリアランスに重なる {len(guarded.skipped)} セルの変更を省略しました。",
+                f"クリアランスに重なる {len(skipped)} セルの変更を省略しました。",
             ))
     else:
         section = [
@@ -2242,7 +2250,13 @@ def compile_part(
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
     if basic_shape_spec(part.part_type) is not None:
-        tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None else None
+        surface = part.props.get("solver") == "surface"
+        tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None or surface else None
+        if surface and tracker is not None:
+            tracker.geometry_clearances = (*existing_clearances, *getattr(volume, "geometry_clearances", ()))
+            tracker.geometry_locked_positions = locked_stairs_out or ()
+            tracker.geometry_host_sources = geometry_host_source_ids
+            tracker.geometry_skipped_positions = set()
         target = tracker if tracker is not None else volume
         origin = frame.to_world(part.u or 0, part.v or 0, part.w)
         if part.part_type == "shape.geometry":

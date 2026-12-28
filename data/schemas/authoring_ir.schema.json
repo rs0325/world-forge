@@ -351,11 +351,13 @@
         }
       ]
     },
+    "BasicShapeSolver": { "enum": ["legacy", "surface"], "default": "legacy" },
     "BasicShapeArch": {
       "description": "原点は正面から見た開口の左下。normal 省略時は壁ホストの方位（水平ホストでは south）。",
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "span": {"type": "integer", "minimum": 3},
         "height": {"type": "integer", "minimum": 2},
@@ -379,6 +381,7 @@
       "additionalProperties": false,
       "required": ["outer_radius"],
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "outer_radius": {"type": "number", "minimum": 2},
         "thickness": {"type": "integer", "minimum": 1},
@@ -411,6 +414,7 @@
       "additionalProperties": false,
       "required": ["radius"],
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "radius": {"type": "number", "minimum": 1},
         "inner_hole_radius": {"type": "number", "minimum": 0},
@@ -435,6 +439,7 @@
       "additionalProperties": false,
       "required": ["radii"],
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "radii": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
         "thickness": {"type": "integer", "minimum": 1},
@@ -457,6 +462,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "stair_block": {"type": "string", "minLength": 1},
         "slab_block": {"type": "string", "minLength": 1},
@@ -477,6 +483,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "stair_block": {"type": "string", "minLength": 1},
         "slab_block": {"type": "string", "minLength": 1},
@@ -497,6 +504,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "width": {"type": "integer", "minimum": 1},
         "height": {"type": "integer", "minimum": 1},
@@ -515,6 +523,7 @@
       "additionalProperties": false,
       "required": ["section", "path"],
       "properties": {
+        "solver": { "$ref": "#/$defs/BasicShapeSolver" },
         "block": {"type": "string", "minLength": 1},
         "section": {
           "type": "array",

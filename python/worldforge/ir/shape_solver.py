@@ -28,7 +28,7 @@ from worldforge.ir.geometry_field import GeometryField, _CELL_CENTERS, sample_ce
 from worldforge.ir.schema import ClearanceReservation
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
-from worldforge.model.transform import DIRECTIONS, HORIZONTAL
+from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import CellAttributes, RegionVolume, Volume
 from worldforge.verify.contact import VisualShapeCache, analyze_contacts, is_valid_structural_contact
@@ -191,6 +191,40 @@ def _symmetry_views(mask: np.ndarray) -> tuple[bytes, ...]:
         for reflected in (vertical, vertical[:, :, ::-1])
         for turn in range(4)
     )
+
+
+def _repair_symmetry_group(field: GeometryField) -> tuple[Transform, ...]:
+    bounds = field.bounds
+    lo, hi = field.extent if field.extent is not None else (tuple(bounds.min), np.asarray(tuple(bounds.max)) + 1)
+    center = (np.asarray(lo) + hi - 1) / 2
+    identity = Transform.identity()
+    generators = []
+    for name in field.symmetry_transforms:
+        if name == "identity":
+            continue
+        kind, axis = name.split("_")
+        a = "xyz".index(axis)
+        matrix = np.eye(3, dtype=int)
+        if kind == "mirror":
+            matrix[a, a] = -1
+        elif kind == "rot90":
+            u, v = (a + 1) % 3, (a + 2) % 3
+            matrix[u, u] = matrix[v, v] = 0
+            matrix[u, v], matrix[v, u] = -1, 1
+        else:
+            continue
+        offset = center - matrix @ center
+        if np.allclose(offset, np.rint(offset), rtol=0, atol=1e-9):
+            generators.append(Transform(tuple(map(tuple, matrix.tolist())), Vec3(*map(round, offset))))
+    group = [identity]
+    seen = {identity}
+    for step in group:
+        for generator in generators:
+            transformed = step.then(generator)
+            if transformed not in seen:
+                seen.add(transformed)
+                group.append(transformed)
+    return tuple(group)
 
 
 class _Target:
@@ -367,6 +401,8 @@ class VoxelShapeSolver:
         role_blocks: Mapping[str, BlockState | str] | None = None,
         face: str | None = None,
         carve_only: bool = False,
+        preserve_host: bool = False,
+        require_placement: bool = False,
     ) -> ShapeSolveResult:
         """範囲内の候補を選定し、空気と指定の出典に属するセルだけを更新する。
 
@@ -377,6 +413,8 @@ class VoxelShapeSolver:
         WorldForgeError を送出し、Volume への書き込みは行わない。
         role_blocks は場のロールごとの候補材。carve_only では既存の占有形状から
         field を削り、残るセルの出典と属性を保持する。
+        preserve_host は他の出典の編集可能セルを空気に置換しない。
+        require_placement は制約で全候補が脱落した場合に、書き込み前にエラーを返す。
         """
         if field.bounds is None:
             return ShapeSolveResult((), (), (), (), frozenset())
@@ -408,7 +446,12 @@ class VoxelShapeSolver:
 
         original: dict[Vec3, BlockState] = {}
         targets: dict[Vec3, _Target] = {}
+        host_cells: set[Vec3] = set()
         for pos, state, target in _targets(field, editable_cells()):
+            if preserve_host and not _is_air(state) and volume.source_id_at(pos) != source_id:
+                if target.mask is _EMPTY:
+                    continue
+                host_cells.add(pos)
             if carve_only:
                 old_mask = self.masks.masks[self.masks.key(state)]
                 remaining = old_mask & ~target.mask
@@ -525,7 +568,10 @@ class VoxelShapeSolver:
                         neighbors.append((other, state, allowed))
             return tuple(neighbors)
 
-        def preserves_neighbors(pos: Vec3, state: BlockState) -> bool:
+        def preserves_neighbors(
+            pos: Vec3, state: BlockState, proposed: Callable[[Vec3], BlockState | None] | None = None,
+            proposed_locks: Collection[Vec3] | None = None,
+        ) -> bool:
             if state == states[pos]:
                 return True
             connections = protected_connections(pos)
@@ -534,11 +580,11 @@ class VoxelShapeSolver:
                 return True
 
             def get_candidate(point: Vec3) -> BlockState | None:
-                return state if point == pos else read(point)
+                return proposed(point) if proposed is not None else state if point == pos else read(point)
 
-            candidate_locks = locks
-            if (pos in locks) != fixed_corner(state):
-                candidate_locks = locks ^ {pos}
+            candidate_locks = proposed_locks if proposed_locks is not None else (
+                locks if (pos in locks) == fixed_corner(state) else locks ^ {pos}
+            )
             for other, existing, expected in connections:
                 if self.linker.resolve_local_state(
                     other, existing, get_candidate, locked_positions=candidate_locks,
@@ -561,6 +607,8 @@ class VoxelShapeSolver:
         def apply_updates(updates: Mapping[Vec3, BlockState]) -> bool:
             changed = False
             for pos, state in updates.items():
+                if pos in host_cells and _is_air(state):
+                    state = original[pos]
                 if state == states[pos] or not preserves_neighbors(pos, state):
                     continue
                 states[pos] = state
@@ -570,6 +618,29 @@ class VoxelShapeSolver:
                     locks.discard(pos)
                 changed = True
             return changed
+
+        rejection: WorldForgeError | None = None
+
+        def record_rejection(pos: Vec3, state: BlockState, adjacent: Mapping[str, BlockState]) -> None:
+            nonlocal rejection
+            if not require_placement or rejection is not None:
+                return
+            mask = targets[pos].mask
+            try:
+                key = self.masks.key(state)
+            except WorldForgeError:
+                return
+            air_error, candidate_error = occupancy_xor_counts(
+                mask, np.stack((_EMPTY, self.masks.masks[key])),
+            )
+            if candidate_error >= air_error:
+                return
+            try:
+                self.constraints.resolve_explicit(state, self.index, neighbors=adjacent)
+            except WorldForgeError as exc:
+                rejection = exc
+            else:
+                rejection = WorldForgeError(f"{state}: 配置制約を満たす候補状態がありません")
 
         def best_state(pos: Vec3, bases: Sequence[BlockState]) -> BlockState:
             target = targets[pos]
@@ -582,7 +653,10 @@ class VoxelShapeSolver:
                 bases = (previous, *bases)
             for base in bases:
                 resolved = self._connected(pos, base, read, locks)
-                if not self._allows(resolved, adjacent) or not preserves_neighbors(pos, resolved):
+                if not self._allows(resolved, adjacent):
+                    record_rejection(pos, resolved, adjacent)
+                    continue
+                if not preserves_neighbors(pos, resolved):
                     continue
                 try:
                     key = self.masks.key(resolved)
@@ -628,7 +702,9 @@ class VoxelShapeSolver:
                     if _is_air(state):
                         continue
                     resolved = self._connected(pos, state, read, locks)
-                    if not self._allows(resolved, neighbors_at(pos)):
+                    adjacent = neighbors_at(pos)
+                    if not self._allows(resolved, adjacent):
+                        record_rejection(pos, resolved, adjacent)
                         resolved = AIR
                     if resolved != state:
                         changes[pos] = resolved
@@ -643,50 +719,61 @@ class VoxelShapeSolver:
                 break
 
         if closed:
-            def repair_candidates(pos: Vec3) -> dict[bytes, BlockState]:
+            def repair_site(pos: Vec3) -> bool:
                 if pos in seeds:
-                    return {}
+                    return False
                 if pos not in states:
                     old = editable_at(pos)
                     if old is None or not _is_air(old):
-                        return {}
+                        return False
                     original[pos] = states[pos] = old
                     targets[pos] = _Target(sample_cell_occupancy_mask(field, pos)[0])
-                adjacent = neighbors_at(pos)
-                candidates = {}
+                return True
+
+            def repair_candidates(pos: Vec3) -> Iterator[tuple[bytes, BlockState]]:
+                if not repair_site(pos):
+                    return
                 for base in pool_at(pos):
                     resolved = self._connected(pos, base, read, locks)
-                    if resolved == states[pos] or not self._allows(resolved, adjacent):
-                        continue
-                    if not preserves_neighbors(pos, resolved):
-                        continue
+                    if resolved != states[pos]:
+                        yield self.masks.key(resolved), resolved
 
-                    def proposed(point: Vec3) -> BlockState | None:
-                        return resolved if point == pos else read(point)
+            def apply_repair(updates: Mapping[Vec3, BlockState], *, commit: bool) -> bool:
+                for pos, state in updates.items():
+                    if not repair_site(pos) or not any(base.id == state.id for base in pool_at(pos)):
+                        return False
 
-                    candidate_locks = locks
-                    if (pos in locks) != fixed_corner(resolved):
-                        candidate_locks = locks ^ {pos}
-                    stable = True
-                    for offset in _REPAIR_NEIGHBORS:
-                        other = pos + offset
-                        if other == pos or other not in states or _is_air(states[other]):
-                            continue
-                        neighbor = states[other]
-                        if self._connected(other, neighbor, proposed, candidate_locks) != neighbor or not self._allows(
-                            neighbor, neighbors_at(other, proposed),
-                        ):
-                            stable = False
-                            break
-                    if stable:
-                        candidates.setdefault(self.masks.key(resolved), resolved)
-                return candidates
+                def proposed(pos: Vec3) -> BlockState | None:
+                    return updates[pos] if pos in updates else read(pos)
+
+                proposed_locks = (locks - updates.keys()) | {pos for pos, state in updates.items() if fixed_corner(state)}
+                for pos, state in updates.items():
+                    if not preserves_neighbors(pos, state, proposed, proposed_locks):
+                        return False
+                affected = {pos + offset for pos in updates for offset in _REPAIR_NEIGHBORS}
+                for pos in affected & states.keys():
+                    state = proposed(pos)
+                    if not _is_air(state) and (
+                        not self._allows(state, neighbors_at(pos, proposed))
+                        or self._connected(pos, state, proposed, proposed_locks) != state
+                    ):
+                        return False
+                if commit:
+                    states.update(updates)
+                    locks.difference_update(updates)
+                    locks.update(proposed_locks)
+                return True
 
             self._seal_shell(
                 field, volume, source_id, clearances, seeds, read, targets,
-                repair_candidates,
-                lambda pos, state: apply_updates({pos: state}),
+                repair_candidates, apply_repair,
             )
+
+        if rejection is not None and not any(
+            not _is_air(state) and (state != original[pos] or state in pool_at(pos))
+            for pos, state in states.items()
+        ):
+            raise WorldForgeError(f"{source_id} の明示材を配置できません: {rejection}") from rejection
 
         maintained, replaced, added, carved = [], [], [], []
         for pos, state in states.items():
@@ -730,26 +817,59 @@ class VoxelShapeSolver:
         seeds: set[Vec3],
         read: Callable[[Vec3], BlockState | None],
         targets: Mapping[Vec3, _Target],
-        candidates: Callable[[Vec3], dict[bytes, BlockState]],
-        apply: Callable[[Vec3, BlockState], bool],
+        candidates: Callable[[Vec3], Iterator[tuple[bytes, BlockState]]],
+        apply: Callable[..., bool],
     ) -> None:
         bounds = field.bounds
         seals = _intentional_openings((), clearances, bounds)
         if any(not bounds.contains(pos) or pos in seals or not _is_air(read(pos)) for pos in seeds):
             raise WorldForgeError(f"{source_id} の閉鎖殻で保護空洞を空気として確保できません")
-        cache = VisualShapeCache(self.index.visual_shape)
+        shape_cache = VisualShapeCache(self.index.visual_shape)
         states = {}
         shapes = {}
         keys = dict.fromkeys(seals, _FULL_KEY)
         for x, y, z in product(*(range(bounds.min[i], bounds.max[i] + 1) for i in range(3))):
             pos = Vec3(x, y, z)
             state = read(pos)
-            if state is not None and not _is_air(state) and (shape := cache.get(state)).vis_boxes16:
+            if state is not None and not _is_air(state) and (shape := shape_cache.get(state)).vis_boxes16:
                 states[pos], shapes[pos] = state, shape
                 if pos not in seals:
                     keys[pos] = self.masks.key(state)
         air = _AirConnectivity(self.masks)
         repaired: set[Vec3] = set()
+        symmetry = _repair_symmetry_group(field)
+
+        @cache
+        def transformed_key(key: bytes, transform: Transform) -> bytes:
+            if key == _FULL_KEY or transform == symmetry[0]:
+                return key
+            axes = (1, 2, 0)
+            rows = tuple(transform.rows[axis] for axis in axes)
+            order = tuple(axes.index(next(i for i, value in enumerate(row) if value)) for row in rows)
+            flipped = tuple(i for i, row in enumerate(rows) if -1 in row)
+            grid = unpack_occupancy16(self.masks.masks[key]).transpose(order)
+            return pack_occupancy16(np.flip(grid, axis=flipped)).tobytes()
+
+        def orbit(pos: Vec3, state: BlockState, key: bytes) -> dict[Vec3, BlockState] | None:
+            members: dict[Vec3, BlockState] = {}
+            for transform in symmetry:
+                point = transform.apply(pos)
+                if point in seeds or not bounds.contains(point):
+                    return None
+                if point in seals:
+                    if key != _FULL_KEY:
+                        return None
+                    continue
+                proposed = transform.apply_state(state)
+                if point in members and members[point] != proposed:
+                    return None
+                try:
+                    if self.masks.key(proposed) != transformed_key(key, transform):
+                        return None
+                except WorldForgeError:
+                    return None
+                members[point] = proposed
+            return {point: state for point, state in members.items() if states.get(point) != state}
 
         def repair(
             positions: Collection[Vec3], acceptable: Callable[[Vec3, bytes, BlockState], bool], *,
@@ -760,26 +880,51 @@ class VoxelShapeSolver:
                 old_key = keys.get(pos, _AIR_KEY)
                 if (old_key == _AIR_KEY) != backing or old_key == _FULL_KEY:
                     continue
-                choices = {
-                    key: state for key, state in candidates(pos).items()
-                    if key != _AIR_KEY and (not backing or key == _FULL_KEY)
-                    and (pos not in repaired or key == _FULL_KEY)
-                    and acceptable(pos, key, state)
-                }
-                if not choices:
-                    continue
-                target = targets[pos]
-                selected = target.best(choices, self.masks)
-                key = self.masks.key(selected)
-                error = int(occupancy_xor_counts(target.mask, self.masks.masks[old_key][None, :])[0])
-                ranked.append((key == _FULL_KEY, target.errors[key] - error, tuple(pos), pos, selected, key))
+                choices, plans, losses = {}, {}, {}
+                for key, state in candidates(pos):
+                    if key == _AIR_KEY or key in choices or (backing and key != _FULL_KEY):
+                        continue
+                    updates = orbit(pos, state, key)
+                    if not updates or (key != _FULL_KEY and updates.keys() & repaired):
+                        continue
+                    if not apply(updates, commit=False):
+                        continue
+                    previous = {point: states.get(point) for point in updates}
+                    for point, proposed in updates.items():
+                        states[point], shapes[point] = proposed, shape_cache.get(proposed)
+                    try:
+                        valid = acceptable(pos, key, state)
+                    finally:
+                        for point, old in previous.items():
+                            if old is None:
+                                del states[point], shapes[point]
+                            else:
+                                states[point], shapes[point] = old, shape_cache.get(old)
+                    if not valid:
+                        continue
+                    loss = 0
+                    for point, proposed in updates.items():
+                        before, after = keys.get(point, _AIR_KEY), self.masks.key(proposed)
+                        errors = occupancy_xor_counts(
+                            targets[point].mask, np.stack((self.masks.masks[before], self.masks.masks[after])),
+                        )
+                        loss += int(errors[1]) - int(errors[0])
+                    choices[key], plans[key], losses[key] = state, updates, loss
+                if choices:
+                    minimum = min(losses.values())
+                    selected = targets[pos].best(
+                        {key: state for key, state in choices.items() if losses[key] == minimum}, self.masks,
+                    )
+                    key = self.masks.key(selected)
+                    ranked.append((key == _FULL_KEY, minimum, tuple(pos), plans[key]))
             if not ranked:
                 return False
-            _, _, _, pos, state, key = min(ranked)
-            if not apply(pos, state):
+            _, _, _, updates = min(ranked, key=lambda plan: plan[:3])
+            if not apply(updates, commit=True):
                 return False
-            keys[pos], states[pos], shapes[pos] = key, state, cache.get(state)
-            repaired.add(pos)
+            for pos, state in updates.items():
+                keys[pos], states[pos], shapes[pos] = self.masks.key(state), state, shape_cache.get(state)
+            repaired.update(updates)
             return True
 
         while True:
@@ -843,19 +988,7 @@ class VoxelShapeSolver:
                     was_partial = pos in states
 
                     def closes_gap(point: Vec3, key: bytes, state: BlockState) -> bool:
-                        previous = shapes.get(point)
-                        states[point], shapes[point] = state, cache.get(state)
-                        try:
-                            return (
-                                (not was_partial and point in backing_sites)
-                                or not is_gap()
-                            )
-                        finally:
-                            if previous is None:
-                                del states[point], shapes[point]
-                            else:
-                                shapes[point] = previous
-                                states[point] = read(point)
+                        return (not was_partial and point in backing_sites) or not is_gap()
 
                     if repair(sites, closes_gap) or repair(backing_sites, closes_gap, backing=True):
                         changed = True
@@ -871,7 +1004,7 @@ class VoxelShapeSolver:
             for pos in floating:
                 def contacts(point: Vec3, key: bytes, candidate: BlockState) -> bool:
                     return any(
-                        is_valid_structural_contact(candidate, cache.get(candidate), face, states[other], shapes[other])[0]
+                        is_valid_structural_contact(candidate, shape_cache.get(candidate), face, states[other], shapes[other])[0]
                         for face, step in DIRECTIONS.items() if (other := point + step) in states
                     )
 
@@ -879,7 +1012,7 @@ class VoxelShapeSolver:
                     return contacts(point, key, candidate) and any(
                         point + step in states and point + step != pos for step in DIRECTIONS.values()
                     ) and any(
-                        is_valid_structural_contact(candidate, cache.get(candidate), face, states[pos], shapes[pos])[0]
+                        is_valid_structural_contact(candidate, shape_cache.get(candidate), face, states[pos], shapes[pos])[0]
                         for face, step in DIRECTIONS.items() if point + step == pos
                     )
 
