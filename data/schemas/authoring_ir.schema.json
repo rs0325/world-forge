@@ -788,6 +788,11 @@
           "required": ["path", "profile"],
           "properties": {
             "type": { "const": "curve_sweep" },
+            "frame_mode": {
+              "description": "upright はワールド Y を上とし、鉛直接線の近傍では方位を補間する。up は transport で使う。",
+              "enum": ["transport", "upright"],
+              "default": "transport"
+            },
             "path": { "$ref": "#/$defs/SweepPath" },
             "profile": { "$ref": "#/$defs/LoftProfile" },
             "closed": { "type": "boolean" },
