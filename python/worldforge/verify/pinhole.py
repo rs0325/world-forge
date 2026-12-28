@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.ndimage import generate_binary_structure, label as ndimage_label
 
+from worldforge.blockdata.geometry import rasterize_boxes16
 from worldforge.contracts.types import BlockVisualShape, ViolationItem
 from worldforge.ir.schema import STAGE_INDEX, NormalizedBuilding, NormalizedIR
 from worldforge.model.block import BlockState
@@ -24,7 +24,6 @@ from worldforge.storage.volume import Volume
 from worldforge.verify.clearance import ClearanceInput, _normalize_clearance
 from worldforge.verify.contact import VisualShapeCache, extract_non_air_cells
 
-_EPS = 1e-6
 _STRUCT_6 = generate_binary_structure(3, 1)
 _FULL_WORD = np.uint64(0xFFFFFFFFFFFFFFFF)
 _AXES = (DIRECTIONS["east"], DIRECTIONS["up"], DIRECTIONS["south"])
@@ -56,25 +55,6 @@ def _is_opening_plug(state: BlockState) -> bool:
 def _is_full_cube(shape: BlockVisualShape) -> bool:
     """6面すべてが 256 bit 占有（完全フルブロック）か O(1) 判定する。"""
     return bool(np.all(shape.vis_face16 == _FULL_WORD))
-
-
-def _rasterize_boxes16(
-    grid: np.ndarray,
-    oy: int,
-    oz: int,
-    ox: int,
-    boxes: tuple[tuple[float, float, float, float, float, float], ...],
-) -> None:
-    """0..16 AABB 群を ``(Y, Z, X)`` 順のブール配列のオフセット ``(oy, oz, ox)`` へ展開する。"""
-    for x0, y0, z0, x1, y1, z1 in boxes:
-        ix0 = max(0, min(16, int(math.floor(x0 + _EPS))))
-        ix1 = max(0, min(16, int(math.ceil(x1 - _EPS))))
-        iy0 = max(0, min(16, int(math.floor(y0 + _EPS))))
-        iy1 = max(0, min(16, int(math.ceil(y1 - _EPS))))
-        iz0 = max(0, min(16, int(math.floor(z0 + _EPS))))
-        iz1 = max(0, min(16, int(math.ceil(z1 - _EPS))))
-        if ix1 > ix0 and iy1 > iy0 and iz1 > iz0:
-            grid[oy + iy0 : oy + iy1, oz + iz0 : oz + iz1, ox + ix0 : ox + ix1] = True
 
 
 def _infer_gap_source_id(
@@ -163,7 +143,7 @@ def _verify_partial_block_subvoxel(
                     if _is_opening_plug(state):
                         solid[oy : oy + 16, oz : oz + 16, ox : ox + 16] = True
                     else:
-                        _rasterize_boxes16(solid, oy, oz, ox, shapes[pos].vis_boxes16)
+                        rasterize_boxes16(solid, oy, oz, ox, shapes[pos].vis_boxes16)
                 else:
                     gy, gz, gx = pos.y - origin.y, pos.z - origin.z, pos.x - origin.x
                     if 0 <= gy < sy and 0 <= gz < sz and 0 <= gx < sx:
@@ -239,7 +219,7 @@ def _verify_unbacked_seam_subvoxel(
         if _is_opening_plug(state):
             solid[oy : oy + 16, oz : oz + 16, ox : ox + 16] = True
         else:
-            _rasterize_boxes16(solid, oy, oz, ox, shapes[pos].vis_boxes16)
+            rasterize_boxes16(solid, oy, oz, ox, shapes[pos].vis_boxes16)
 
     p_oy, p_oz, p_ox = (p.y - lo.y) * 16, (p.z - lo.z) * 16, (p.x - lo.x) * 16
     q_oy, q_oz, q_ox = (q_pos.y - lo.y) * 16, (q_pos.z - lo.z) * 16, (q_pos.x - lo.x) * 16

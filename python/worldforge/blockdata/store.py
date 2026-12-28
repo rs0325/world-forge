@@ -19,8 +19,9 @@ import logging
 import os
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -32,6 +33,9 @@ from worldforge.model.errors import (
     WorldForgeError,
 )
 from worldforge.storage._export_utils import DEFAULT_MINECRAFT_VERSION
+
+if TYPE_CHECKING:
+    from worldforge.blockdata.geometry import BlockVisualMaskIndex
 
 logger = logging.getLogger(__name__)
 
@@ -391,16 +395,26 @@ class PooledVisualShapeStore:
     def has_block(self, block_id: str) -> bool:
         return block_id in self._blocks
 
+    @cached_property
+    def mask_index(self) -> BlockVisualMaskIndex:
+        """初回アクセス時に全固有形状のマスクを構築する。"""
+        from worldforge.blockdata.geometry import BlockVisualMaskIndex
+
+        return BlockVisualMaskIndex(self._pool)
+
+    def resolve_shape_id(self, state: BlockState | str) -> int | None:
+        """状態に対応する固有形状 ID を返す。未知の状態は None。"""
+        parsed = BlockState.parse(state) if isinstance(state, str) else state
+        entry = self._blocks.get(parsed.id)
+        return _lookup_shape_id(entry, dict(parsed.properties)) if entry is not None else None
+
     def resolve(self, state: BlockState | str) -> BlockVisualShape | None:
         parsed = BlockState.parse(state) if isinstance(state, str) else state
         key = parsed.to_string()
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        entry = self._blocks.get(parsed.id)
-        if entry is None:
-            return None
-        sid = _lookup_shape_id(entry, dict(parsed.properties))
+        sid = self.resolve_shape_id(parsed)
         if sid is None:
             return None
         vis_face16, vis_boxes16 = self._pool[sid]
