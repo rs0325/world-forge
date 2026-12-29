@@ -65,10 +65,12 @@ _REPAIR_NEIGHBORS = _CONNECTION_OFFSETS | {offset * -1 for offset in _CONNECTION
 _STATE_AXES = {
     "slab": ("type",),
     "stairs": ("facing", "half", "shape"),
-    "trapdoor": ("facing", "half", "open", "powered"),
+    "trapdoor": ("facing", "half", "open"),
     "fence_gate": ("facing", "open"),
 }
 _FAMILY_SHAPES = frozenset({"full", "slab", "stairs", "wall", "trapdoor", "fence", "pane", "fence_gate"})
+_WINDOW_CUTOUT_ROLES = frozenset({"window", "glazing", "shutter", "grille", "lattice", "screen", "louver"})
+_FULL_FACE = (1 << 256) - 1
 _SUBCELLS = np.arange(4096).reshape(16, 16, 16)
 _COARSE = _SUBCELLS[np.ix_((1, 5, 10, 14), (1, 5, 10, 14), (1, 5, 10, 14))].ravel()
 _MEDIUM_AXES = (1, 2, 5, 6, 9, 10, 13, 14)
@@ -91,6 +93,16 @@ _TOP_K = 8
 _MAX_OUTWARD_DISTANCE = 0.5 + 0.125
 
 QualityProfile = Literal["precision", "balanced", "smoothness"]
+
+
+def _trapdoor_backing_face(state: BlockState) -> str:
+    if state.get("open") == "true":
+        return OPPOSITE_FACE[state.get("facing") or "north"]
+    return "up" if state.get("half") == "top" else "down"
+
+
+def _automatic_powered(block_id: str, opened: str) -> str:
+    return opened if block_id == "minecraft:iron_trapdoor" else "false"
 
 
 @dataclass(frozen=True, slots=True)
@@ -747,6 +759,8 @@ class VoxelShapeSolver:
             ]
             for combination in product(*values):
                 props = dict(rec.default_properties) | dict(variant.properties) | dict(zip(axes, combination))
+                if rec.shape in ("trapdoor", "fence_gate"):
+                    props["powered"] = _automatic_powered(variant.id, props["open"])
                 states[BlockState(variant.id, tuple(sorted(props.items())))] = None
         return tuple(states)
 
@@ -762,6 +776,17 @@ class VoxelShapeSolver:
         self, state: BlockState, neighbors: Mapping[str, BlockState],
     ) -> bool:
         return _is_air(state) or self.constraints.allows_candidate(state, self.index, neighbors=neighbors)
+
+    def _has_trapdoor_backing(self, state: BlockState, adjacent: Mapping[str, BlockState]) -> bool:
+        face = _trapdoor_backing_face(state)
+        backing = adjacent.get(face)
+        if backing is None or _is_air(backing):
+            return False
+        record = self.index.get(backing.id)
+        return (
+            record is not None and not record.translucent and not record.has_cutout
+            and self.masks.faces[self.masks.key(backing)][FACE_INDEX[OPPOSITE_FACE[face]]] == _FULL_FACE
+        )
 
     def solve(
         self,
@@ -881,6 +906,31 @@ class VoxelShapeSolver:
             selected = cell_role(pos)
             return material_pool(selected) if selected is not None else pool
 
+        def candidate_id(entry: BlockState | str) -> str:
+            state = BlockState.parse(entry) if isinstance(entry, str) else entry
+            return self.constraints.copper_variant(state, self.index).id
+
+        explicit_ids = frozenset(map(candidate_id, (block, *palette)))
+        role_explicit_ids = {name: frozenset({candidate_id(entry)}) for name, entry in (role_blocks or {}).items()}
+
+        def explicit_ids_at(pos: Vec3) -> frozenset[str]:
+            if carve_only:
+                return frozenset()
+            return role_explicit_ids.get(cell_role(pos), explicit_ids)
+
+        @cache
+        def cutout_trapdoor(block_id: str) -> bool:
+            record = self.index.get(block_id)
+            return record is not None and record.shape == "trapdoor" and record.has_cutout
+
+        def requires_backing(pos: Vec3, state: BlockState) -> bool:
+            if not cutout_trapdoor(state.id) or state == original[pos]:
+                return False
+            return cell_role(pos) not in _WINDOW_CUTOUT_ROLES and state.id not in explicit_ids_at(pos)
+
+        def backing_allows(pos: Vec3, state: BlockState, adjacent: Mapping[str, BlockState]) -> bool:
+            return not requires_backing(pos, state) or self._has_trapdoor_backing(state, adjacent)
+
         cross_axes = [axes for name, axes in (("rot90_x", (0, 1)), ("rot90_z", (2, 0)))
                       if name in field.symmetry_transforms]
         rotation_penalty = None
@@ -995,6 +1045,8 @@ class VoxelShapeSolver:
                     state = original[pos]
                 if state == states[pos] or not preserves_neighbors(pos, state):
                     continue
+                if requires_backing(pos, state) and not self._has_trapdoor_backing(state, neighbors_at(pos)):
+                    continue
                 states[pos] = state
                 if fixed_corner(state):
                     locks.add(pos)
@@ -1028,8 +1080,17 @@ class VoxelShapeSolver:
 
         def bases_with_original(pos: Vec3, bases: Sequence[BlockState]) -> Sequence[BlockState]:
             previous = original[pos]
-            if carve_only or role is None or previous in pool_at(pos):
+            if carve_only or role is None:
                 return (previous, *bases)
+            pool_here = pool_at(pos)
+            if previous in pool_here:
+                return (previous, *bases)
+            if (opened := previous.get("open")) is not None and previous.get("powered") is not None:
+                record = self.index.get(previous.id)
+                if record is not None and record.shape in ("trapdoor", "fence_gate"):
+                    powered = _automatic_powered(previous.id, opened)
+                    if previous.with_property("powered", powered) in pool_here:
+                        return (previous, *bases)
             return bases
 
         def best_state(pos: Vec3, bases: Sequence[BlockState]) -> BlockState:
@@ -1040,6 +1101,8 @@ class VoxelShapeSolver:
             candidates = {_AIR_KEY: AIR} if preserves_neighbors(pos, AIR) else {}
             for base in bases_with_original(pos, bases):
                 resolved = self._connected(pos, base, read, locks)
+                if not backing_allows(pos, resolved, adjacent):
+                    continue
                 if not self._allows(resolved, adjacent):
                     record_rejection(pos, resolved, adjacent)
                     continue
@@ -1090,7 +1153,9 @@ class VoxelShapeSolver:
                         continue
                     resolved = self._connected(pos, state, read, locks)
                     adjacent = neighbors_at(pos)
-                    if not self._allows(resolved, adjacent):
+                    if not backing_allows(pos, resolved, adjacent):
+                        resolved = AIR
+                    elif not self._allows(resolved, adjacent):
                         record_rejection(pos, resolved, adjacent)
                         resolved = AIR
                     if resolved != state:
@@ -1158,11 +1223,11 @@ class VoxelShapeSolver:
                 affected = {pos + offset for pos in updates for offset in _REPAIR_NEIGHBORS}
                 for pos in affected & states.keys():
                     state = proposed(pos)
-                    if not _is_air(state) and (
-                        not self._allows(state, neighbors_at(pos, proposed))
-                        or self._connected(pos, state, proposed, proposed_locks) != state
-                    ):
-                        return False
+                    if not _is_air(state):
+                        adjacent = neighbors_at(pos, proposed)
+                        if (not backing_allows(pos, state, adjacent) or not self._allows(state, adjacent)
+                                or self._connected(pos, state, proposed, proposed_locks) != state):
+                            return False
                 if commit:
                     states.update(updates)
                     locks.difference_update(updates)
@@ -1302,9 +1367,13 @@ class VoxelShapeSolver:
                     other = pos + offset
                     if other == pos or other not in states or _is_air(state := states[other]):
                         continue
-                    if (offset in _STEPS and self.constraints.respect_physics
-                            and not self._allows(state, neighbors_at(other, proposed))):
-                        return False
+                    if offset in _STEPS:
+                        backing_required = requires_backing(other, state)
+                        if backing_required or self.constraints.respect_physics:
+                            adjacent = neighbors_at(other, proposed)
+                            if ((backing_required and not self._has_trapdoor_backing(state, adjacent))
+                                    or (self.constraints.respect_physics and not self._allows(state, adjacent))):
+                                return False
                     if (offset in _CONNECTION_OFFSETS and _auto_kind(state) in _CONNECTION_KINDS
                             and self._connected(other, state, proposed, candidate_locks) != state):
                         return False
@@ -1340,7 +1409,8 @@ class VoxelShapeSolver:
                 for base in bases_with_original(pos, (AIR, *pool_at(pos))):
                     state = self._connected(pos, base, read, locks)
                     if (pos in host_cells and _is_air(state)) or (
-                        check_placement and not self._allows(state, adjacent)
+                        check_placement and (not backing_allows(pos, state, adjacent)
+                                             or not self._allows(state, adjacent))
                     ):
                         continue
                     try:
@@ -1683,13 +1753,21 @@ class VoxelShapeSolver:
                 def placements_at(pos: Vec3) -> frozenset[BlockState]:
                     return frozenset(placement_key(state) for state in bases_with_original(pos, pool_at(pos)))
 
+                @cache
+                def has_cutout_trapdoor(bases: tuple[BlockState, ...], excluded_ids: frozenset[str]) -> bool:
+                    return any(cutout_trapdoor(state.id) and state.id not in excluded_ids for state in bases)
+
                 neighbor_sensitive = (self.constraints.respect_physics or self.constraints.normal_placement_only
-                                      or self.constraints.survival_state_only)
+                                      or self.constraints.survival_state_only
+                                      or any(has_cutout_trapdoor(pool_at(pos), explicit_ids_at(pos)) for pos in states))
 
                 @lru_cache(maxsize=8192)
-                def allowed_with_neighbors(state: BlockState, adjacent: tuple[BlockState | None, ...]) -> bool:
-                    return self._allows(state, {face: other for face, other in zip(_FACES, adjacent)
-                                                if other is not None})
+                def allowed_with_neighbors(
+                    state: BlockState, adjacent: tuple[BlockState | None, ...], requires_backing: bool,
+                ) -> bool:
+                    blocks = {face: other for face, other in zip(_FACES, adjacent) if other is not None}
+                    return ((not requires_backing or self._has_trapdoor_backing(state, blocks))
+                            and self._allows(state, blocks))
 
                 def hard_allows(
                     updates: Mapping[Vec3, BlockState], proposed: Callable[[Vec3], BlockState | None],
@@ -1708,6 +1786,7 @@ class VoxelShapeSolver:
                     return (
                         all(_is_air(state := proposed(pos)) or allowed_with_neighbors(
                             state, tuple(map(proposed, neighbors(pos))) if neighbor_sensitive else (),
+                            requires_backing(pos, state),
                         ) for pos in affected)
                         and all(preserves_neighbors(pos, state, proposed, proposed_locks)
                                 for pos, state in updates.items())
