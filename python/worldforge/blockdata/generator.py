@@ -395,6 +395,9 @@ def validate_blockdata_v3(data: Mapping[str, Any]) -> None:
                 alpha = face_data.get("alpha")
                 if not isinstance(alpha, (int, float)) or not (0.0 <= float(alpha) <= 1.0):
                     raise WorldForgeError(f"{block_id}.{face_name}: alpha は 0..1 の数値が必要です")
+                cutout = face_data.get("cutout", 0.0)
+                if type(cutout) not in (int, float) or not (0.0 <= cutout <= 1.0):
+                    raise WorldForgeError(f"{block_id}.{face_name}: cutout は 0..1 の数値が必要です")
 
         oxidation = entry.get("oxidation")
         if oxidation is not None:

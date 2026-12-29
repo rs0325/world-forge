@@ -93,6 +93,12 @@
           "minimum": 0,
           "maximum": 1
         },
+        "cutout": {
+          "description": "既定状態の面における完全透明画素率。省略時は 0。",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
         "translucent": {
           "type": "boolean"
         },

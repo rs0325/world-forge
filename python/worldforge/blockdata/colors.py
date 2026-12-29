@@ -13,7 +13,7 @@ import struct
 import zipfile
 import zlib
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -195,19 +195,21 @@ def _matches(when: Mapping[str, Any], defaults: Mapping[str, str]) -> bool:
     return all(defaults.get(key) in str(value).split("|") for key, value in when.items())
 
 
-def _state_models(state: Mapping[str, Any], defaults: Mapping[str, str]) -> list[dict[str, Any]]:
+def _state_models(
+    state: Mapping[str, Any], defaults: Mapping[str, str], *, first_choice: bool = False
+) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     for key, value in state.get("variants", {}).items():
         requirements = dict(part.split("=", 1) for part in key.split(",") if part)
         if _matches(requirements, defaults):
             choices = value if isinstance(value, list) else [value]
-            selected.extend(choices)
+            selected.extend(choices[:1] if first_choice else choices)
     if selected:
         return selected
     for part in state.get("multipart", []):
         if _matches(part.get("when", {}), defaults):
             choices = part["apply"] if isinstance(part["apply"], list) else [part["apply"]]
-            selected.extend(choices)
+            selected.extend(choices[:1] if first_choice else choices)
     return selected
 
 
@@ -447,15 +449,62 @@ def _decode_png_rgba_01(raw_bytes: bytes) -> np.ndarray:
         return _decode_png_rgba_01_pure(raw_bytes)
 
 
+def _default_face_uv(
+    direction: str, start: Sequence[float], end: Sequence[float]
+) -> tuple[float, float, float, float]:
+    x0, y0, z0 = start
+    x1, y1, z1 = end
+    return {
+        "down": (x0, 16 - z1, x1, 16 - z0),
+        "up": (x0, z0, x1, z1),
+        "north": (16 - x1, 16 - y1, 16 - x0, 16 - y0),
+        "south": (x0, 16 - y1, x1, 16 - y0),
+        "west": (z0, 16 - y1, z1, 16 - y0),
+        "east": (16 - z1, 16 - y1, 16 - z0, 16 - y0),
+    }[direction]
+
+
+def _crop_face_alpha(
+    alpha: np.ndarray, uv: Sequence[float], rotation: int
+) -> np.ndarray:
+    height, width = alpha.shape
+    u0, v0, u1, v1 = uv
+    left, right = sorted((u0 * width / 16, u1 * width / 16))
+    top, bottom = sorted((v0 * height / 16, v1 * height / 16))
+    if left == right or top == bottom:
+        return alpha[:0, :0]
+    crop = alpha[
+        max(0, math.floor(top)):min(height, math.ceil(bottom)),
+        max(0, math.floor(left)):min(width, math.ceil(right)),
+    ]
+    crop = crop[::(-1 if v0 > v1 else 1), ::(-1 if u0 > u1 else 1)]
+    return np.rot90(crop, -(rotation // 90))
+
+
+def _composite_alpha(layers: Sequence[np.ndarray]) -> np.ndarray:
+    if len(layers) == 1:
+        return layers[0]
+    height = max(layer.shape[0] for layer in layers)
+    width = max(layer.shape[1] for layer in layers)
+    alpha = np.zeros((height, width))
+    for layer in layers:
+        rows = (np.arange(height) * layer.shape[0] // height)[:, None]
+        cols = np.arange(width) * layer.shape[1] // width
+        top = layer[rows, cols]
+        alpha = top + alpha * (1.0 - top)
+    return alpha
+
+
 def _iter_block_face_textures(
     archive: zipfile.ZipFile,
     names: set[str],
     state: Mapping[str, Any],
     defaults: Mapping[str, str],
     model_cache: dict[str, dict[str, Any]],
-) -> list[tuple[str, str, bool]]:
-    """既定状態の継承済みモデルから ``(world_face_name, texture_png_path, tinted)`` の一覧を返す。"""
-    entries: list[tuple[str, str, bool]] = []
+) -> Iterator[tuple[str, str, bool, str, Mapping[str, Any], Mapping[str, Any], bool]]:
+    """既定状態の継承済みモデルから面・テクスチャ・要素を列挙する。"""
+    # 重み付きモデルの候補は、カットアウト計算では先頭だけを採用する。
+    selected = {id(part) for part in _state_models(state, defaults, first_choice=True)}
     for part in _state_models(state, defaults):
         model = _load_model_inherited(archive, part["model"], model_cache)
         textures = {
@@ -484,8 +533,7 @@ def _iter_block_face_textures(
                 )
                 face_name = _NORMAL_TO_FACE[world_normal]
                 tinted = face_data.get("tintindex", -1) >= 0
-                entries.append((face_name, texture_name, tinted))
-    return entries
+                yield face_name, texture_name, tinted, direction, element, face_data, id(part) in selected
 
 
 def _extract_from_client_jar(
@@ -508,16 +556,17 @@ def _extract_from_client_jar(
     with zipfile.ZipFile(client_jar) as archive:
         names = set(archive.namelist())
         model_cache: dict[str, dict[str, Any]] = {}
-        # tex_path -> (oklab_px, alpha_px, feature_2d, vis_count)
+        # tex_path -> (oklab_px, alpha_px, feature_2d, vis_count, alpha_2d)
         tex_cache: dict[
-            str, tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int]
+            str, tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int, np.ndarray]
         ] = {}
 
         def _load_texture(
             tex_path: str,
-        ) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int]:
+        ) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None, int, np.ndarray]:
             if tex_path not in tex_cache:
-                rgba_2d = _slice_first_animation_frame(_decode_png_rgba_01(archive.read(tex_path)))
+                rgba = _decode_png_rgba_01(archive.read(tex_path))
+                rgba_2d = _slice_first_animation_frame(rgba)
                 alpha = rgba_2d[:, :, 3]
                 vis = alpha > (1.0 / 255.0)
                 vis_count = int(np.count_nonzero(vis))
@@ -532,7 +581,8 @@ def _extract_from_client_jar(
                     if include_features
                     else None
                 )
-                tex_cache[tex_path] = (oklab_px, alpha_px, feat, vis_count)
+                sprite = rgba_2d if f"{tex_path}.mcmeta" in names else rgba
+                tex_cache[tex_path] = (oklab_px, alpha_px, feat, vis_count, sprite[:, :, 3].copy())
             return tex_cache[tex_path]
 
         state_names = sorted(
@@ -550,11 +600,23 @@ def _extract_from_client_jar(
             by_face_alphas: dict[str, list[np.ndarray]] = defaultdict(list)
             by_face_tinted: dict[str, bool] = defaultdict(bool)
             by_face_features: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+            by_quad: dict[
+                tuple[str, tuple[float, ...], tuple[float, ...]], list[np.ndarray]
+            ] = defaultdict(list)
 
-            for face_name, texture_name, tinted in _iter_block_face_textures(
+            textures = _iter_block_face_textures(
                 archive, names, state, info.get("default", {}), model_cache
-            ):
-                oklab_px, alpha_px, feat, vis_count = _load_texture(texture_name)
+            )
+            for face_name, texture_name, tinted, direction, element, face_data, selected in textures:
+                oklab_px, alpha_px, feat, vis_count, alpha = _load_texture(texture_name)
+                if include_faces and selected:
+                    start, end = tuple(element["from"]), tuple(element["to"])
+                    uv = face_data.get("uv")
+                    if uv is None:
+                        uv = _default_face_uv(direction, start, end)
+                    crop = _crop_face_alpha(alpha, uv, face_data.get("rotation", 0))
+                    if crop.size:
+                        by_quad[face_name, start, end].append(crop)
                 if include_faces and len(oklab_px) > 0:
                     by_face_pixels[face_name].append(oklab_px)
                     by_face_alphas[face_name].append(alpha_px)
@@ -564,6 +626,13 @@ def _extract_from_client_jar(
                     by_face_features[face_name].append((vis_count, feat))
 
             if include_faces and by_face_pixels:
+                transparent_by_face: dict[str, int] = defaultdict(int)
+                pixels_by_face: dict[str, int] = defaultdict(int)
+                for (face_name, _, _), layers in by_quad.items():
+                    alpha = _composite_alpha(layers)
+                    transparent_by_face[face_name] += int(np.count_nonzero(alpha <= 1.0 / 255.0))
+                    pixels_by_face[face_name] += alpha.size
+
                 faces_out: dict[str, Any] = {}
                 for face_name in FACE_ORDER:
                     if face_name not in by_face_pixels:
@@ -588,6 +657,10 @@ def _extract_from_client_jar(
                         "translucent": translucent,
                         "tinted": bool(by_face_tinted[face_name]),
                     }
+                    if pixels_by_face[face_name]:
+                        cutout = round(transparent_by_face[face_name] / pixels_by_face[face_name], 4)
+                        if cutout > 0.0:
+                            faces_out[face_name]["cutout"] = cutout
                 faces_by_block[block_id] = faces_out
 
             if include_features and by_face_features:

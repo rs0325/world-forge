@@ -305,7 +305,7 @@ def _vec_to_direction(vec: Vec3) -> str:
 def _is_wood_block(block_id: str) -> bool:
     wood_tokens = (
         "oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
-        "mangrove", "cherry", "bamboo", "crimson", "warped", "pale_oak",
+        "mangrove", "cherry", "bamboo", "crimson", "warped", "pale_oak", "poplar",
         "_planks", "_log", "_wood", "_fence",
     )
     return any(tok in block_id for tok in wood_tokens)

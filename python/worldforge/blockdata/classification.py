@@ -333,6 +333,7 @@ def classify_blocks(
                         f"{namespace}:{candidate}"
                         for candidate in _full_candidates(base)
                         if f"{namespace}:{candidate}" in blocks
+                        and _shape_and_base(candidate)[0] == "full"
                     ),
                     None,
                 )
@@ -916,20 +917,6 @@ def _material(path: str, tags: set[str]) -> str:
     if path.startswith("potted_"):
         return "plant"
 
-    wood_species = (
-        "oak",
-        "spruce",
-        "birch",
-        "jungle",
-        "acacia",
-        "dark_oak",
-        "mangrove",
-        "cherry",
-        "pale_oak",
-        "crimson",
-        "warped",
-        "bamboo",
-    )
     wood_parts = (
         "_planks",
         "_log",
@@ -947,7 +934,7 @@ def _material(path: str, tags: set[str]) -> str:
         "_hanging_sign",
         "_fence_gate",
     )
-    if path.startswith(tuple(f"{species}_" for species in wood_species)) and any(
+    if path.startswith(tuple(f"{species}_" for species in _WOOD_SUB_SPECIES)) and any(
         part in path for part in wood_parts
     ):
         return "wood"

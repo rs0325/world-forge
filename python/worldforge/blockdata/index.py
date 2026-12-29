@@ -258,6 +258,12 @@ class BlockRecordV3:
     )
     survival_meta: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
     dynamic_degradation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    face_cutout: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+
+    @property
+    def has_cutout(self) -> bool:
+        """既定状態に完全透明画素を含む面があるかを返す。"""
+        return any(v > 0.0 for v in self.face_cutout.values())
 
 
 _FUNCTIONAL_BLOCKS = frozenset({
@@ -770,7 +776,13 @@ class BlockIndex:
 
         for block_id, raw in blocks.items():
             placement = raw if "survivalMeta" in raw else placement_metadata(block_id, blocks)
-            oklab_map, alpha_map, translucent = _resolve_face_oklab(raw.get("faces"))
+            faces = raw.get("faces")
+            oklab_map, alpha_map, translucent = _resolve_face_oklab(faces)
+            cutout_map = {
+                face: float(entry["cutout"])
+                for face, entry in faces.items()
+                if isinstance(entry, Mapping) and "cutout" in entry
+            } if isinstance(faces, Mapping) else {}
             pf = raw.get("physicsFlags", {})
             sr = raw.get("survivalRule", {})
             tags = tuple(str(t) for t in raw.get("contextTags", ()))
@@ -902,6 +914,7 @@ class BlockIndex:
                     context_tags=tags,
                     face_oklab=MappingProxyType(oklab_map),
                     face_alpha=MappingProxyType(alpha_map),
+                    face_cutout=MappingProxyType(cutout_map),
                     translucent=translucent,
                     oxidation_waxed_chain=ox_chain,  # type: ignore[arg-type]
                     family_variants=MappingProxyType(dict(variants)),
