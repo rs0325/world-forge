@@ -13,7 +13,7 @@
     "physicalShapes": "physical_shapes.json.gz"
   },
   "fileSizes": {
-    "blockdata_v3.json.gz": 350323,
+    "blockdata_v3.json.gz": 352766,
     "visual_shapes.json.gz": 48908,
     "physical_shapes.json.gz": 55856
   }
