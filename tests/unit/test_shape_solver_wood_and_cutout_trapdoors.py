@@ -3,8 +3,8 @@
 import pytest
 
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import BoxField, CurveSweepField, SphereShellField, UnionField
-from worldforge.ir.shape_solver import VoxelShapeSolver, _trapdoor_backing_face
+from worldforge.ir.geometry_field import BoxField, CurveSweepField, SphereShellField, UnionField, sample_cell_occupancy_mask
+from worldforge.ir.shape_solver import SolverRules, VoxelShapeSolver, _invariant_axes, _trapdoor_backing_face
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
@@ -176,19 +176,31 @@ def test_uncut_trapdoors_remain_available_on_curved_walls(wood):
     assert trapdoors
 
 
-def test_bamboo_wall_uses_stairs_slabs_and_backed_trapdoors():
+def test_bamboo_wall_preserves_vertical_axes_and_allows_slabs_at_the_top():
     volume = BlockVolume()
     solver = VoxelShapeSolver()
-    result = solver.solve(_thin_wall(), volume, "bamboo_planks", source_id=_SOURCE)
+    field = _thin_wall()
+    result = solver.solve(field, volume, "bamboo_planks", source_id=_SOURCE)
     cells = dict(volume)
-    assert {"minecraft:bamboo_stairs", "minecraft:bamboo_slab", "minecraft:bamboo_trapdoor"} <= {
-        state.id for state in cells.values()
-    }
+    assert any(pos.y == 2 and state.id == "minecraft:bamboo_slab" and state.get("type") == "bottom"
+               for pos, state in cells.items())
     assert result.neighborhood_energy_delta <= 0
     for pos, state in cells.items():
+        axes = _invariant_axes(sample_cell_occupancy_mask(field, pos)[0])
+        assert solver.masks.invariant_axes(solver.masks.key(state)) & axes == axes
         if state.id == "minecraft:bamboo_trapdoor":
             face = _trapdoor_backing_face(state)
-            assert solver._has_trapdoor_backing(state, {face: cells[pos + DIRECTIONS[face]]})
+            assert solver._has_trapdoor_backing(state, {face: cells.get(pos + DIRECTIONS[face])})
+
+
+def test_only_backing_rule_can_be_disabled_for_an_unbacked_bamboo_trapdoor():
+    solver = VoxelShapeSolver(rules=SolverRules(require_cutout_trapdoor_backing=False))
+    without_backing, defaults = BlockVolume(), BlockVolume()
+    solver.solve(_OPEN, without_backing, "bamboo_planks", source_id=_SOURCE)
+    solver.solve(_OPEN, defaults, "bamboo_planks", source_id=_SOURCE, rules=SolverRules())
+    assert without_backing.get(_ORIGIN).id == "minecraft:bamboo_trapdoor"
+    assert without_backing.get(_ORIGIN).get("open") == "true"
+    assert defaults.get(_ORIGIN).id != "minecraft:bamboo_trapdoor"
 
 
 def test_carve_cannot_create_unbacked_trapdoor_after_removing_base():

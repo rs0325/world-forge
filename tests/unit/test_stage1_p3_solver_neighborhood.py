@@ -72,19 +72,25 @@ def _pair_comparison(monkeypatch, field, **kwargs):
 
 
 def test_thin_curve_connects_two_walls_together(monkeypatch):
+    # 旧ルールで、初期配置の階段をペア更新で接続済みの塀に置き換える経路を検証する。
     before, after = _pair_comparison(
         monkeypatch, _ThinCurve(), profile="smoothness", palette=("stone_brick_wall",),
+        rules=solver.SolverRules(preserve_invariant_axes=False, prefer_solid_thin_wall=False),
     )
     assert all(not state.id.endswith("_wall") for _, state in before)
     assert after.get(_ORIGIN).id.endswith("_wall") and after.get(_ORIGIN).get("east") == "low"
     assert after.get(_EAST).id.endswith("_wall") and after.get(_EAST).get("west") == "low"
+    default, _ = _solve(_ThinCurve(), profile="smoothness", palette=("stone_brick_wall",))
+    assert dict(default) == dict(after)
 
 
 def test_normal_placement_resolves_corner_from_a_pair(monkeypatch):
-    before, after = _pair_comparison(monkeypatch, _Corner())
+    before, after = _pair_comparison(monkeypatch, _Corner(), palette=("stone_brick_stairs",))
     assert all(not state.id.endswith("_stairs") for _, state in before)
     assert after.get(_ORIGIN).get("shape") == "straight"
     assert after.get(_EAST).get("shape") == "inner_right"
+    default, _ = _solve(_Corner())
+    assert default.get(_EAST).get("shape") != "inner_right"
 
 
 def test_vertical_stair_pair_is_replaced_by_continuous_full_masks(monkeypatch):

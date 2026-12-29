@@ -28,6 +28,11 @@ class _DiagonalWall(GeometryField):
         return points[:, 0] + 0.414 * points[:, 2] - 1.12
 
 
+class _SlopedWall(_DiagonalWall):
+    def eval_signed(self, points):
+        return super().eval_signed(points) + 0.31 * points[:, 1]
+
+
 class _DomeRim(GeometryField):
     bounds = AABB(Vec3(-5, 0, -5), Vec3(5, 4, 5))
     lipschitz_bound = 1
@@ -71,12 +76,20 @@ def _slab_excess(field, volume, masks):
     return excess
 
 
-def test_vertical_wall_profiles_reduce_folded_faces_and_obey_iou_budget(xor_reference):
+@pytest.mark.parametrize("profile", ("precision", "balanced", "smoothness"))
+def test_vertical_wall_preserves_axes_in_every_profile(profile):
     field = _DiagonalWall()
+    volume, masks = _solve(field, profile)
+    old, _ = _solve(field, profile, rules=solver.SolverRules(False, False))
+    assert _horizontal_areas(volume, masks) == (0, 0)
+    assert _horizontal_areas(old, masks)[1] > 0
+
+
+def test_sloped_wall_profiles_obey_iou_budget(xor_reference):
+    field = _SlopedWall()
     reference, masks = _solve(field, xor_reference)
-    folded, horizontal = _horizontal_areas(reference, masks)
     reference_iou = evaluate_shape_fidelity(field, reference).volumetric_iou
-    measured = []
+    exposed = {}
     for profile, budget in (("precision", 0.005), ("balanced", 0.020), ("smoothness", 0.050)):
         volume, masks = _solve(field, profile)
         repeat, _ = _solve(field, quality_profile=profile)
@@ -84,11 +97,9 @@ def test_vertical_wall_profiles_reduce_folded_faces_and_obey_iou_budget(xor_refe
         areas = _horizontal_areas(volume, masks)
         assert dict(volume) == dict(repeat)
         assert report.volumetric_iou >= reference_iou - budget
-        assert areas[0] < folded
-        measured.append(areas[1])
+        exposed[profile] = areas[1]
         print(profile, report.volumetric_iou, areas, report.block_efficiency)
-    print("XOR", reference_iou, (folded, horizontal))
-    assert measured[2] < measured[1] < measured[0] < horizontal
+    assert exposed["smoothness"] < exposed["precision"]
 
 
 def test_dome_rim_removes_horizontal_slab_protrusion(xor_reference):
@@ -158,8 +169,13 @@ def test_candidate_table_keeps_virtual_wall_and_identical_material_masks():
         candidates[BlockState.parse(f"test:shape_{i}")] = key
     duplicate = BlockState.parse("test:other_material")
     candidates[duplicate] = candidates[BlockState.parse("test:shape_0")]
-    default = solver._top_candidates(candidates, target, masks, solver.AIR, solver.AIR, {})
-    selected = solver._top_candidates(candidates, target, masks, solver.AIR, solver.AIR, {actual: connected})
+    def actual_allows(state, key):
+        return key != old
+
+    default = solver._top_candidates(candidates, target, masks, solver.AIR, solver.AIR, {}, actual_allows)
+    selected = solver._top_candidates(
+        candidates, target, masks, solver.AIR, solver.AIR, {actual: connected}, actual_allows,
+    )
     assert actual not in default
     assert set(selected) - set(default) == {actual}
     assert {duplicate, BlockState.parse("test:shape_0")} <= set(selected)
