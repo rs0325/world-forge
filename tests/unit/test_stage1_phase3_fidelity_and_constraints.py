@@ -11,7 +11,7 @@ import pytest
 from scipy.ndimage import binary_erosion, find_objects, label
 
 from test_stage1_p3_geometry_isotropy_and_fields import _diagnose
-from test_stage1_p3_solver_multi_objective import _DiagonalWall, _horizontal_areas
+from test_stage1_p3_solver_multi_objective import _DiagonalWall, _SlopedWall, _horizontal_areas
 from test_stage1_solver_parity_and_upgrade import _generate
 from worldforge.blockdata.geometry import rasterize_boxes16, visual_shape_for_state
 from worldforge.ir.auto_state import AutoStateLinker
@@ -20,7 +20,7 @@ from worldforge.ir.geometry_field import (
     BoxField, CurveSweepField, DeformField, LoftField, SphereShellField, TransformField,
 )
 from worldforge.ir.primitives import _revolved_surface_field, generate_revolved_shell
-from worldforge.ir.shape_solver import VoxelShapeSolver
+from worldforge.ir.shape_solver import SolverRules, VoxelShapeSolver
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import Vec3
@@ -170,25 +170,33 @@ def solve_shape(field, **options):
     return volume, engine.masks
 
 
-def test_profiles_reproduce_state_and_trade_accuracy_for_horizontal_smoothness():
+@pytest.mark.parametrize("profile", PROFILES)
+def test_vertical_wall_has_no_interior_horizontal_exposure(profile):
     field = _DiagonalWall()
-    ious, exposed = [], []
+    volume, masks = solve_shape(field, quality_profile=profile)
+    assert_supported(volume)
+    assert _horizontal_areas(volume, masks) == (0, 0)
+    points = surface_points(*raster(volume))
+    wall = points[(points[:, 1] > 1) & (points[:, 1] < 5) & (points[:, 2] > 1) & (points[:, 2] < 7)]
+    distances = field.eval_signed(wall) / sqrt(1 + 0.414**2)
+    side = distances[distances > -1]
+    assert np.sqrt(np.mean(side**2)) < 0.6
+
+
+def test_profiles_reproduce_state_and_trade_accuracy_on_sloped_wall():
+    field = _SlopedWall()
+    measurements = {}
     for profile in PROFILES:
         volume, masks = solve_shape(field, quality_profile=profile)
         repeat, _ = solve_shape(field, quality_profile=profile)
         assert list(volume) == list(repeat)
         assert_supported(volume)
-        ious.append(evaluate_shape_fidelity(field, volume).volumetric_iou)
+        iou = evaluate_shape_fidelity(field, volume).volumetric_iou
         folded, horizontal = _horizontal_areas(volume, masks)
         assert 0 <= folded <= horizontal / 2
-        exposed.append(horizontal)
-        points = surface_points(*raster(volume))
-        wall = points[(points[:, 1] > 1) & (points[:, 1] < 5) & (points[:, 2] > 1) & (points[:, 2] < 7)]
-        distances = field.eval_signed(wall) / sqrt(1 + 0.414**2)
-        side = distances[distances > -1]
-        assert np.sqrt(np.mean(side**2)) < 0.6
-    assert exposed[0] > exposed[1] > exposed[2]
-    assert len(set(ious)) == 3
+        measurements[profile] = iou, horizontal
+    assert measurements["smoothness"][1] < measurements["precision"][1]
+    ious = [iou for iou, _ in measurements.values()]
     assert max(ious) - min(ious) < 0.05
 
 
@@ -203,10 +211,17 @@ def test_rotated_vertical_faces_limit_plane_error_and_folded_steps(tower):
                              role="wall", require_placement=True)
     assert_supported(volume)
     measured = rotated_face_metrics(field, volume, tower=tower)
-    assert measured["plane_rms"] < (0.28 if tower else 0.27)
-    assert measured["vertical_step_area"] <= (7 if tower else 1)
-    assert measured["opposing_horizontal_area"] <= (3.5 if tower else 0.5)
-    assert measured["inverted_stair_count"] <= (12 if tower else 8)
+    assert measured["plane_rms"] < 0.35
+    assert measured["vertical_step_area"] == measured["opposing_horizontal_area"] == 0
+    assert measured["inverted_stair_count"] == 0
+
+    legacy = BlockVolume()
+    VoxelShapeSolver(rules=SolverRules(False, False)).solve(
+        field, legacy, "stone_bricks", source_id="shape", role="wall", require_placement=True,
+    )
+    reference = rotated_face_metrics(field, legacy, tower=tower)
+    assert reference["plane_rms"] < (0.28 if tower else 0.27)
+    assert measured["plane_rms"] - reference["plane_rms"] < 0.07
 
 
 @pytest.mark.parametrize("api", (False, True), ids=("analytic", "revolved"))
