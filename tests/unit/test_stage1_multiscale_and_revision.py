@@ -8,11 +8,11 @@ from math import ceil, floor, sqrt
 import numpy as np
 import pytest
 
-from worldforge.blockdata.geometry import unpack_occupancy16
-from test_shape_solver_airtight_and_constraints import _verify_air
+from test_shape_solver_airtight_and_constraints import _dome_stair_counts, _verify_air
 from worldforge.blockdata.index import (
     BlockSelectionQuery, HardConstraints, SoftConstraints, SoftWeights, default_block_index, load_full_block_index,
 )
+from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.constraints import PlacementConstraints, load_placement_constraints
 from worldforge.ir.geometry_field import (
     BoxField, CurveSweepField, CylinderField, GeometryField, LoftField, SphereShellField,
@@ -85,7 +85,8 @@ def solve(field, block=FULL, *, volume=None, constraints=PlacementConstraints(),
 
 def wall(length, angle):
     field = BoxField((-length / 2, 0, -1), (length / 2, 4, 1))
-    return solve(TransformField(field, yaw=angle, translation=(0.5, 0, 0.5)))
+    translation = (0.5, 0.0, 0.5) if angle else (0.0, 0.0, 0.0)
+    return solve(TransformField(field, yaw=angle, translation=translation))
 
 
 def tower(width):
@@ -96,9 +97,7 @@ def tower(width):
 
 def cylinder(radius, hollow):
     height = 2 * radius
-    # 半径2の中空だけは、1ブロックの穴を面接触する8ブロックで囲むためセル中央に合わせる。
-    center = 0.5 if radius == 2 and hollow else 0.0
-    field = CylinderField((center, height / 2, center), radius, height, inner_radius=radius - 1.5 if hollow else 0)
+    field = CylinderField((0.0, height / 2, 0.0), radius, height, inner_radius=radius - 1.5 if hollow else 0)
     return solve(field)
 
 
@@ -127,7 +126,11 @@ def assert_full_body(layers):
 def test_long_wall(length, angle):
     volume = wall(length, angle)
     layers = footprints(volume, 4)
-    assert len(layers[0]) >= length
+    if angle == 0:
+        expected = set(product(range(-length // 2, length // 2), (-1, 0)))
+        assert all(layer.keys() == expected for layer in layers)
+    else:
+        assert len(layers[0]) >= length
     assert_full_body(layers)
     assert_legal(volume)
 
@@ -147,8 +150,8 @@ def test_cylinder(radius, hollow):
     layers = footprints(volume, 2 * radius)
     assert_full_body(layers)
     section = layers[0].keys()
-    if radius == 2 and hollow:
-        assert section == set(product(range(-1, 2), repeat=2)) - {(0, 0)}
+    if radius == 2:
+        assert section == set(product(range(-2, 2), repeat=2)) - set(product((-2, 1), repeat=2))
     else:
         low, high = -radius, radius - 1
         corners = set(product((low, high), repeat=2))
@@ -232,26 +235,13 @@ def dome(radius, center_y):
 
 
 def dome_stair_counts(field, volume):
-    states = occupied(volume)
-    checked = unwanted = 0
-    for pos, state in states.items():
-        upper = states.get(pos + UP)
-        if upper is None or not (upper.id.endswith("_stairs") and upper.get("half") == "bottom"):
-            continue
-        lower_face = unpack_occupancy16(sample_cell_occupancy_mask(field, pos)[0])[-1]
-        upper_face = unpack_occupancy16(sample_cell_occupancy_mask(field, pos + UP)[0])[0]
-        if not np.any(upper_face & ~lower_face):
-            checked += 1
-            unwanted += state.id.endswith("_stairs") and state.get("half") == "bottom"
-    return checked, unwanted
+    return _dome_stair_counts(field, volume)
 
 
 @pytest.mark.parametrize("radius,center_y", tuple(product(DOME_RADII, (0, 0.5))))
 def test_dome(radius, center_y):
     field, volume = dome(radius, center_y)
-    checked, unwanted = dome_stair_counts(field, volume)
-    assert checked > 0
-    assert unwanted == 0
+    assert dome_stair_counts(field, volume) == (0, 0)
     assert_legal(volume)
 
 
@@ -299,45 +289,48 @@ def pitch(slope, run, supported):
 @pytest.mark.parametrize("supported", (False, True))
 def test_pitch_plate(slope, run, supported):
     volume = pitch(slope, run, supported)
-    levels = [divmod(round(1 + 2 * slope * offset), 2) for offset in range(run)]
-    slab_cells = {}
-    for offset, (y, half) in enumerate(levels):
-        for x in (0, 1):
-            slab_cells[Vec3(x, y, offset)] = "top" if half else "bottom"
+    levels = [round(1 + 2 * slope * z) for z in range(run)]
     actual = {pos: state for pos, state in occupied(volume).items() if volume.source_id_at(pos) == "shape"}
-    assert slab_cells.keys() <= actual.keys()
+    assert {(pos.y, pos.z): state for pos, state in actual.items() if pos.x == 0} == {
+        (pos.y, pos.z): state for pos, state in actual.items() if pos.x == 1
+    }
+    index = default_block_index()
+    tops = []
+    previous = None
+    for z, level in enumerate(levels):
+        y, half = divmod(level, 2)
+        jump = (not half and z + 1 < run and levels[z + 1] == level + 2
+                or half and z > 0 and levels[z - 1] == level - 2)
+        state = actual[Vec3(0, y, z)]
+        if jump:
+            assert state == BlockState.parse("stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]")
+        elif supported:
+            assert state.id == SLAB and state.get("type") == ("top" if half else "bottom")
+        boxes = [(pos.y + box[1] / 16, pos.y + box[4] / 16)
+                 for pos, state in actual.items() if pos.x == 0 and pos.z == z
+                 for box in index.visual_shape(state).vis_boxes16]
+        bottom, top = min(lo for lo, _ in boxes), max(hi for _, hi in boxes)
+        if previous is not None:
+            assert max(0.0, bottom - previous) == 0.0, z
+        previous = top
+        tops.append(top)
+    baseline = actual if supported else {
+        pos: state for pos, state in occupied(pitch(slope, run, True)).items() if pos.x == 0
+    }
+    assert tops == [
+        max(pos.y + box[4] / 16 for pos, state in baseline.items() if pos.x == 0 and pos.z == z
+            for box in index.visual_shape(state).vis_boxes16) for z in range(run)
+    ]
     if supported:
-        assert {pos: state.get("type") for pos, state in actual.items()} == slab_cells
+        assert len(actual) == 2 * run
     else:
-        assert actual == occupied(volume)
-        assert all(state.id == SLAB or state == FULL for state in actual.values())
         field = _pitched_surface_field(
             ORIGIN, DIRECTIONS["east"], DIRECTIONS["south"], 2, run, slope, "linear", 0.35, False,
         )
-        assert all(sample_cell_occupancy_mask(field, pos)[1] for pos in actual)
-
-        # 高さが変わる境目には、左右いずれか一方に接続セルが1個あればよい。
-        bridges = []
-        transition_columns = set()
-        for z, ((lower, _), (upper, _)) in enumerate(zip(levels, levels[1:])):
-            if lower != upper:
-                bridges.append({Vec3(x, y, column) for x in (0, 1)
-                                for y, column in ((upper, z), (lower, z + 1))})
-                transition_columns.update((z, z + 1))
-        extras = actual.keys() - slab_cells.keys()
-        assert len(extras) == len(bridges)
-        assert all(len(extras & candidates) == 1 for candidates in bridges)
-        full_cells = {pos for pos, state in actual.items() if state == FULL}
-        assert len(full_cells) <= len(bridges)
-        assert all(pos.z in transition_columns for pos in full_cells)
-        assert all(actual[pos].get("type") == half
-                   for pos, half in slab_cells.items() if pos not in full_cells)
-        for pos in full_cells:
-            # 上下どちらのハーフに戻しても、面で接続できなくなることを確かめる。
-            for half in ("bottom", "top"):
-                volume.set(pos, BlockState.parse(f"{SLAB}[type={half}]"), source_id="shape")
-                assert hard_counts(volume)["UNGROUNDED_COMPONENT"] > 0, (pos, half)
-            volume.set(pos, FULL, source_id="shape")
+        assert all(sample_cell_occupancy_mask(field, pos)[1] or sample_cell_occupancy_mask(field, pos + UP)[1]
+                   for pos in actual)
+    assert all(pos.x in (0, 1) and 0 <= pos.z < run for pos in actual)
+    assert AutoStateLinker().apply(volume).modified_cells == 0
     assert_legal(volume)
 
 

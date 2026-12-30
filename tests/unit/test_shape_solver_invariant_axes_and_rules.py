@@ -14,9 +14,11 @@ from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.geometry_field import (
     BoxField, GeometryField, LoftField, SphereShellField, TransformField, UnionField, sample_cell_occupancy_mask,
 )
+from worldforge.ir.primitives import _pitched_surface_field
 from worldforge.ir.shape_solver import SolverRules, VoxelShapeSolver, _invariant_axes
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
+from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
 from worldforge.verify.engine import VerificationEngine
@@ -251,27 +253,84 @@ def test_pitch_plate_keeps_half_step_heights_and_face_contact(length, slope, sup
             return abs(y - (0.25 + slope * np.maximum(x - 0.5, 0))) - 0.25
 
     volume = BlockVolume()
-    expected = {}
-    for x in range(length):
-        y, half = divmod(round(2 * (0.25 + slope * x) - 0.5), 2)
-        for z in range(2):
-            expected[Vec3(x, y, z)] = "top" if half else "bottom"
+    levels = [round(2 * slope * x) for x in range(length)]
+    for x, level in enumerate(levels):
         if supported:
-            for level in range(y + 1):
-                volume.set(Vec3(x, level, -1), BlockState.parse("stone"), source_id="wall")
-    volume, _ = solve(Pitch(), "stone_bricks", volume=volume)
+            for y in range(level // 2 + 1):
+                volume.set(Vec3(x, y, -1), BlockState.parse("stone"), source_id="wall")
+    field = Pitch()
+    volume, masks = solve(field, "stone_bricks", volume=volume)
     plate = {pos: state for pos, state in volume if volume.source_id_at(pos) == "shape"}
-    assert expected.keys() <= plate.keys()
+    assert {(pos.x, pos.y): state for pos, state in plate.items() if pos.z == 0} == {
+        (pos.x, pos.y): state for pos, state in plate.items() if pos.z == 1
+    }
+    for x, level in enumerate(levels):
+        y, half = divmod(level, 2)
+        state = plate[Vec3(x, y, 0)]
+        jump = (not half and x + 1 < length and levels[x + 1] == level + 2
+                or half and x > 0 and levels[x - 1] == level - 2)
+        if jump:
+            assert (state.id, state.get("facing"), state.get("half"), state.get("shape")) == (
+                "minecraft:stone_brick_stairs", "east", "bottom", "straight",
+            )
+        else:
+            occupied = unpack_occupancy16(masks.masks[masks.key(state)])
+            assert np.flatnonzero(occupied.any(axis=(1, 2)))[-1] == (15 if half else 7)
+            if supported:
+                assert state.get("type") == ("top" if half else "bottom")
     if supported:
-        assert {pos: state.get("type") for pos, state in plate.items()} == expected
+        assert len(plate) == 2 * length
     else:
-        assert sum(state.get("type") == expected[pos] for pos, state in plate.items() if pos in expected) >= length
-        assert len(plate) <= 2 * length + length // 2
-        assert all(0 <= pos.z < 2 and sample_cell_occupancy_mask(Pitch(), pos)[1] for pos in plate)
+        up = Vec3(0, 1, 0)
+        assert any(pos.y < levels[pos.x] // 2 for pos in plate)
+        assert all(0 <= pos.z < 2 and (sample_cell_occupancy_mask(field, pos)[1]
+                                      or sample_cell_occupancy_mask(field, pos + up)[1]) for pos in plate)
     failures = VerificationEngine().verify(volume, build_id="pitch", revision=1).violations
     assert not [item for item in failures if item.code in {
         "ENVELOPE_GAP", "EDGE_OR_POINT_ONLY_CONTACT", "UNGROUNDED_COMPONENT",
     }]
+
+
+def _pitch_strip(z, width):
+    return _pitched_surface_field(
+        Vec3(0, 0, z), DIRECTIONS["south"], DIRECTIONS["east"], width, 8, 0.5, "linear", 0.35, False,
+    )
+
+
+def test_pitch_plate_connects_separated_sections_independently():
+    field = UnionField(_pitch_strip(0, 2), _pitch_strip(4, 2))
+    volume = BlockVolume()
+    for x in range(8):
+        for y in range((1 + x) // 2 + 1):
+            volume.set(Vec3(x, y, 6), BlockState.parse("stone"), source_id="wall")
+    volume, _ = solve(field, "stone_bricks", volume=volume)
+    plate = {pos: state for pos, state in volume if volume.source_id_at(pos) == "shape"}
+    expected = {}
+    for x, z in product(range(8), (4, 5)):
+        y, half = divmod(1 + x, 2)
+        expected[Vec3(x, y, z)] = "top" if half else "bottom"
+    supported = {pos: state.get("type") for pos, state in plate.items() if pos.z in (4, 5)}
+    assert supported == expected
+    independent = {pos for pos in plate if pos.z in (0, 1)}
+    assert len(independent) > len(expected)
+    failures = VerificationEngine().verify(volume, build_id="pitch", revision=1).violations
+    assert not [item for item in failures if item.code == "UNGROUNDED_COMPONENT"]
+
+
+def test_pitch_plate_synchronizes_shapes_across_materials():
+    stone, brick = _pitch_strip(0, 1), _pitch_strip(1, 1)
+    stone.role, brick.role = "stone", "brick"
+    volume, masks = solve(UnionField(stone, brick), "stone_bricks",
+                          role="plate", role_blocks={"stone": "stone_bricks", "brick": "bricks"})
+    sections = [{(pos.x, pos.y): state for pos, state in volume if pos.z == z and state.id != "minecraft:air"}
+                for z in (0, 1)]
+    assert len(sections[0]) > 8
+    assert set(state.id for state in sections[0].values()) <= {"minecraft:stone_bricks", "minecraft:stone_brick_slab"}
+    assert set(state.id for state in sections[1].values()) <= {"minecraft:bricks", "minecraft:brick_slab"}
+    stone_shapes, brick_shapes = [{pos: masks.key(state) for pos, state in section.items()} for section in sections]
+    assert stone_shapes == brick_shapes
+    failures = VerificationEngine().verify(volume, build_id="pitch", revision=1).violations
+    assert not [item for item in failures if item.code == "UNGROUNDED_COMPONENT"]
 
 
 def test_exact_axis_bits_and_resolved_wall_and_double_slab_masks():
