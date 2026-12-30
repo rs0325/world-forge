@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from worldforge.blockdata import (
     validate_blockdata_v3,
 )
 from worldforge.blockdata.classification import read_block_tags
+from worldforge.blockdata.index import default_block_index
 import worldforge.ir  # noqa: F401  # verify -> ir 循環初期化回避
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -88,6 +90,47 @@ def _rank_map(candidates: tuple[Any, ...]) -> dict[str, int]:
 
 def _score_map(candidates: tuple[Any, ...]) -> dict[str, float]:
     return {c.block_id: c.score for c in candidates}
+
+
+@pytest.mark.parametrize(
+    ("usage", "penalties"),
+    [
+        ("roof", (0.0, 0.14, 0.22)),
+        ("trim", (0.0, 0.14, 0.22)),
+        ("wall", (0.0, 0.09, 0.11)),
+        ("foundation", (0.0, 0.09, 0.11)),
+        ("decor", (0.0, 0.0, 0.05)),
+        *((usage, (0.0, 0.0, 0.0)) for usage in ("floor", "ceiling", "terrain", "glazing", None)),
+    ],
+)
+def test_family_shape_penalty_by_usage(usage, penalties) -> None:
+    index = default_block_index("26.4.1")
+    record = index.get("minecraft:stone_bricks")
+    assert record is not None
+    for shapes, penalty in zip((("stairs", "slab", "wall"), ("slab",), ()), penalties, strict=True):
+        variants = {shape: record.family_variants[shape] for shape in ("full", *shapes)}
+        candidate, = BlockIndex(index.version, (replace(record, family_variants=variants),)).select(
+            BlockSelectionQuery(soft=SoftConstraints(usage=usage, weights=SoftWeights(usage=0.0)))
+        )
+        assert candidate.score_breakdown.get("family_shape_penalty", 0.0) == pytest.approx(penalty)
+        assert candidate.score == pytest.approx(1.0 - penalty)
+
+
+def test_family_shape_penalty_ranks_before_limit_without_masking_strong_color_match() -> None:
+    index = default_block_index("26.4.1")
+    smooth = index.get("minecraft:smooth_stone")
+    bricks = index.get("minecraft:stone_bricks")
+    assert smooth is not None and bricks is not None
+    smooth_color = smooth.face_oklab["side"]
+    bricks_color = bricks.face_oklab["side"]
+    target = tuple(0.75 * a + 0.25 * b for a, b in zip(smooth_color, bricks_color, strict=True))
+    soft = SoftConstraints(usage="roof", material="stone", target_oklab=target)
+    query = BlockSelectionQuery(hard=HardConstraints(shapes=("full",)), soft=soft, limit=1)
+    allowed = {smooth.block_id, bricks.block_id}.__contains__
+    assert index.select(query, allowed=allowed)[0].block_id == bricks.block_id
+
+    narrow_color = replace(soft, target_oklab=smooth_color, color_sigma=0.02)
+    assert index.select(replace(query, soft=narrow_color), allowed=allowed)[0].block_id == smooth.block_id
 
 
 def _score_single_block(

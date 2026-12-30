@@ -433,35 +433,27 @@ def test_all_building_presets_blocks_registered_with_side_oklab_in_representativ
                 )
 
 
-def test_required_family_shapes_strictly_enforced_for_pinned_and_auto_slots() -> None:
-    # 1) 固定指定: 屋根は既定で stairs/slab 必須。派生形状を持たない terracotta は明示エラー
-    with pytest.raises((PaletteResolutionError, ValueError), match="必須派生形状"):
-        resolve_material_palette(
-            PaletteIntent(
-                theme="medieval",
-                roof=SlotIntent(fixed_block="minecraft:terracotta"),
-            )
-        )
-
-    # 2) 固定指定: 装飾トリムも既定で stairs/slab 必須。door/trapdoor のみの iron_block は明示エラー
-    with pytest.raises((PaletteResolutionError, ValueError), match="必須派生形状"):
-        resolve_material_palette(
-            PaletteIntent(
-                theme="medieval",
-                decor=SlotIntent(fixed_block="minecraft:iron_block"),
-            )
-        )
-
-    # 3) 明示的に required_family_shapes=() を指定すればフルブロック固定を許可
-    flat_roof = resolve_material_palette(
+def test_pinned_roof_and_trim_allow_missing_family_shapes_by_default() -> None:
+    palette = resolve_material_palette(
         PaletteIntent(
             theme="medieval",
-            roof=SlotIntent(fixed_block="minecraft:terracotta", required_family_shapes=()),
+            roof=SlotIntent(fixed_block="minecraft:smooth_stone"),
+            decor=SlotIntent(fixed_block="minecraft:iron_block"),
         )
     )
-    assert flat_roof.roof.primary == "minecraft:terracotta"
+    assert palette.roof.primary == palette.roles["roof_stairs"] == "minecraft:smooth_stone"
+    assert palette.roles["roof_slab"] == "minecraft:smooth_stone_slab"
+    assert palette.decor.trim == palette.decor.trim_stairs == palette.decor.trim_slab == "minecraft:iron_block"
 
-    # 4) 自動選択: 必須派生形状（stairs/slab）を満たすブロックが存在しない Index では妥協せずエラー
+
+@pytest.mark.parametrize(("slot", "block_id"), [("roof", "smooth_stone"), ("decor", "iron_block")])
+def test_pinned_material_enforces_explicit_required_family_shapes(slot: str, block_id: str) -> None:
+    options = {slot: SlotIntent(fixed_block=f"minecraft:{block_id}", required_family_shapes=("stairs",))}
+    with pytest.raises(PaletteResolutionError, match="必須派生形状"):
+        resolve_material_palette(PaletteIntent(theme="medieval", **options))
+
+
+def test_automatic_roof_and_trim_enforce_only_explicit_required_family_shapes() -> None:
     base_data = build_representative_blockdata_v3()
     no_stairs_data = {
         **base_data,
@@ -473,9 +465,15 @@ def test_required_family_shapes_strictly_enforced_for_pinned_and_auto_slots() ->
         },
         "families": {},
     }
-    no_stairs_idx = BlockIndex.from_blockdata_v3(no_stairs_data)
-    with pytest.raises((PaletteResolutionError, ValueError), match="必須派生形状"):
-        MaterialPaletteResolver(no_stairs_idx).resolve(PaletteIntent(theme="medieval"))
+    resolver = MaterialPaletteResolver(BlockIndex.from_blockdata_v3(no_stairs_data))
+    palette = resolver.resolve(PaletteIntent(theme="medieval"))
+    assert palette.roles["roof_stairs"] == palette.roof.primary
+    assert palette.decor.trim_stairs == palette.decor.trim
+
+    for slot in ("roof", "decor"):
+        options = {slot: SlotIntent(required_family_shapes=("stairs", "slab"))}
+        with pytest.raises(PaletteResolutionError, match="必須派生形状"):
+            resolver.resolve(PaletteIntent(theme="medieval", **options))
 
 
 def test_incompatible_copper_oxidation_chain_falls_back_to_single_primary_and_is_detected() -> None:
