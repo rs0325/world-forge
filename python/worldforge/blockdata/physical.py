@@ -937,7 +937,7 @@ def _connection_kind(name: str) -> str:
         return "wooden_fence"
     if name.endswith("_fence_gate"):
         return "fence_gate"
-    if name == "iron_bars":
+    if name in ("iron_bars", "copper_bars") or name.endswith("_copper_bars"):
         return "iron_bars"
     if name == "glass_pane" or name.endswith("_stained_glass_pane"):
         return "glass_pane"
@@ -983,7 +983,7 @@ def can_connect(
     対応カテゴリ:
       - ``wall``（塀）
       - ``wooden_fence``（木フェンス） / ``nether_brick_fence``（ネザーレンガフェンス）
-      - ``iron_bars``（鉄格子） / ``glass_pane``（板ガラス）
+      - 鉄格子・銅格子 / 板ガラス
       - ``fence_gate``（フェンスゲート）
       - ``stairs``（階段のコーナー接続互換）
       - ``chest`` / ``trapped_chest``（ラージチェスト横接続）
