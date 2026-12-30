@@ -297,24 +297,57 @@ def _pitch_strip(z, width):
     )
 
 
+def _swap_xz(volume):
+    swapped = {
+        "north": "west", "west": "north", "south": "east", "east": "south",
+        "inner_left": "inner_right", "inner_right": "inner_left",
+        "outer_left": "outer_right", "outer_right": "outer_left",
+    }
+    return {
+        Vec3(pos.z, pos.y, pos.x): BlockState(
+            state.id, tuple((key, swapped.get(value, value)) for key, value in state.properties),
+        )
+        for pos, state in volume
+    }
+
+
 @pytest.mark.parametrize("angle", (15, 22.5, 30, 45))
 def test_tilted_prism_matches_after_swapping_x_and_z(angle):
     prism = BoxField((0, 0, 0), (2, 8, 2))
     pivot = (1, 0, 1)
     pitch, _ = solve(TransformField(prism, pitch=angle, pivot=pivot), "stone_bricks")
     roll, _ = solve(TransformField(prism, roll=-angle, pivot=pivot), "stone_bricks")
-    swapped = {
-        "north": "west", "west": "north", "south": "east", "east": "south",
-        "inner_left": "inner_right", "inner_right": "inner_left",
-        "outer_left": "outer_right", "outer_right": "outer_left",
-    }
-    pitch_cells = {
-        Vec3(pos.z, pos.y, pos.x): BlockState(
-            state.id, tuple((key, swapped.get(value, value)) for key, value in state.properties),
-        )
-        for pos, state in pitch
-    }
-    assert pitch_cells == dict(roll)
+    assert _swap_xz(pitch) == dict(roll)
+
+
+def _rotated_thin_plate(angle, roll):
+    if roll:
+        plate = BoxField((0, -0.3, 0), (8, 0.3, 4))
+        return TransformField(plate, roll=-angle, pivot=(4, 0, 2))
+    plate = BoxField((0, -0.3, 0), (4, 0.3, 8))
+    return TransformField(plate, pitch=angle, pivot=(2, 0, 4))
+
+
+@pytest.mark.parametrize("roll", (False, True), ids=("pitch", "roll"))
+def test_gentle_thin_plate_connects_to_ground_without_raising_the_top(roll):
+    field = _rotated_thin_plate(15, roll)
+    volume, masks = solve(field, "stone_bricks")
+    grid = raster_occupancy(field, volume, masks)
+    assert label(grid)[1] == 1
+    failures = VerificationEngine().verify(volume, build_id="plate", revision=1).violations
+    assert not [item for item in failures if item.code == "UNGROUNDED_COMPONENT"]
+
+    if roll:
+        grid = grid.transpose(0, 2, 1)
+    tops = [field.bounds.min.y * 16 + np.flatnonzero(row.any(axis=(1, 2)))[-1] + 1
+            for row in np.split(grid[:, 1:-1, :], 8, axis=1)]
+    assert tops == [16, 16, 8, 8, 0, 0, -8, -8]
+
+
+def test_45_degree_thin_plate_matches_after_swapping_x_and_z():
+    pitch, _ = solve(_rotated_thin_plate(45, False), "stone_bricks")
+    roll, _ = solve(_rotated_thin_plate(45, True), "stone_bricks")
+    assert _swap_xz(pitch) == dict(roll)
 
 
 def test_pitch_plate_connects_separated_sections_independently():

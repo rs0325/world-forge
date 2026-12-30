@@ -371,7 +371,11 @@ class _Target:
             return candidates[tied[0]]
         self._find_frames()
 
-        selected = min(tied, key=lambda key: (*self.frame_rank(key, masks), candidates[key].to_string()))
+        selected = min(tied, key=lambda key: (
+            *self.frame_rank(key, masks),
+            candidates[key].get("half") == "top" or candidates[key].get("type") == "top",
+            candidates[key].to_string(),
+        ))
         # 欠損と突出の合計が同じなら、全占有の方が目標と重なる体積は大きい。
         if (prefer_coverage and selected == _AIR_KEY and _FULL_KEY in tied
                 and self.errors[_AIR_KEY] == self.errors[_FULL_KEY]):
@@ -1722,7 +1726,9 @@ class VoxelShapeSolver:
                 other = read(pos + DIRECTIONS[face])
                 return not _is_air(other) and contact(state, face, other)
 
-            reached = {point for point in placed if point.y == ground}
+            lowest = {point for point in placed if point.y == ground}
+            reached = {point for point in lowest if (state := read(point)) is not None
+                       and any(box[1] == 0 for box in shape_cache.get(state).vis_boxes16)} or lowest
 
             def spread(points: Iterable[Vec3]) -> None:
                 pending = deque(points)
@@ -1795,13 +1801,18 @@ class VoxelShapeSolver:
                             for point, state in updates.items()
                         }
                         anchors = {point for point, others in contacts.items() if point in reached or others & reached}
+                        new_anchor = not anchors
+                        if new_anchor:
+                            anchors = {point for point, state in updates.items() if point.y == ground
+                                       and any(box[1] == 0 for box in shape_cache.get(state).vis_boxes16)}
                         neighbors = set().union(*contacts.values())
                         if not anchors or not neighbors - reached and (updates.keys() <= reached or empty_site):
                             continue
                         raises_top = any(top(point, state) > top(plate, states[plate]) + 1e-9
                                          for point, state in updates.items()
                                          for plate in (Vec3(point.x, plate_y, point.z),))
-                        rank = (raises_top, key == _FULL_KEY, -len(neighbors - reached), -targets[pos].count, tuple(pos))
+                        rank = (new_anchor, raises_top, key == _FULL_KEY, -len(neighbors - reached),
+                                -targets[pos].count, tuple(pos))
                         if (best is None or rank < best[0]) and plate_placement_allows(updates):
                             best = rank, updates, anchors
                 if best is None:
@@ -2263,10 +2274,11 @@ class VoxelShapeSolver:
                 energy = dict(zip(keys, quality, strict=True))
                 target._find_frames()
 
-                def rank(state: BlockState) -> tuple[float, int, bool, int, tuple[int, tuple[int, ...]], str]:
+                def rank(state: BlockState) -> tuple[float, int, bool, int, tuple[int, tuple[int, ...]], bool, str]:
                     key = actual[state]
                     return (round(energy[key] - energy[old_key], 9), sum(volumes[key]), state != current,
-                            symmetry_costs[key], target.frame_rank(key, self.masks), state.to_string())
+                            symmetry_costs[key], target.frame_rank(key, self.masks),
+                            state.get("half") == "top" or state.get("type") == "top", state.to_string())
 
                 for selected in sorted(allowed, key=rank):
                     if selected == current:
