@@ -41,43 +41,52 @@ _CHECKS = "ENVELOPE_GAP", "EDGE_OR_POINT_ONLY_CONTACT", "UNGROUNDED_COMPONENT"
 _ORIGIN = Vec3(0, 0, 0)
 
 
-def _verify_air(field, volume, seals=()):
-    origin = field.bounds.min - Vec3(1, 1, 1)
-    size = (field.bounds.size + Vec3(2, 2, 2)) * 16
+def _visual_air(field, volume, seals=()):
+    origin = field.bounds.min * 16 - Vec3(1, 1, 1)
+    size = field.bounds.size * 16 + Vec3(2, 2, 2)
     grid = np.zeros((size.y, size.z, size.x), dtype=bool)
     index = default_block_index()
     for pos, state in volume:
-        x, y, z = (pos - origin) * 16
+        x, y, z = pos * 16 - origin
         rasterize_boxes16(grid, y, z, x, index.visual_shape(state).vis_boxes16)
     for pos in seals:
-        x, y, z = (pos - origin) * 16
+        x, y, z = pos * 16 - origin
         grid[y:y + 16, z:z + 16, x:x + 16] = True
     air = np.logical_not(grid, out=grid)
     exterior = np.zeros_like(air)
     exterior[0, 0, 0] = True
-    binary_propagation(exterior, mask=air, output=exterior)
+    # int8 のビューを渡して SciPy によるマスク全体の型変換を省く。
+    binary_propagation(exterior, mask=air.view(np.int8), output=exterior)
+    return origin, air, exterior
+
+
+def _verify_air(field, volume, seals=()):
+    origin, air, exterior = _visual_air(field, volume, seals)
     for point in field.protected_interior_points():
         pos = Vec3(*(floor(value) for value in point))
         assert is_air_state(volume.get(pos))
-        x, y, z = (pos - origin) * 16
+        x, y, z = pos * 16 - origin
         assert air[y, z, x] and not exterior[y, z, x]
 
 
-def _assert_no_dome_stair_insets(field, volume):
-    from worldforge.blockdata.geometry import unpack_occupancy16
-
-    checked = 0
+def _dome_stair_counts(field, volume):
+    origin, air, exterior = _visual_air(field, volume)
+    y_min_sub = round(field.extent[0][1] * 16) - origin.y
+    overhangs = sum(np.count_nonzero(exterior[y] & ~air[y + 1])
+                    for y in range(y_min_sub, air.shape[0] - 1))
+    stacking = 0
+    up = Vec3(0, 1, 0)
     for pos, state in volume:
-        above = pos + Vec3(0, 1, 0)
-        upper = volume.get(above)
-        if upper is None or upper.get("half") != "bottom" or not upper.id.endswith("_stairs"):
+        upper = volume.get(pos + up)
+        if not (state.id.endswith("_stairs") and upper is not None and upper.id.endswith("_stairs")):
             continue
-        lower_face = unpack_occupancy16(sample_cell_occupancy_mask(field, pos)[0])[-1]
-        upper_face = unpack_occupancy16(sample_cell_occupancy_mask(field, above)[0])[0]
-        if not np.any(upper_face & ~lower_face):
-            checked += 1
-            assert state.get("half") != "bottom" or not state.id.endswith("_stairs"), (pos, state, upper)
-    return checked
+        x, y, z = pos * 16 - origin
+        stacking += bool(exterior[max(y, y_min_sub):y + 16, z:z + 16, x:x + 16].any())
+    return overhangs, stacking
+
+
+def _assert_no_dome_stair_insets(field, volume):
+    assert _dome_stair_counts(field, volume) == (0, 0)
 
 
 @pytest.mark.parametrize("radius", (4, 6, 8))
@@ -85,7 +94,7 @@ def test_upper_dome_side_has_no_stair_under_a_stair(radius):
     field = SphereShellField((0, 0, 0), radius, 1, y_min=0)
     volume = BlockVolume()
     VoxelShapeSolver().solve(field, volume, "stone_bricks", source_id="dome")
-    assert _assert_no_dome_stair_insets(field, volume) > 0
+    _assert_no_dome_stair_insets(field, volume)
     _verify_air(field, volume)
     assert not tuple(item for item in VerificationEngine().verify(volume, build_id="dome", revision=1).violations
                      if item.code in _CHECKS)

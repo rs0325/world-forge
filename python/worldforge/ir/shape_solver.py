@@ -1358,20 +1358,39 @@ class VoxelShapeSolver:
         def occupied_faces(key: bytes) -> tuple[int, ...]:
             return _face_bits(unpack_occupancy16(self.masks.masks[key]))
 
-        def bottom_stair(state: BlockState | None) -> bool:
-            return state is not None and state.get("half") == "bottom" and _auto_kind(state) == "stairs"
+        @cache
+        def shell_faces(pos: Vec3) -> tuple[tuple[int, ...], tuple[int, ...]]:
+            target = unpack_occupancy16(targets[pos].mask)
+            cavity = field.eval_interior_cavity(_CELL_CENTERS + tuple(pos))
+            if cavity is None:
+                return target_faces(pos), (0,) * 6
+            cavity_grid = (cavity < 0).reshape(target.shape)
+            return _face_bits(target | cavity_grid), _face_bits(cavity_grid)
 
         @cache
         def follows_surface(pos: Vec3) -> bool:
-            lower, upper = targets[pos], targets.get(pos + up)
-            return (upper is not None and 0 < lower.count < 4096 and 0 < upper.count < 4096
-                    and not (lower.invariant_axes & upper.invariant_axes & 0b110)
-                    and not (target_faces(pos + up)[_DOWN] & ~target_faces(pos)[_UP]))
+            above = pos + up
+            return not (shell_faces(above)[0][_DOWN] & ~shell_faces(pos)[0][_UP])
 
         def stair_inset(pos: Vec3, state: BlockState | None, above: BlockState | None) -> bool:
-            return (closed and bottom_stair(state) and bottom_stair(above) and follows_surface(pos)
-                    and bool(occupied_faces(self.masks.key(above))[_DOWN]
-                             & ~occupied_faces(self.masks.key(state))[_UP]))
+            if not closed or _is_air(state) or _is_air(above) or pos + up not in targets:
+                return False
+            low_key = self.masks.key(state)
+            if low_key == _FULL_KEY:
+                return False
+            over = occupied_faces(self.masks.key(above))[_DOWN] & ~occupied_faces(low_key)[_UP]
+            return bool(over and follows_surface(pos)
+                        and not (over & (shell_faces(pos)[1][_UP] | shell_faces(pos + up)[1][_DOWN])))
+
+        def self_overhang(pos: Vec3, key: bytes) -> bool:
+            if not closed or not 0 < targets[pos].count < 4096:
+                return False
+            faces = occupied_faces(key)
+            over = faces[_UP] & ~faces[_DOWN]
+            if not over:
+                return False
+            outer, cavity = shell_faces(pos)
+            return not (outer[_UP] & ~outer[_DOWN] or over & cavity[_DOWN])
 
         def solid_choice(
             pos: Vec3, get_block: Callable[[Vec3], BlockState | None], candidate_locks: Collection[Vec3],
@@ -1390,7 +1409,10 @@ class VoxelShapeSolver:
             for pos in updates.keys() | {point - up for point in updates}:
                 if pos not in states or (states[pos] == original[pos] and pos not in updates):
                     continue
-                if (stair_inset(pos, proposed(pos), proposed(pos + up))
+                state = proposed(pos)
+                if pos in updates and not _is_air(state) and self_overhang(pos, self.masks.key(state)):
+                    return False
+                if (stair_inset(pos, state, proposed(pos + up))
                         and solid_choice(pos, proposed, proposed_locks) is not None):
                     return False
             return True
@@ -1414,6 +1436,9 @@ class VoxelShapeSolver:
             if pos in caps and (choice := cap_choice(pos, read, locks)) is not None:
                 return choice
             candidates = choices_at(pos, bases, report_rejection=True)
+            if closed:
+                choices = {key: state for key, state in candidates.items() if not self_overhang(pos, key)}
+                candidates = choices or candidates
             state = target.best(
                 candidates, self.masks, rotation_penalty, prefer_symmetry=closed,
                 prefer_coverage=not carve_only,
@@ -1606,8 +1631,9 @@ class VoxelShapeSolver:
                 if target.count:
                     columns_xz.setdefault((pos.x, pos.z), []).append(pos)
 
-            pitched = set()
-            for column in columns_xz.values():
+            layers = {}
+            levels_xz = {}
+            for xz, column in columns_xz.items():
                 if (any(pos in locks or pos in host_cells or pos in caps or pos in ridge_tips
                         or requires_backing(pos, states[pos])
                         or cell_role(pos) in _WINDOW_CUTOUT_ROLES for pos in column)
@@ -1623,10 +1649,15 @@ class VoxelShapeSolver:
                     continue
                 center, horizontal, thickness = layer
                 level = round(2 * center - 0.5)
-                y, half = divmod(level, 2)
-                pos = Vec3(column[0].x, y, column[0].z)
+                pos = Vec3(xz[0], level // 2, xz[1])
                 if pos not in column:
                     continue
+                layers[pos] = (horizontal, thickness, column, level % 2)
+                if not horizontal:
+                    levels_xz[xz] = level
+
+            pitched = set()
+            for pos, (horizontal, thickness, column, half) in layers.items():
                 desired = "top" if half else "bottom"
                 need_full = False
                 if horizontal:
@@ -1643,7 +1674,20 @@ class VoxelShapeSolver:
                 candidates = choices_at(pos, pool_at(pos))
                 slab = next((state for state in candidates.values() if state.get("type") == desired), None)
                 selected = candidates.get(_FULL_KEY) if need_full or slab is None else slab
-                if selected is None:
+                if not horizontal:
+                    level = levels_xz[pos.x, pos.z]
+                    uphill = next((
+                        face if not half else OPPOSITE_FACE[face]
+                        for face in HORIZONTAL for step in (DIRECTIONS[face],)
+                        if levels_xz.get((pos.x + step.x, pos.z + step.z)) == level + (2 if not half else -2)
+                    ), None)
+                    if uphill is not None:
+                        selected = next((
+                            state for state in candidates.values() if _auto_kind(state) == "stairs"
+                            and state.get("facing") == uphill and state.get("half") == "bottom"
+                            and state.get("shape") == "straight"
+                        ), candidates.get(_FULL_KEY))
+                if selected is None and horizontal:
                     selected = slab
                 if selected is None:
                     continue
@@ -1692,31 +1736,79 @@ class VoxelShapeSolver:
             spread(reached)
             if pitched <= reached:
                 return
-            sites = sorted({point for pos in pitched for point in columns_xz[pos.x, pos.z]}, key=tuple)
+            sections: dict[tuple[tuple[int, bytes], ...], list[Vec3]] = {}
+            for pos in sorted(pitched, key=tuple):
+                column = columns_xz[pos.x, pos.z]
+                signature = tuple((point.y, targets[point].mask.tobytes()) for point in column)
+                sections.setdefault(signature, []).append(pos)
+            sites = []
+            empty = _Target(_EMPTY)
+            horizontal_steps = tuple(DIRECTIONS[face] for face in HORIZONTAL)
+            for matching in sections.values():
+                remaining = set(matching)
+                for first in matching:
+                    if first not in remaining:
+                        continue
+                    remaining.remove(first)
+                    section = [first]
+                    for pos in section:
+                        for step in horizontal_steps:
+                            other = pos + step
+                            if other in remaining:
+                                remaining.remove(other)
+                                section.append(other)
+                    heights = {point.y for point in columns_xz[first.x, first.z]}
+                    below = tuple(pos - up for pos in section)
+                    if all(_is_air(read(pos)) and editable_at(pos) == AIR for pos in below):
+                        heights.add(first.y - 1)
+                        for pos in below:
+                            if pos not in targets:
+                                original[pos] = states[pos] = AIR
+                                targets[pos] = empty
+                    for y in sorted(heights):
+                        sites.append((tuple(Vec3(pos.x, y, pos.z) for pos in section), first.y))
+
+            def top(pos: Vec3, state: BlockState) -> float:
+                boxes = shape_cache.get(state).vis_boxes16
+                return pos.y + max(box[4] for box in boxes) / 16 if boxes else -float("inf")
+
             while pitched - reached:
                 best = None
-                for pos in sites:
-                    current = states[pos]
-                    if self.masks.key(current) == _FULL_KEY:
+                for section, plate_y in sites:
+                    pos = section[0]
+                    if all(self.masks.key(states[point]) == _FULL_KEY for point in section):
                         continue
-                    for key, state in choices_at(pos, pool_at(pos)).items():
-                        # 斜めに隣接する板には、同じ列の薄層が通るセルだけで橋を掛ける。
-                        if key != _FULL_KEY and (not _is_air(current) or state.get("type") not in ("top", "bottom")):
+                    empty_site = all(_is_air(states[point]) for point in section)
+                    choices = {point: choices_at(point, pool_at(point)) for point in section}
+                    for key, state in choices[pos].items():
+                        if key != _FULL_KEY and (not empty_site or state.get("type") not in ("top", "bottom")):
                             continue
-                        neighbors = {pos + step for face, step in DIRECTIONS.items() if touches(pos, state, face)}
-                        if (pos not in reached and not neighbors & reached
-                                or not neighbors - reached and (pos in reached or _is_air(current))):
+                        if any(key not in candidates for candidates in choices.values()):
                             continue
-                        rank = (key == _FULL_KEY, -len(neighbors - reached), -targets[pos].count, tuple(pos))
-                        if (best is None or rank < best[0]) and plate_placement_allows({pos: state}):
-                            best = rank, pos, state
+                        updates = {point: candidates[key] for point, candidates in choices.items()}
+                        contacts = {
+                            point: {point + step for face, step in DIRECTIONS.items()
+                                    if point + step not in updates and touches(point, state, face)}
+                            for point, state in updates.items()
+                        }
+                        anchors = {point for point, others in contacts.items() if point in reached or others & reached}
+                        neighbors = set().union(*contacts.values())
+                        if not anchors or not neighbors - reached and (updates.keys() <= reached or empty_site):
+                            continue
+                        raises_top = any(top(point, state) > top(plate, states[plate]) + 1e-9
+                                         for point, state in updates.items()
+                                         for plate in (Vec3(point.x, plate_y, point.z),))
+                        rank = (raises_top, key == _FULL_KEY, -len(neighbors - reached), -targets[pos].count, tuple(pos))
+                        if (best is None or rank < best[0]) and plate_placement_allows(updates):
+                            best = rank, updates, anchors
                 if best is None:
                     break
-                _, pos, state = best
-                set_state(pos, state)
-                plate_keys[pos] = self.masks.key(state)
-                reached.add(pos)
-                spread((pos,))
+                _, updates, anchors = best
+                for pos, state in updates.items():
+                    set_state(pos, state)
+                    plate_keys[pos] = self.masks.key(state)
+                reached.update(anchors)
+                spread(anchors)
 
         if not carve_only and not closed:
             place_plates()
