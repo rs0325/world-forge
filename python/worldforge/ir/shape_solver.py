@@ -25,7 +25,7 @@ from worldforge.bridge.diff import AIR, is_block_entity
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker, _auto_kind, _is_air
 from worldforge.ir.constraints import PlacementConstraints, _has_support
-from worldforge.ir.geometry_field import GeometryField, _CELL_CENTERS, sample_cell_occupancy_mask
+from worldforge.ir.geometry_field import GeometryField, LoftField, _CELL_CENTERS, sample_cell_occupancy_mask
 from worldforge.ir.schema import ClearanceReservation
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -2184,6 +2184,8 @@ class VoxelShapeSolver:
 
             def optimize_neighborhood() -> tuple[int, int, bool, float]:
                 authored_open = not closed and role is not None
+                stepped_prism = (not closed and not carve_only and isinstance(field, LoftField)
+                                 and field._twist_layers is not None)
                 current_keys = {pos: read_key(pos) for pos in states}
 
                 @lru_cache(maxsize=4096)
@@ -2372,6 +2374,10 @@ class VoxelShapeSolver:
                     for pos, state in updates.items():
                         # 開いた役割付き形状では、基準配置の占有範囲を維持する。
                         if authored_open and _is_air(state) != _is_air(states[pos]):
+                            return False
+                        # 段階回転の輪郭を、目標が半分を超える全ブロックの削除で丸めない。
+                        if (stepped_prism and _is_air(state) and targets[pos].count > 2048
+                                and key_at(pos) == _FULL_KEY):
                             return False
                         if (pos in locks or pos in seeds or (pos in host_cells and _is_air(state))
                                 or (pos in ridge_tips and not _is_air(state)) or not plate_allows(pos, state)
