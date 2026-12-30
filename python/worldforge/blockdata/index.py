@@ -1096,7 +1096,11 @@ class BlockIndex:
     def select(
         self, query: BlockSelectionQuery | None = None, *, allowed: Callable[[str], bool] | None = None,
     ) -> tuple[ScoredBlockCandidate, ...]:
-        """必須条件で絞り込み、重み付き評価で順位付けする。allowed は件数上限の適用前に評価する。"""
+        """必須条件で絞り込み、重み付き評価で順位付けする。
+
+        用途ごとの派生形状不足は総合点を減点し、内訳の ``family_shape_penalty`` に減点率を記録する。
+        ``allowed`` は件数上限の適用前に評価する。
+        """
         q = BlockSelectionQuery() if query is None else query
         hard = q.hard
         soft = q.soft
@@ -1442,6 +1446,23 @@ class BlockIndex:
                     score *= 0.985
                 elif not soft.prefer_waxed and is_waxed:
                     score *= 0.985
+
+            variants = rec.family_variants
+            family_penalty = 0.0
+            if soft.usage in ("roof", "trim"):
+                family_penalty = 0.14 * ("stairs" not in variants) + 0.08 * ("slab" not in variants)
+            elif soft.usage in ("wall", "foundation"):
+                missing = (
+                    ("stairs" not in variants)
+                    + ("slab" not in variants)
+                    + ("wall" not in variants and "fence" not in variants)
+                )
+                family_penalty = (0.0, 0.05, 0.09, 0.11)[missing]
+            elif soft.usage == "decor" and not variants.keys() - {"full"}:
+                family_penalty = 0.05
+            if family_penalty:
+                breakdown["family_shape_penalty"] = family_penalty
+                score *= 1.0 - family_penalty
 
             score = round(max(0.0, min(1.0, score)), 6)
             candidate = ScoredBlockCandidate(

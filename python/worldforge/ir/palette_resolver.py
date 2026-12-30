@@ -2391,14 +2391,10 @@ class MaterialPaletteResolver:
             parsed = replace(parsed, **slots)
         theme = _normalize_theme(parsed.theme)
 
-        wall = self._resolve_surface_slot("wall", parsed.wall, theme, parsed, default_req_shapes=())
-        roof = self._resolve_surface_slot(
-            "roof", parsed.roof, theme, parsed, default_req_shapes=("stairs", "slab")
-        )
-        foundation = self._resolve_surface_slot(
-            "foundation", parsed.foundation, theme, parsed, default_req_shapes=()
-        )
-        floor = self._resolve_surface_slot("floor", parsed.floor, theme, parsed, default_req_shapes=())
+        wall = self._resolve_surface_slot("wall", parsed.wall, theme, parsed)
+        roof = self._resolve_surface_slot("roof", parsed.roof, theme, parsed)
+        foundation = self._resolve_surface_slot("foundation", parsed.foundation, theme, parsed)
+        floor = self._resolve_surface_slot("floor", parsed.floor, theme, parsed)
         decor = self._resolve_decor(wall, roof, foundation, parsed.decor, theme, parsed)
 
         # 自動軸の屋根材は軸なしで配置し、明示軸は派生形状がない場合にも引き継ぐ。
@@ -2468,14 +2464,8 @@ class MaterialPaletteResolver:
         slot_intent: SlotIntent,
         theme: str,
         intent: PaletteIntent,
-        *,
-        default_req_shapes: tuple[str, ...],
     ) -> str:
-        req_shapes = (
-            default_req_shapes
-            if slot_intent.required_family_shapes is None
-            else slot_intent.required_family_shapes
-        )
+        req_shapes = slot_intent.required_family_shapes or ()
 
         if slot_intent.fixed_block is not None:
             raw_fixed = slot_intent.fixed_block.strip()
@@ -2551,9 +2541,10 @@ class MaterialPaletteResolver:
         if not exact:
             raise PaletteResolutionError(
                 f"部位 {slot!r} で必須派生形状 {req_shapes} を満たす主材質候補が見つかりません"
+                if req_shapes else f"部位 {slot!r} の主材質候補が見つかりません"
             )
         preferred = _THEME_PREFERRED_PRIMARY.get((theme, slot)) if slot_intent == SlotIntent() else None
-        return next((c.block_id for c in exact if c.block_id == preferred), exact[0].block_id)
+        return max(exact, key=lambda c: c.score * (1.20 if c.block_id == preferred else 1.0)).block_id
 
     def _resolve_surface_slot(
         self,
@@ -2561,12 +2552,8 @@ class MaterialPaletteResolver:
         slot_intent: SlotIntent,
         theme: str,
         intent: PaletteIntent,
-        *,
-        default_req_shapes: tuple[str, ...],
     ) -> ResolvedSlot:
-        primary = self._resolve_primary(
-            slot, slot_intent, theme, intent, default_req_shapes=default_req_shapes
-        )
+        primary = self._resolve_primary(slot, slot_intent, theme, intent)
         primary_rec = self._index.get(primary)
         assert primary_rec is not None
 
@@ -3086,12 +3073,7 @@ class MaterialPaletteResolver:
             soft_kwargs["processing_level"] = decor_intent.processing_level
         _apply_color_arg(soft_kwargs, decor_intent)
 
-        # トリム主材（必須派生形状を厳格保証: 既定は stairs / slab）
-        trim_req_shapes = (
-            ("stairs", "slab")
-            if decor_intent.required_family_shapes is None
-            else decor_intent.required_family_shapes
-        )
+        trim_req_shapes = decor_intent.required_family_shapes or ()
         trim_pool = self._select(
             BlockSelectionQuery(
                 hard=HardConstraints(
@@ -3101,14 +3083,13 @@ class MaterialPaletteResolver:
                     allow_fantasy=intent.allow_fantasy,
                 ),
                 soft=SoftConstraints(**soft_kwargs),
-                limit=40,
+                limit=50,
             )
         )
 
         def _score_decor_candidate(
             cand: ScoredBlockCandidate,
             *,
-            require_shapes: tuple[str, ...] = (),
             prefer_high_chroma: bool = False,
         ) -> tuple[float, float, float, float]:
             rec = self._index.get(cand.block_id)
@@ -3134,7 +3115,6 @@ class MaterialPaletteResolver:
                 chroma_score = max(0.2, 1.0 - abs(c_val - target_c) * 4.0)
 
             theme_score = float(rec.theme_affinity.get(theme, 0.25))
-            shape_bonus = 0.18 if (require_shapes and all(s in rec.family_variants for s in require_shapes)) else 0.0
             same_penalty = -0.35 if cand.block_id == wall.primary else 0.0
             color_distance = math.hypot(lab[1] - wall_lab[1], lab[2] - wall_lab[2]) if lab and wall_lab else 0.0
             family_bonus = 0.05 if rec.sub_material == wall_rec.sub_material else 0.0
@@ -3147,18 +3127,19 @@ class MaterialPaletteResolver:
             if theme == "rustic" and cand.block_id == "minecraft:spruce_planks":
                 family_bonus += 0.25
 
-            total = (
+            decor_score = (
                 0.30 * contrast
                 + 0.24 * proc_score
                 + 0.14 * chroma_score
                 + 0.18 * theme_score
-                + 0.14 * cand.score
-                + shape_bonus
                 + same_penalty
                 - excess_contrast
                 + family_bonus
                 - 1.5 * color_distance
             )
+            # 候補スコアは減点済みなので、装飾固有の加点にも同じ減点率を反映する。
+            family_penalty = cand.score_breakdown.get("family_shape_penalty", 0.0)
+            total = decor_score - max(0.0, decor_score) * family_penalty + 0.14 * cand.score
             return (total, dL, proc_adv, theme_score)
 
         if decor_intent.fixed_block is not None:
@@ -3192,9 +3173,10 @@ class MaterialPaletteResolver:
             if not eligible_trims:
                 raise PaletteResolutionError(
                     f"必須派生形状 {trim_req_shapes} を満たす装飾トリム候補が見つかりません"
+                    if trim_req_shapes else "装飾トリム候補が見つかりません"
                 )
             scored_trims = [
-                (_score_decor_candidate(c, require_shapes=trim_req_shapes), c.block_id)
+                (_score_decor_candidate(c), c.block_id)
                 for c in eligible_trims
             ]
             # 明度差が上限内の候補を優先し、存在しなければ差が最小の候補を使う。
