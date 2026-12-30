@@ -22,8 +22,8 @@ from worldforge.bridge.vanilla_bridge import VanillaProtocolBridge
 from worldforge.contracts.types import ViolationReport
 from worldforge.ir.compiler import compile_authoring_ir
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import build_geometry_field
-from worldforge.ir.shape_solver import VoxelShapeSolver
+from worldforge.ir.geometry_field import build_geometry_field, sample_cell_occupancy_mask
+from worldforge.ir.shape_solver import VoxelShapeSolver, _invariant_axes
 from worldforge.ir.site_fusion import SiteFusionResult, SiteFusionSpec
 from worldforge.mcp.cli import main
 from worldforge.mcp.image_contract import record_l1_delivery
@@ -74,6 +74,45 @@ def test_deform_inverse_and_locality(operation, local, parameters):
     assert field.material_roles(moved, "wall").tolist() == ["trim"] * 3
     assert field.lipschitz_bound is None
     assert field.bounds.contains(Vec3(*(np.floor(moved[0]).astype(int))))
+
+
+@pytest.mark.parametrize(("sides", "width", "height", "angle"), [
+    (3, 9, 18, 45), (3, 15, 24, -60), (3, 15, 18, 90),
+    (4, 9, 18, -45), (4, 15, 24, 60), (4, 15, 18, -90),
+])
+def test_stepped_twist_prism_solves_to_grounded_face_connected_full_blocks(sides, width, height, angle):
+    profile = {"type": "regular_polygon", "sides": sides, "radius": width / 2}
+    field = build_geometry_field({
+        "type": "loft", "start": [0, 0, 0], "end": [0, height, 0], "stepped_twist": True,
+        "keyframes": [{"t": 0, "profile": profile}, {"t": 1, "profile": profile, "twist_deg": angle}],
+    })
+    volume = BlockVolume()
+    block = BlockState.of("minecraft:stone_bricks")
+    constraints = PlacementConstraints(denied_blocks=frozenset({
+        "minecraft:stone_brick_slab", "minecraft:stone_brick_stairs", "minecraft:stone_brick_wall",
+    }))
+    VoxelShapeSolver(constraints=constraints).solve(field, volume, block, source_id="twist")
+    layers = [set() for _ in range(height)]
+    for pos, state in volume:
+        if state == AIR:
+            continue
+        assert state == block and 0 <= pos.y < height
+        layers[pos.y].add((pos.x, pos.z))
+    shared_faces = min(len(lower & upper) for lower, upper in zip(layers, layers[1:]))
+    assert shared_faces > 0
+    # 多角形の頂点方向を次数 sides のモーメントで測り、回転対称で折り返す位相をつなぐ。
+    moments = [sum(complex(x + 0.5, z + 0.5) ** sides for x, z in layer) for layer in layers]
+    phases = np.unwrap(np.angle(moments))
+    rotation = np.rad2deg(phases[-1] - phases[0]) / sides
+    assert rotation == pytest.approx(angle, abs=8)
+    for y, layer in enumerate(layers):
+        x, z = max(layer)
+        mask, count = sample_cell_occupancy_mask(field, Vec3(x, y, z))
+        assert count > 0 and _invariant_axes(mask) & 1
+    report = VerificationEngine().verify(volume, build_id="twist", revision=1, ground_y=0)
+    assert not {"UNGROUNDED_COMPONENT", "EDGE_OR_POINT_ONLY_CONTACT"} & {v.code for v in report.violations}
+    print(f"Twist: {sides}角柱 幅{width} 高さ{height} {angle:+}° (実測 {rotation:+.1f}°) "
+          f"{sum(map(len, layers))}ブロック 隣接層の共有面最小{shared_faces}")
 
 
 def test_deform_multiple_cavities_remain_airtight():

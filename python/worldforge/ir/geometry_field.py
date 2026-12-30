@@ -800,21 +800,28 @@ class LoftField(GeometryField):
 
     キーの t は 0 から 1 までの厳密な昇順。断面は (u, v) 原点基準で、
     up は v 軸の基準方向。殻厚は断面内と軸方向端面にセル単位で適用する。
+
+    stepped_twist=True は両端の Y が整数の鉛直柱（多角形・矩形・円）に適用する。キーは両端の
+    2 点とし、断面・倍率・オフセットは共通とする。外周の移動量が 1 段につき
+    0.75 ブロック以下になることを目安に、高さに収まる整数区画へ配分する。
+    始端区画と終端区画には各キーの角度を使い、高さ 1 では始端の角度を使う。
+    円などの回転対称な断面では基礎形状だけでねじれを表現できない。
+    その場合の表面装飾による表現はマイルストーン 3 で扱う。
     """
 
     def __init__(
         self, start: Point, end: Point, keyframes: Sequence[Mapping[str, Any]], *,
         interpolation: str = "linear", up: Point | None = None,
-        shell_thickness: float | None = None, closed_ends: bool = True,
+        shell_thickness: float | None = None, closed_ends: bool = True, stepped_twist: bool = False,
     ) -> None:
         try:
-            self._initialize(start, end, keyframes, interpolation, up, shell_thickness, closed_ends)
+            self._initialize(start, end, keyframes, interpolation, up, shell_thickness, closed_ends, stepped_twist)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise WorldForgeError(f"loft の入力が不正です: {exc}") from exc
 
     def _initialize(
         self, start: Point, end: Point, keyframes: Sequence[Mapping[str, Any]],
-        interpolation: str, up: Point | None, thickness: float | None, closed_ends: bool,
+        interpolation: str, up: Point | None, thickness: float | None, closed_ends: bool, stepped_twist: bool,
     ) -> None:
         if len(keyframes) < 2:
             raise ValueError("キーフレームは 2 点以上が必要です")
@@ -854,6 +861,27 @@ class LoftField(GeometryField):
         radii = [np.linalg.norm(profile.size) for profile in self._profiles]
         scales = self._values[:, :2].max(axis=1)
         radius = max(max(radii[i:i + 2]) * max(scales[i:i + 2]) for i in range(len(radii) - 1))
+        self._twist_layers = None
+        if stepped_twist:
+            if axis[0] != 0 or axis[2] != 0 or np.any(ends[:, 1] != np.floor(ends[:, 1])):
+                raise ValueError("stepped_twist には両端の Y が整数の鉛直軸が必要です")
+            profile = self._profiles[0]
+            other = self._profiles[1]
+            if (len(keyframes) != 2 or (profile.vertices is None and profile.kind not in ("rect", "circle"))
+                or profile.kind != other.kind or not np.array_equal(profile.size, other.size)
+                or not np.array_equal(profile.vertices, other.vertices)
+                or not np.array_equal(self._values[0, [0, 1, 3, 4]], self._values[1, [0, 1, 3, 4]])):
+                raise ValueError("stepped_twist には同じ断面・倍率・オフセットの両端キーが必要です")
+            scale = self._values[0, :2]
+            if profile.vertices is not None:
+                radius = float(np.linalg.norm(profile.vertices * scale, axis=1).max())
+            elif profile.kind == "rect":
+                radius = float(np.linalg.norm(profile.size * scale))
+            else:
+                radius = float(np.max(profile.size * scale))
+            first, last = map(math.radians, self._values[:, 2])
+            intervals = math.ceil(min(self._length - 1, radius * abs(last - first) / 0.75))
+            self._twist_layers = intervals + 1
         offset = self._values[:, 3:]
         u_shifts, v_shifts = offset[:, :1] * self._u, offset[:, 1:] * self._v
         extent = radius * np.hypot(self._u, self._v)
@@ -872,7 +900,14 @@ class LoftField(GeometryField):
             if not self._seeds:
                 raise ValueError("shell_thickness を適用すると内部空洞が残りません")
 
-    def _parameters(self, t: np.ndarray) -> np.ndarray:
+    def _parameters(self, t: np.ndarray, height: np.ndarray) -> np.ndarray:
+        if self._twist_layers is not None:
+            y = np.clip(np.floor(height), 0, self._length - 1)
+            layer = np.floor(y * self._twist_layers / self._length)
+            weight = layer / max(self._twist_layers - 1, 1)
+            params = np.repeat(self._values[:1], len(t), axis=0)
+            params[:, 2] = (1 - weight) * self._values[0, 2] + weight * self._values[1, 2]
+            return params
         if self._curve is not None:
             return self._curve(t)
         return np.column_stack([np.interp(t, self._ts, column) for column in self._values.T])
@@ -888,7 +923,7 @@ class LoftField(GeometryField):
         intervals = np.clip(np.searchsorted(self._ts, t, side="right") - 1, 0, len(self._ts) - 2)
         seeds = []
         best = 0.0
-        for height, i, params in zip(heights, intervals, self._parameters(t), strict=True):
+        for height, i, params in zip(heights, intervals, self._parameters(t, heights), strict=True):
             profiles = self._profiles[i:i + 2]
             lower = np.array([profile.minimum for profile in profiles]) * params[:2]
             upper = np.array([profile.maximum for profile in profiles]) * params[:2]
@@ -930,12 +965,15 @@ class LoftField(GeometryField):
         delta = points - self._start
         height = np.sum(delta * self._axis, axis=1)
         t = np.clip(height / self._length, 0, 1)
-        params = self._parameters(t)
+        params = self._parameters(t, height)
         x = np.sum(delta * self._u, axis=1) - params[:, 3]
         y = np.sum(delta * self._v, axis=1) - params[:, 4]
         angle = np.deg2rad(params[:, 2])
         cos, sin = np.cos(angle), np.sin(angle)
         local = np.column_stack((x * cos + y * sin, y * cos - x * sin))
+        ends = np.maximum(-height, height - self._length)
+        if self._twist_layers is not None:
+            return self._profiles[0].signed(local, params[:, :2]), ends
         intervals = np.clip(np.searchsorted(self._ts, t, side="right") - 1, 0, len(self._ts) - 2)
         side = np.empty(len(points))
         for i in np.unique(intervals):
@@ -947,7 +985,7 @@ class LoftField(GeometryField):
             a = self._profiles[i].signed(sample, scale)
             b = self._profiles[i + 1].signed(sample, scale)
             side[active] = a + weight * (b - a)
-        return side, np.maximum(-height, height - self._length)
+        return side, ends
 
     def _inner_distance(self, points: np.ndarray) -> np.ndarray:
         side, ends = self._distances(points)

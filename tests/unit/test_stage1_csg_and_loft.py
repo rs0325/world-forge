@@ -168,6 +168,34 @@ def test_cubic_interpolation_differs_from_linear_between_knots():
     assert LoftField((0, 0, 0), (0, 8, 0), keys, interpolation="cubic").eval_signed(point)[0] < 0
 
 
+@pytest.mark.parametrize("angle", (-90, 90))
+def test_stepped_loft_keeps_the_rotation_constant_within_each_integer_section(angle):
+    profile = {"type": "regular_polygon", "sides": 3, "radius": 7.5}
+    keys = [{"t": 0, "profile": profile}, {"t": 1, "profile": profile, "twist_deg": angle}]
+    field = LoftField((1, -3, 2), (1, 21, 2), keys, stepped_twist=True)
+    radii = np.linspace(4, 8, 5)
+    azimuth = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    x = (radii[:, None] * np.cos(azimuth)).ravel() + 1
+    z = (radii[:, None] * np.sin(azimuth)).ravel() + 2
+    # 外周半径 7.5 と総角度 90 度から 16 回転間隔・17 区画になる。
+    for y in range(24):
+        expected_angle = angle * (y * 17 // 24) / 16
+        reference = LoftField((1, -3, 2), (1, 21, 2), [dict(key, twist_deg=expected_angle) for key in keys])
+        for fraction in (1 / 32, 31 / 32):
+            points = np.column_stack((x, np.full_like(x, y - 3 + fraction), z))
+            np.testing.assert_allclose(field.eval_signed(points), reference.eval_signed(points), atol=1e-12)
+
+
+def test_stepped_loft_caps_rotation_intervals_at_the_column_height():
+    keys = [_frame(0, "rect"), _frame(1, "rect", twist_deg=90)]
+    start, end = (0, 0, 0), (0, 2, 0)
+    field = LoftField(start, end, keys, stepped_twist=True)
+    points = np.array([[1.5, 0.9, 0], [1.5, 1.0, 0], [1.5, 1.1, 0]])
+    assert list(field.eval_signed(points) < 0) == [True, False, False]
+    single = LoftField(start, (0, 1, 0), keys, stepped_twist=True)
+    assert single.eval_signed(points[:1])[0] < 0
+
+
 @pytest.mark.parametrize(
     ("kind", "inside", "outside"),
     [("ellipse", (0, 0.7), (0, 1.2)), ("polygon", (-1, 1), (1, 1)),
