@@ -1,6 +1,7 @@
 """自動建築の不変軸と垂直形状の候補選出を施工結果で検証する。"""
 
 from itertools import product
+from math import ceil, sqrt
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume
+from worldforge.verify.engine import VerificationEngine
 
 ORIGIN = Vec3(0, 0, 0)
 MATERIALS = ("stone_bricks", "smooth_stone", "spruce_planks", "bamboo_planks", "cut_copper")
@@ -162,10 +164,114 @@ def test_extrusions_and_horizontal_plates_preserve_their_constant_axes(kind):
     else:
         field = Extrusion()
     volume, masks = solve(field, "spruce_planks", constraints=constraints)
+    assert_axes(field, volume, masks, required)
     if kind == "floating":
-        assert not list(volume)
+        assert len(list(volume)) == 6
+        assert {state.get("type") for _, state in volume} == {"bottom"}
+
+
+@pytest.mark.parametrize("width,depth,axis,peak,material", (
+    (4, 3, "x", 2.25, "stone_bricks"),
+    (4, 5, "z", 2.25, "stone_bricks"),
+    (4, 3, "x", 2.25, "smooth_stone"),
+    (5, 3, "z", 2.08, "stone_bricks"),
+    (5, 4, "x", 2.38, "stone_bricks"),
+    (5, 5, "z", 2.38, "smooth_stone"),
+))
+def test_gable_ridge_reaches_both_ends(width, depth, axis, peak, material):
+    def point(x, y, z):
+        return Vec3(x, y, z) if axis == "x" else Vec3(z, y, x)
+
+    class Gable(GeometryField):
+        bounds = AABB(ORIGIN, point(width - 1, 2, depth - 1))
+        symmetry_transforms = ("mirror_x", "mirror_z")
+
+        def eval_signed(self, points):
+            x, y, _ = points.T if axis == "x" else points[:, (2, 1, 0)].T
+            return y + abs(x - width / 2) - peak
+
+    field = Gable()
+    volume, masks = solve(field, material)
+    grid = raster_occupancy(field, volume, masks)
+    np.testing.assert_array_equal(grid, np.flip(grid, axis=2 if axis == "x" else 1))
+    for x, y in product(range(width), range(3)):
+        section = [volume.get(point(x, y, z)) for z in range(depth)]
+        assert section == [section[0]] * depth, (x, y, section)
+    ridge = width // 2
+    for z in range(depth):
+        assert volume.get(point(ridge, 1, z)) is not None
+        if width % 2 == 0:
+            left = volume.get(point(ridge - 1, 1, z))
+            right = volume.get(point(ridge, 1, z))
+            assert left is not None
+            if material == "stone_bricks":
+                assert {left.get("facing"), right.get("facing")} == ({"east", "west"} if axis == "x"
+                                                                   else {"north", "south"})
+        elif peak < 2.25:
+            assert 0 < sample_cell_occupancy_mask(field, point(ridge, 2, z))[1] < 256
+            assert volume.get(point(ridge, 2, z)) is None
+        else:
+            assert volume.get(point(ridge, 2, z)).get("type") == "bottom"
+    assert not VerificationEngine().verify(volume, build_id="gable", revision=1).violations
+
+
+@pytest.mark.parametrize("bottom,top,supports,deny_slab,expected", (
+    (0.32, 0.68, (), False, "bottom"),
+    (0.12, 0.46, (), False, "bottom"),
+    (0.54, 0.88, (), False, "top"),
+    (0.32, 0.68, (1,), False, "top"),
+    (0.32, 0.68, (-1, 1), False, None),
+    (0.32, 0.68, (), True, None),
+    (0.1, 0.9, (), False, None),
+))
+def test_horizontal_thin_plate_retains_each_column(bottom, top, supports, deny_slab, expected):
+    volume = BlockVolume()
+    for y in supports:
+        volume.set(Vec3(0, y, 0), BlockState.parse("stone"), source_id="support")
+    constraints = PlacementConstraints(denied_blocks=frozenset({"minecraft:stone_brick_slab"})
+                                       if deny_slab else frozenset())
+    field = BoxField((0, bottom, 0), (1, top, 1))
+    volume, _ = solve(field, "stone_bricks", volume=volume, constraints=constraints)
+    state = volume.get(ORIGIN)
+    assert state is not None and state.get("type") == expected
+    assert state.id == ("minecraft:stone_brick_slab" if expected else "minecraft:stone_bricks")
+    assert not VerificationEngine().verify(volume, build_id="plate", revision=1).violations
+
+
+@pytest.mark.parametrize("length,slope,supported", (
+    (8, 0.5, True), (8, 0.5, False), (26, 1 / sqrt(3), True),
+))
+def test_pitch_plate_keeps_half_step_heights_and_face_contact(length, slope, supported):
+    class Pitch(GeometryField):
+        bounds = AABB(ORIGIN, Vec3(length - 1, ceil(length * slope), 1))
+        symmetry_transforms = ("mirror_z",)
+
+        def eval_signed(self, points):
+            x, y, _ = points.T
+            return abs(y - (0.25 + slope * np.maximum(x - 0.5, 0))) - 0.25
+
+    volume = BlockVolume()
+    expected = {}
+    for x in range(length):
+        y, half = divmod(round(2 * (0.25 + slope * x) - 0.5), 2)
+        for z in range(2):
+            expected[Vec3(x, y, z)] = "top" if half else "bottom"
+        if supported:
+            for level in range(y + 1):
+                volume.set(Vec3(x, level, -1), BlockState.parse("stone"), source_id="wall")
+    volume, _ = solve(Pitch(), "stone_bricks", volume=volume)
+    plate = {pos: state for pos, state in volume if volume.source_id_at(pos) == "shape"}
+    assert expected.keys() <= plate.keys()
+    if supported:
+        assert {pos: state.get("type") for pos, state in plate.items()} == expected
     else:
-        assert_axes(field, volume, masks, required)
+        assert sum(state.get("type") == expected[pos] for pos, state in plate.items() if pos in expected) >= length
+        assert len(plate) <= 2 * length + length // 2
+        assert all(0 <= pos.z < 2 and sample_cell_occupancy_mask(Pitch(), pos)[1] for pos in plate)
+    failures = VerificationEngine().verify(volume, build_id="pitch", revision=1).violations
+    assert not [item for item in failures if item.code in {
+        "ENVELOPE_GAP", "EDGE_OR_POINT_ONLY_CONTACT", "UNGROUNDED_COMPONENT",
+    }]
 
 
 def test_exact_axis_bits_and_resolved_wall_and_double_slab_masks():
