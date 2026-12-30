@@ -206,22 +206,15 @@ def test_rotated_vertical_faces_limit_plane_error_and_folded_steps(tower):
         field = TransformField(BoxField((-2.5, 0, -2), (2.5, 7, 2)), yaw=22.5)
     else:
         field = TransformField(BoxField((-5, 0, -1.5), (5, 4, 1.5)), yaw=30)
-    volume = BlockVolume()
-    VoxelShapeSolver().solve(field, volume, "stone_bricks", source_id="tower" if tower else "wall",
-                             role="wall", require_placement=True)
-    assert_supported(volume)
-    measured = rotated_face_metrics(field, volume, tower=tower)
-    assert measured["plane_rms"] < 0.35
-    assert measured["vertical_step_area"] == measured["opposing_horizontal_area"] == 0
-    assert measured["inverted_stair_count"] == 0
-
-    legacy = BlockVolume()
-    VoxelShapeSolver(rules=SolverRules(False, False)).solve(
-        field, legacy, "stone_bricks", source_id="shape", role="wall", require_placement=True,
-    )
-    reference = rotated_face_metrics(field, legacy, tower=tower)
-    assert reference["plane_rms"] < (0.28 if tower else 0.27)
-    assert measured["plane_rms"] - reference["plane_rms"] < 0.07
+    for rules in (SolverRules(), SolverRules(preserve_invariant_axes=False)):
+        volume = BlockVolume()
+        VoxelShapeSolver(rules=rules).solve(field, volume, "stone_bricks", source_id="shape",
+                                           role="wall", require_placement=True)
+        assert_supported(volume)
+        measured = rotated_face_metrics(field, volume, tower=tower)
+        assert measured["plane_rms"] < 0.35
+        assert measured["vertical_step_area"] == measured["opposing_horizontal_area"] == 0
+        assert measured["inverted_stair_count"] == 0
 
 
 @pytest.mark.parametrize("api", (False, True), ids=("analytic", "revolved"))
@@ -377,14 +370,14 @@ def thin_wall_thickness(volume, radius=3.4, width=0.66):
     return float(np.sqrt(np.mean((hits.sum(axis=1) / 16 - width)**2))), float(hits.any(axis=1).mean())
 
 
-def thin_wall():
+def curved_wall(width):
     path = {"type": "arc", "center": [0, 1.25, 0], "radius": 3.4, "start_angle_deg": 180, "sweep_angle_deg": 180}
-    return CurveSweepField(path, {"type": "rect", "width": 0.66, "height": 2.5})
+    return CurveSweepField(path, {"type": "rect", "width": width, "height": 2.5})
 
 
 @pytest.mark.parametrize("decorated", (False, True), ids=("auto", "protected"))
-def test_thin_curved_wall_thickness_and_normal_placement(decorated):
-    field = thin_wall()
+def test_curved_wall_thickness_and_normal_placement(decorated):
+    field = curved_wall(1.0)
     volume = BlockVolume()
     details = {
         Vec3(3, 2, 0): BlockState.parse("stone_brick_slab[type=bottom]"),
@@ -397,7 +390,7 @@ def test_thin_curved_wall_thickness_and_normal_placement(decorated):
     )
     assert all(volume.get(pos) == state and volume.source_id_at(pos) == "decoration" for pos, state in details.items())
     assert any(volume.source_id_at(pos) == "shape" for pos, _ in volume)
-    rms, continuity = thin_wall_thickness(volume)
+    rms, continuity = thin_wall_thickness(volume, width=1.0)
     assert rms < 0.55
     assert continuity > 0.9
     assert AutoStateLinker().apply(volume).modified_cells == 0

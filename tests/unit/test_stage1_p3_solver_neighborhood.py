@@ -72,10 +72,10 @@ def _pair_comparison(monkeypatch, field, **kwargs):
 
 
 def test_thin_curve_connects_two_walls_together(monkeypatch):
-    # 旧ルールで、初期配置の階段をペア更新で接続済みの塀に置き換える経路を検証する。
+    # 初期配置の階段を、明示指定した塀を接続するペア更新で置き換える。
     before, after = _pair_comparison(
         monkeypatch, _ThinCurve(), profile="smoothness", palette=("stone_brick_wall",),
-        rules=solver.SolverRules(preserve_invariant_axes=False, prefer_solid_thin_wall=False),
+        rules=solver.SolverRules(preserve_invariant_axes=False),
     )
     assert all(not state.id.endswith("_wall") for _, state in before)
     assert after.get(_ORIGIN).id.endswith("_wall") and after.get(_ORIGIN).get("east") == "low"

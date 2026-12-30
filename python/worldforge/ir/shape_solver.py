@@ -88,8 +88,6 @@ _HALO = tuple((Vec3(x, y, z), (slice(4 + 4*y, 8 + 4*y), slice(4 + 4*z, 8 + 4*z),
 _CENTER = (slice(4, 8),) * 3
 _AXES = (0, 1, 2)  # Y、Z、X
 _INV_ALL = 0b111
-_HORIZONTAL_FACES = tuple(FACE_INDEX[face] for face in HORIZONTAL)
-_THIN_WALL_OFFSETS = tuple(Vec3(x, 0, z) for x, z in product(range(-1, 2), repeat=2))
 _LOOKAHEAD_KINDS = ("wall", "pane", "fence", "stairs")
 _TOP_K = 8
 # 半セルの近似幅に、4³ の距離標本の半ピッチを加えた突出の上限。
@@ -110,10 +108,13 @@ def _automatic_powered(block_id: str, opened: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SolverRules:
-    """造形用途に応じて個別に無効化できる自動建築ルール。既定はすべて有効。"""
+    """造形用途に応じて個別に無効化できる自動建築ルール。
+
+    preserve_invariant_axes: まっすぐな壁や同じ断面の屋根に余計な段差を作らない。
+    require_cutout_trapdoor_backing: 隙間のあるトラップドアの裏に基礎を確保する。
+    """
 
     preserve_invariant_axes: bool = True
-    prefer_solid_thin_wall: bool = True
     require_cutout_trapdoor_backing: bool = True
 
 
@@ -346,6 +347,7 @@ class _Target:
         rotation_penalty: Callable[[bytes], int] | None = None,
         *,
         prefer_symmetry: bool = False,
+        prefer_coverage: bool = False,
     ) -> BlockState:
         missing = candidates.keys() - self.errors.keys()
         if missing:
@@ -368,7 +370,12 @@ class _Target:
             return candidates[tied[0]]
         self._find_frames()
 
-        return candidates[min(tied, key=lambda key: (*self.frame_rank(key, masks), candidates[key].to_string()))]
+        selected = min(tied, key=lambda key: (*self.frame_rank(key, masks), candidates[key].to_string()))
+        # 欠損と突出の合計が同じなら、全占有の方が目標と重なる体積は大きい。
+        if (prefer_coverage and selected == _AIR_KEY and _FULL_KEY in tied
+                and self.errors[_AIR_KEY] == self.errors[_FULL_KEY]):
+            selected = _FULL_KEY
+        return candidates[selected]
 
     def frame_rank(self, key: bytes, masks: _VisualMasks) -> tuple[int, tuple[int, ...]]:
         if key not in self.ranks:
@@ -774,8 +781,15 @@ class VoxelShapeSolver:
         family = () if record is None else tuple(
             variant for shape, variant in record.family_variants.items() if shape in _FAMILY_SHAPES
         )
+        supplied = (base, *(BlockState.parse(entry) if isinstance(entry, str) else entry for entry in palette))
+        slab_types: dict[str, set[str | None]] = {}
+        for state in supplied:
+            record = self.index.get(state.id)
+            if record is not None and record.shape == "slab":
+                variant = self.constraints.copper_variant(state, self.index)
+                slab_types.setdefault(variant.id, set()).add(variant.get("type"))
         states: dict[BlockState, None] = {}
-        for entry in (base, *family, *palette):
+        for entry in (base, *family, *supplied[1:]):
             state = BlockState.parse(entry) if isinstance(entry, str) else entry
             if _is_protected_block(state) or _is_air(state) or self.index.get(state.id) is None:
                 continue
@@ -792,6 +806,12 @@ class VoxelShapeSolver:
                 ("straight",) if key == "shape" and not self.fixed_corners else rec.properties[key]
                 for key in axes
             ]
+            if rec.shape == "slab" and variant.id in slab_types and "type" in axes:
+                allowed = slab_types[variant.id]
+                if allowed == {"double"}:
+                    values[axes.index("type")] = ("double",)
+                elif "double" not in allowed:
+                    values[axes.index("type")] = tuple(value for value in rec.properties["type"] if value != "double")
             for combination in product(*values):
                 props = dict(rec.default_properties) | dict(variant.properties) | dict(zip(axes, combination))
                 if rec.shape in ("trapdoor", "fence_gate"):
@@ -862,7 +882,6 @@ class VoxelShapeSolver:
         """
         weights = _WEIGHTS[self.quality_profile if quality_profile is None else quality_profile]
         active_rules = self.rules if rules is None else rules
-        protect_thin_walls = active_rules.prefer_solid_thin_wall and not carve_only
         if field.bounds is None:
             return ShapeSolveResult((), (), (), (), frozenset())
         editable = set(editable_source_ids) | {source_id}
@@ -945,17 +964,61 @@ class VoxelShapeSolver:
             selected = cell_role(pos)
             return material_pool(selected) if selected is not None else pool
 
-        def candidate_id(entry: BlockState | str) -> str:
+        def explicit_state(entry: BlockState | str) -> BlockState:
             state = BlockState.parse(entry) if isinstance(entry, str) else entry
-            return self.constraints.copper_variant(state, self.index).id
+            return self.constraints.copper_variant(state, self.index)
 
-        explicit_ids = frozenset(map(candidate_id, (block, *palette)))
-        role_explicit_ids = {name: frozenset({candidate_id(entry)}) for name, entry in (role_blocks or {}).items()}
+        supplied = tuple(map(explicit_state, (block, *palette)))
+        role_supplied = {name: explicit_state(entry) for name, entry in (role_blocks or {}).items()}
+        explicit_ids = frozenset(state.id for state in supplied)
+        role_explicit_ids = {name: frozenset({state.id}) for name, state in role_supplied.items()}
+        explicit_doubles = frozenset(state.id for state in supplied if state.get("type") == "double")
+        role_doubles = {
+            name: frozenset({state.id}) if state.get("type") == "double" else frozenset()
+            for name, state in role_supplied.items()
+        }
 
         def explicit_ids_at(pos: Vec3) -> frozenset[str]:
-            if carve_only:
-                return frozenset()
-            return role_explicit_ids.get(cell_role(pos), explicit_ids)
+            return frozenset() if carve_only else role_explicit_ids.get(cell_role(pos), explicit_ids)
+
+        def automatic_double(pos: Vec3, state: BlockState) -> bool:
+            return state.get("type") == "double" and (
+                carve_only or state.id not in role_doubles.get(cell_role(pos), explicit_doubles)
+            )
+
+        up = DIRECTIONS["up"]
+        bodies: set[Vec3] = set()
+        caps: set[Vec3] = set()
+        if not carve_only:
+            for pos, target in targets.items():
+                if not target.count or cell_role(pos) in _WINDOW_CUTOUT_ROLES:
+                    continue
+                below, above = pos - up, pos + up
+                lower = targets.get(below)
+                upper = targets.get(above)
+                if target.invariant_axes & 1:
+                    if any(
+                        other is not None and np.array_equal(target.mask, other.mask)
+                        for other in (lower, upper)
+                    ):
+                        bodies.add(pos)
+                    continue
+                if upper is not None and upper.count:
+                    continue
+                if lower is None and field.bounds.contains(below):
+                    lower = _Target(sample_cell_occupancy_mask(field, below)[0])
+                if lower is None or not lower.count or not lower.invariant_axes & 1:
+                    continue
+                grid = unpack_occupancy16(target.mask)
+                footprint = unpack_occupancy16(lower.mask)[0]
+                height = int(grid.any(axis=(1, 2)).sum())
+                if (4 <= height < 12
+                        and np.all(grid[:height] == footprint) and not grid[height:].any()
+                        and (upper is not None or not field.bounds.contains(above)
+                             or not sample_cell_occupancy_mask(field, above)[1])):
+                    caps.add(pos)
+                    if below in targets and cell_role(below) not in _WINDOW_CUTOUT_ROLES:
+                        bodies.add(below)
 
         @cache
         def cutout_trapdoor(block_id: str) -> bool:
@@ -972,80 +1035,18 @@ class VoxelShapeSolver:
             return not requires_backing(pos, state) or self._has_trapdoor_backing(state, adjacent)
 
         def invariant_allows(pos: Vec3, state: BlockState, key: bytes | None = None) -> bool:
-            axes = targets[pos].invariant_axes
-            return (
-                not active_rules.preserve_invariant_axes
-                or not axes or _is_air(state) or state == original[pos] or state.id in explicit_ids_at(pos)
-                or self.masks.invariant_axes(self.masks.key(state) if key is None else key) & axes == axes
-            )
+            if _is_air(state) or state == original[pos] or state.id in explicit_ids_at(pos):
+                return True
+            axes = targets[pos].invariant_axes if active_rules.preserve_invariant_axes else 0
+            if pos in bodies:
+                return (self.masks.key(state) if key is None else key) == _FULL_KEY
+            if pos in caps and self.index.get(state.id).shape in ("trapdoor", "wall", "fence"):
+                return False
+            return not axes or self.masks.invariant_axes(self.masks.key(state) if key is None else key) & axes == axes
 
         @cache
         def target_faces(pos: Vec3) -> tuple[int, ...]:
             return _face_bits(unpack_occupancy16(targets[pos].mask))
-
-        def is_thin_wall(pos: Vec3) -> bool:
-            target = targets[pos]
-            return bool(protect_thin_walls and target.invariant_axes & 1 and 0 < target.count < 4096)
-
-        @cache
-        def required_wall_faces(pos: Vec3) -> tuple[tuple[int, int], ...]:
-            if not is_thin_wall(pos):
-                return ()
-            bits = target_faces(pos)
-            contacts = []
-            for face in _HORIZONTAL_FACES:
-                other = pos + _STEPS[face]
-                if (other in targets
-                        and (shared := bits[face] & target_faces(other)[face ^ 1]).bit_count() >= 64):
-                    contacts.append((face, shared))
-            return tuple(contacts)
-
-        def occupied_face(state: BlockState | None, face: int) -> int:
-            if _is_air(state) or self.index.get(state.id) is None:
-                return 0
-            key = self.masks.key(state)
-            return self.masks.faces[key][face] if key != _AIR_KEY else 0
-
-        def wall_contacts(
-            pos: Vec3, get_block: Callable[[Vec3], BlockState | None],
-        ) -> tuple[tuple[int, int], ...]:
-            # 相手が目標端面に届いていれば、双方が接する画素まで候補を絞る。
-            return tuple(
-                (face, (shared & occupied_face(get_block(pos + _STEPS[face]), face ^ 1)) or shared)
-                for face, shared in required_wall_faces(pos)
-            )
-
-        def reaches_wall_faces(key: bytes, contacts: tuple[tuple[int, int], ...]) -> bool:
-            return all(key != _AIR_KEY and self.masks.faces[key][face] & shared for face, shared in contacts)
-
-        def thin_wall_allows_air(pos: Vec3, get_block: Callable[[Vec3], BlockState | None]) -> bool:
-            target = targets[pos]
-            if not is_thin_wall(pos):
-                return True
-            bits = target_faces(pos)
-            areas = {face: bits[face].bit_count() for face in _HORIZONTAL_FACES}
-
-            def overlaps(face: int, other: Vec3) -> bool:
-                return bool(bits[face] & occupied_face(get_block(other), face ^ 1))
-
-            if target.count >= 768:
-                touched = {face: area for face, area in areas.items()
-                           if area >= 32 and not target.invariant_axes & (1 << (face // 2))}
-                primary = max(touched.values(), default=0)
-                if not any(
-                    area == primary
-                    and ((other := pos + _STEPS[face]) not in targets or targets[other].count > target.count)
-                    and overlaps(face, other)
-                    for face, area in touched.items()
-                ):
-                    return False
-            required = {face for face, _ in required_wall_faces(pos)}
-            joined = [face for face, area in areas.items()
-                      if area >= 64 and (face in required or overlaps(face, pos + _STEPS[face]))]
-            return not any(
-                a // 2 != b // 2 and _is_air(get_block(pos + _STEPS[a] + _STEPS[b]))
-                for i, a in enumerate(joined) for b in joined[i + 1:]
-            )
 
         cross_axes = [axes for name, axes in (("rot90_x", (0, 1)), ("rot90_z", (2, 0)))
                       if name in field.symmetry_transforms]
@@ -1161,7 +1162,7 @@ class VoxelShapeSolver:
             else:
                 locks.discard(pos)
 
-        def apply_updates(updates: Mapping[Vec3, BlockState], *, settling_cycle: bool = False) -> bool:
+        def apply_updates(updates: Mapping[Vec3, BlockState]) -> bool:
             changed = False
             for pos, state in updates.items():
                 if pos in host_cells and _is_air(state):
@@ -1170,9 +1171,8 @@ class VoxelShapeSolver:
                     state = self._connected(pos, state, read, locks)
                     if not invariant_allows(pos, state):
                         continue
-                if state == states[pos] or not preserves_neighbors(pos, state):
-                    continue
-                if not settling_cycle and not thin_wall_allows(pos, state, read, locks):
+                if (state == states[pos] or not preserves_neighbors(pos, state)
+                        or not double_allows(pos, state, read, locks)):
                     continue
                 if requires_backing(pos, state) and not self._has_trapdoor_backing(state, neighbors_at(pos)):
                     continue
@@ -1251,38 +1251,56 @@ class VoxelShapeSolver:
                 if preserves_neighbors(pos, resolved, proposed, proposed_locks):
                     yield key, resolved
 
-        def overlaps_target(pos: Vec3, keys: Iterable[bytes]) -> bool:
-            return any(key != _AIR_KEY and np.any(self.masks.masks[key] & targets[pos].mask) for key in keys)
+        @cache
+        def full_pool(bases: tuple[BlockState, ...]) -> tuple[BlockState, ...]:
+            return tuple(state for state in bases if self.masks.key(state) == _FULL_KEY)
 
-        def thin_wall_allows(
-            pos: Vec3, state: BlockState | None, get_block: Callable[[Vec3], BlockState | None],
+        def double_allows(
+            pos: Vec3, state: BlockState, get_block: Callable[[Vec3], BlockState | None],
             candidate_locks: Collection[Vec3],
         ) -> bool:
-            if not is_thin_wall(pos):
+            if not automatic_double(pos, state):
                 return True
-            air = _is_air(state)
-            contacts = ()
-            if air:
-                if thin_wall_allows_air(pos, get_block):
-                    return True
-            else:
-                contacts = wall_contacts(pos, get_block)
-                if not contacts or reaches_wall_faces(self.masks.key(state), contacts):
-                    return True
-            return not any(
-                key != _AIR_KEY and reaches_wall_faces(key, contacts) and overlaps_target(pos, (key,))
-                for key, _ in legal_candidates(pos, bases_with_original(pos, pool_at(pos)), get_block, candidate_locks)
-            )
+            bases = bases_with_original(pos, full_pool(pool_at(pos)))
+            full = (base for base in bases if not _is_air(base) and base.get("type") != "double")
+            return not any(key == _FULL_KEY for key, _ in legal_candidates(pos, full, get_block, candidate_locks))
 
-        def thin_wall_updates_allow(
+        @cache
+        def cap_pool(bases: tuple[BlockState, ...]) -> tuple[BlockState, ...]:
+            return tuple(state for state in bases if state.get("type") == "bottom"
+                         or self.masks.key(state) == _FULL_KEY)
+
+        def cap_choice(
+            pos: Vec3, get_block: Callable[[Vec3], BlockState | None], candidate_locks: Collection[Vec3],
+        ) -> BlockState | None:
+            below = get_block(pos - up)
+            if _is_air(below):
+                air = legal_candidates(pos, (AIR,), get_block, candidate_locks)
+                return AIR if pos not in host_cells and next(air, None) is not None else None
+            if self.index.get(below.id) is None or self.masks.key(below) != _FULL_KEY:
+                return None
+            fallback = None
+            for key, state in legal_candidates(pos, cap_pool(pool_at(pos)), get_block, candidate_locks):
+                if state.get("type") == "bottom":
+                    return state
+                if fallback is None and key == _FULL_KEY and double_allows(pos, state, get_block, candidate_locks):
+                    fallback = state
+            return fallback
+
+        def caps_allow(
             updates: Mapping[Vec3, BlockState], proposed: Callable[[Vec3], BlockState | None],
             proposed_locks: Collection[Vec3],
         ) -> bool:
-            if not protect_thin_walls:
+            if not caps:
                 return True
-            affected = {pos + offset for pos in updates for offset in _THIN_WALL_OFFSETS}
-            return all(thin_wall_allows(pos, proposed(pos), proposed, proposed_locks)
-                       for pos in affected & targets.keys())
+            for pos in caps & (updates.keys() | {point + up for point in updates}):
+                if (choice := cap_choice(pos, proposed, proposed_locks)) is None:
+                    continue
+                state = proposed(pos)
+                if (state is None or self.masks.key(state) != self.masks.key(choice)
+                        or (choice.get("type") == "bottom" and state.get("type") != "bottom")):
+                    return False
+            return True
 
         def choices_at(
             pos: Vec3, bases: Sequence[BlockState], *, report_rejection: bool = False,
@@ -1291,36 +1309,24 @@ class VoxelShapeSolver:
             for key, resolved in legal_candidates(
                 pos, bases_with_original(pos, bases), read, locks, report_rejection=report_rejection,
             ):
-                candidates.setdefault(key, resolved)
-            if protect_thin_walls and (contacts := wall_contacts(pos, read)):
-                connected = {key: state for key, state in candidates.items() if reaches_wall_faces(key, contacts)}
-                if overlaps_target(pos, connected):
-                    candidates = connected | ({_AIR_KEY: AIR} if _AIR_KEY in candidates else {})
-            if (_AIR_KEY in candidates and not thin_wall_allows_air(pos, read)
-                    and overlaps_target(pos, candidates)):
-                del candidates[_AIR_KEY]
-            if (_AIR_KEY in candidates and _FULL_KEY in candidates and active_rules.preserve_invariant_axes
-                    and targets[pos].count == 2048 and is_thin_wall(pos)
-                    and any((other := pos + step) in targets and np.array_equal(targets[pos].mask, targets[other].mask)
-                            for step in _STEPS[:2])):
-                # 同一断面が続く半占有列では、同じ XOR 誤差で目標を覆える全占有を残す。
-                del candidates[_AIR_KEY]
+                if double_allows(pos, resolved, read, locks):
+                    candidates.setdefault(key, resolved)
             return candidates
 
         def best_state(pos: Vec3, bases: Sequence[BlockState]) -> BlockState:
             target = targets[pos]
             if target.mask is _EMPTY and preserves_neighbors(pos, AIR):
                 return AIR
+            # 真下が覆う範囲は、境界の突出や XOR 誤差で下付きハーフを除外しない。
+            if pos in caps and (choice := cap_choice(pos, read, locks)) is not None:
+                return choice
             candidates = choices_at(pos, bases, report_rejection=True)
             return target.best(
                 candidates, self.masks, rotation_penalty, prefer_symmetry=closed,
+                prefer_coverage=not carve_only,
             ) if candidates else states[pos]
 
         # 一様な深部には全占有候補を先に置き、境界の接続評価から参照できるようにする。
-        @cache
-        def full_pool(bases: tuple[BlockState, ...]) -> tuple[BlockState, ...]:
-            return tuple(state for state in bases if self.masks.key(state) == _FULL_KEY)
-
         for pos, target in targets.items():
             if target.mask is _EMPTY:
                 apply_updates({pos: best_state(pos, pool_at(pos))})
@@ -1338,7 +1344,6 @@ class VoxelShapeSolver:
             if not apply_updates(updated):
                 break
 
-        up = DIRECTIONS["up"]
         columns = {}
         segments = []
         if active_rules.preserve_invariant_axes:
@@ -1409,7 +1414,7 @@ class VoxelShapeSolver:
                        or not backing_allows(pos, state, adjacent := neighbors_at(pos, proposed))
                        or not self._allows(state, adjacent)
                        or not preserves_neighbors(pos, state, proposed, locks)
-                       or not thin_wall_allows(pos, state, proposed, locks)
+                       or not double_allows(pos, state, proposed, locks)
                        for pos, state in updates.items()):
                     continue
                 for pos, state in updates.items():
@@ -1424,9 +1429,12 @@ class VoxelShapeSolver:
             for _ in range(_PASSES):
                 changes: dict[Vec3, BlockState] = {}
                 for pos, state in states.items():
+                    if pos in caps and pos not in cycle_cells:
+                        choice = cap_choice(pos, read, locks)
+                        if choice is not None and choice != state:
+                            changes[pos] = choice
+                            continue
                     if _is_air(state):
-                        if pos not in cycle_cells and not thin_wall_allows(pos, state, read, locks):
-                            changes[pos] = best_state(pos, pool_at(pos))
                         continue
                     resolved = self._connected(pos, state, read, locks)
                     adjacent = neighbors_at(pos)
@@ -1435,10 +1443,8 @@ class VoxelShapeSolver:
                     elif not self._allows(resolved, adjacent):
                         record_rejection(pos, resolved, adjacent)
                         resolved = AIR
-                    elif not invariant_allows(pos, resolved):
+                    elif not invariant_allows(pos, resolved) or not double_allows(pos, resolved, read, locks):
                         resolved = best_state(pos, pool_at(pos)) if pos not in cycle_cells else AIR
-                    if pos not in cycle_cells and not thin_wall_allows(pos, resolved, read, locks):
-                        resolved = best_state(pos, pool_at(pos))
                     if resolved != state:
                         changes[pos] = resolved
                 changed = apply_updates(changes)
@@ -1449,7 +1455,7 @@ class VoxelShapeSolver:
             fallback = {}
             for pos in changes:
                 state = AIR
-                if pos not in cycle_cells and (pos in host_cells or not thin_wall_allows_air(pos, read)):
+                if pos not in cycle_cells and pos in host_cells:
                     full = tuple(state for state in full_pool(pool_at(pos))
                                  if state != original[pos] and _auto_kind(state) not in _CONNECTION_KINDS)
                     state = next((candidate for key, candidate in legal_candidates(pos, full, read, locks)
@@ -1458,7 +1464,7 @@ class VoxelShapeSolver:
                     break
                 fallback[pos] = state
             cycle_cells.update(changes)
-            if len(fallback) != len(changes) or not apply_updates(fallback, settling_cycle=True):
+            if len(fallback) != len(changes) or not apply_updates(fallback):
                 # 保護セルを崩さずに安定化できない場合は、今回の変更を確定しない。
                 states = original.copy()
                 locks = external_locks | {pos for pos, state in states.items() if fixed_corner(state)}
@@ -1528,8 +1534,9 @@ class VoxelShapeSolver:
                                 or not invariant_allows(pos, state)
                                 or self._connected(pos, state, proposed, proposed_locks) != state):
                             return False
-                if (not columns_allow(updates, proposed)
-                        or not thin_wall_updates_allow(updates, proposed, proposed_locks)):
+                if (not columns_allow(updates, proposed) or not caps_allow(updates, proposed, proposed_locks)
+                        or not all(double_allows(pos, proposed(pos), proposed, proposed_locks)
+                                   for pos in affected & states.keys())):
                     return False
                 if commit:
                     states.update(updates)
@@ -1667,8 +1674,8 @@ class VoxelShapeSolver:
 
                 candidate_locks = locks if (pos in locks) == fixed_corner(candidate) else locks ^ {pos}
                 updates = {pos: candidate}
-                if (not columns_allow(updates, proposed)
-                        or not thin_wall_updates_allow(updates, proposed, candidate_locks)):
+                if (not columns_allow(updates, proposed) or not caps_allow(updates, proposed, candidate_locks)
+                        or not double_allows(pos, candidate, proposed, candidate_locks)):
                     return False
                 for offset in _REPAIR_NEIGHBORS:
                     other = pos + offset
@@ -1717,7 +1724,8 @@ class VoxelShapeSolver:
                     state = self._connected(pos, base, read, locks)
                     if (pos in host_cells and _is_air(state)) or (
                         check_placement and (not backing_allows(pos, state, adjacent)
-                                             or not self._allows(state, adjacent))
+                                             or not self._allows(state, adjacent)
+                                             or not double_allows(pos, state, read, locks))
                     ):
                         continue
                     try:
@@ -2108,7 +2116,9 @@ class VoxelShapeSolver:
                         and all(preserves_neighbors(pos, state, proposed, proposed_locks)
                                 for pos, state in updates.items())
                         and columns_allow(updates, proposed)
-                        and thin_wall_updates_allow(updates, proposed, proposed_locks)
+                        and caps_allow(updates, proposed, proposed_locks)
+                        and all(double_allows(pos, proposed(pos), proposed, proposed_locks)
+                                for pos in affected)
                     )
 
                 total_missing, total_excess = volume_error(states.keys(), key_at)
@@ -2242,10 +2252,16 @@ class VoxelShapeSolver:
                     ranked = sorted(candidates, key=rank)
                     if partner is None:
                         return tuple(ranked)
-                    unique = {}
+                    unique, doubles = {}, {}
                     for state in ranked:
-                        if state != current:
-                            unique.setdefault((actual[state], virtual.get(state), _auto_kind(state)), state)
+                        if state == current:
+                            continue
+                        signature = actual[state], virtual.get(state), _auto_kind(state)
+                        if automatic_double(pos, state):
+                            doubles.setdefault(signature, state)
+                        if signature not in unique or (automatic_double(pos, unique[signature])
+                                                       and not automatic_double(pos, state)):
+                            unique[signature] = state
                     shortlist = list(islice(
                         (state for state in unique.values() if invariant_allows(pos, state, actual[state])), 3,
                     ))
@@ -2263,6 +2279,9 @@ class VoxelShapeSolver:
                         if len(shortlist) == 3:
                             shortlist.pop()
                         shortlist.append(connection)
+                    # 同時更新でフルブロックが置けなくなる場合を仮配置で判定する。
+                    shortlist.extend(state for (key, _, _), state in doubles.items()
+                                     if state not in shortlist and any(actual[other] == key for other in shortlist))
                     return tuple(shortlist)
 
                 ordered = tuple(sorted(boundary, key=tuple))

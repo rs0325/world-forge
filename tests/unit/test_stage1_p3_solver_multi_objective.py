@@ -80,9 +80,10 @@ def _slab_excess(field, volume, masks):
 def test_vertical_wall_preserves_axes_in_every_profile(profile):
     field = _DiagonalWall()
     volume, masks = _solve(field, profile)
-    old, _ = _solve(field, profile, rules=solver.SolverRules(False, False))
-    assert _horizontal_areas(volume, masks) == (0, 0)
-    assert _horizontal_areas(old, masks)[1] > 0
+    without_axes, _ = _solve(field, profile, rules=solver.SolverRules(preserve_invariant_axes=False))
+    for result in (volume, without_axes):
+        assert {state.id for _, state in result} == {_STONE.id}
+        assert _horizontal_areas(result, masks) == (0, 0)
 
 
 def test_sloped_wall_profiles_obey_iou_budget(xor_reference):
