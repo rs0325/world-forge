@@ -1726,9 +1726,12 @@ class VoxelShapeSolver:
                 other = read(pos + DIRECTIONS[face])
                 return not _is_air(other) and contact(state, face, other)
 
+            def touches_ground(state: BlockState | None) -> bool:
+                return (state is not None and self.index.get(state.id) is not None
+                        and any(box[1] == 0 for box in shape_cache.get(state).vis_boxes16))
+
             lowest = {point for point in placed if point.y == ground}
-            reached = {point for point in lowest if (state := read(point)) is not None
-                       and any(box[1] == 0 for box in shape_cache.get(state).vis_boxes16)} or lowest
+            reached = {point for point in lowest if touches_ground(read(point))} or lowest
 
             def spread(points: Iterable[Vec3]) -> None:
                 pending = deque(points)
@@ -1804,7 +1807,7 @@ class VoxelShapeSolver:
                         new_anchor = not anchors
                         if new_anchor:
                             anchors = {point for point, state in updates.items() if point.y == ground
-                                       and any(box[1] == 0 for box in shape_cache.get(state).vis_boxes16)}
+                                       and touches_ground(state)}
                         neighbors = set().union(*contacts.values())
                         if not anchors or not neighbors - reached and (updates.keys() <= reached or empty_site):
                             continue
