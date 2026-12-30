@@ -82,6 +82,7 @@ _FACE_SLICES = {
 }
 _FACES = tuple(sorted(FACE_INDEX, key=FACE_INDEX.__getitem__))
 _STEPS = tuple(DIRECTIONS[face] for face in _FACES)
+_DOWN, _UP = FACE_INDEX["down"], FACE_INDEX["up"]
 _HALO = tuple((Vec3(x, y, z), (slice(4 + 4*y, 8 + 4*y), slice(4 + 4*z, 8 + 4*z),
                               slice(4 + 4*x, 8 + 4*x)))
               for x, y, z in product(range(-1, 2), repeat=3))
@@ -453,6 +454,34 @@ def _targets(
                     target = uniform[int(target.count == 4096)]
             if target.mask is not _EMPTY or old != AIR:
                 yield pos, old, target
+
+
+def _thin_layer(column: Sequence[Vec3], targets: Mapping[Vec3, _Target]) -> tuple[float, bool, float] | None:
+    bottom = column[0].y
+    if len(column) > 3 or column[-1].y - bottom != len(column) - 1:
+        return None
+    if any(targets[pos].count == 4096 for pos in column):
+        return None
+    grid = np.concatenate([unpack_occupancy16(targets[pos].mask) for pos in column])
+    thickness = grid.sum(axis=0)
+    # 各鉛直線が一続きで、厚みがほぼ一定の板だけを対象にする。
+    mean_thickness = float(thickness.mean() / 16)
+    if not 0.20 <= mean_thickness <= 0.85 or thickness.min() < 3 or np.ptp(thickness) > 2:
+        return None
+    first = grid.argmax(axis=0)
+    last = len(grid) - 1 - grid[::-1].argmax(axis=0)
+    if np.any(last - first + 1 != thickness):
+        return None
+    middle = (first + last + 1) / 32
+    center = float(np.average(middle, weights=thickness))
+    slopes = (middle[-1, :].mean() - middle[0, :].mean(), middle[:, -1].mean() - middle[:, 0].mean())
+    if np.hypot(*slopes) > (15 / 16) * sqrt(1 / 0.78**2 - 1):
+        return None
+    coordinates = (np.arange(16) - 7.5) / 15
+    plane = middle.mean() + slopes[0] * coordinates[:, None] + slopes[1] * coordinates
+    if np.max(np.abs(middle - plane)) > 3 / 32:
+        return None
+    return bottom + center, bool(np.ptp(middle) == 0), mean_thickness
 
 
 def _macro_mean(grid: np.ndarray) -> np.ndarray:
@@ -989,6 +1018,8 @@ class VoxelShapeSolver:
         up = DIRECTIONS["up"]
         bodies: set[Vec3] = set()
         caps: set[Vec3] = set()
+        ridge_tips: set[Vec3] = set()
+        ridge_caps: set[Vec3] = set()
         if not carve_only:
             for pos, target in targets.items():
                 if not target.count or cell_role(pos) in _WINDOW_CUTOUT_ROLES:
@@ -1007,11 +1038,29 @@ class VoxelShapeSolver:
                     continue
                 if lower is None and field.bounds.contains(below):
                     lower = _Target(sample_cell_occupancy_mask(field, below)[0])
-                if lower is None or not lower.count or not lower.invariant_axes & 1:
+                if lower is None or not lower.count:
                     continue
                 grid = unpack_occupancy16(target.mask)
-                footprint = unpack_occupancy16(lower.mask)[0]
+                lower_grid = unpack_occupancy16(lower.mask)
                 height = int(grid.any(axis=(1, 2)).sum())
+                if (active_rules.preserve_invariant_axes and target.invariant_axes & 0b110
+                        and height < 12 and grid[0].any() and not np.any(grid[0] & ~lower_grid[-1])):
+                    # 奇数幅の棟では、中央に向かって高くなる左右対称な断面だけを扱う。
+                    for axis in (1, 2):
+                        if not target.invariant_axes & (1 << axis):
+                            continue
+                        profile = np.take(grid, 0, axis=axis).sum(axis=0)
+                        if (profile[0] < profile[7] and np.array_equal(profile, profile[::-1])
+                                and np.all(np.diff(profile[:8]) >= 0)):
+                            if height >= 4 and target.count >= 256:
+                                ridge_caps.add(pos)
+                                caps.add(pos)
+                            else:
+                                ridge_tips.add(pos)
+                            break
+                if not lower.invariant_axes & 1:
+                    continue
+                footprint = lower_grid[0]
                 if (4 <= height < 12
                         and np.all(grid[:height] == footprint) and not grid[height:].any()
                         and (upper is not None or not field.bounds.contains(above)
@@ -1277,7 +1326,10 @@ class VoxelShapeSolver:
             if _is_air(below):
                 air = legal_candidates(pos, (AIR,), get_block, candidate_locks)
                 return AIR if pos not in host_cells and next(air, None) is not None else None
-            if self.index.get(below.id) is None or self.masks.key(below) != _FULL_KEY:
+            if self.index.get(below.id) is None:
+                return None
+            below_key = self.masks.key(below)
+            if below_key != _FULL_KEY and (pos not in ridge_caps or not occupied_faces(below_key)[_UP]):
                 return None
             fallback = None
             for key, state in legal_candidates(pos, cap_pool(pool_at(pos)), get_block, candidate_locks):
@@ -1302,6 +1354,47 @@ class VoxelShapeSolver:
                     return False
             return True
 
+        @cache
+        def occupied_faces(key: bytes) -> tuple[int, ...]:
+            return _face_bits(unpack_occupancy16(self.masks.masks[key]))
+
+        def bottom_stair(state: BlockState | None) -> bool:
+            return state is not None and state.get("half") == "bottom" and _auto_kind(state) == "stairs"
+
+        @cache
+        def follows_surface(pos: Vec3) -> bool:
+            lower, upper = targets[pos], targets.get(pos + up)
+            return (upper is not None and 0 < lower.count < 4096 and 0 < upper.count < 4096
+                    and not (lower.invariant_axes & upper.invariant_axes & 0b110)
+                    and not (target_faces(pos + up)[_DOWN] & ~target_faces(pos)[_UP]))
+
+        def stair_inset(pos: Vec3, state: BlockState | None, above: BlockState | None) -> bool:
+            return (closed and bottom_stair(state) and bottom_stair(above) and follows_surface(pos)
+                    and bool(occupied_faces(self.masks.key(above))[_DOWN]
+                             & ~occupied_faces(self.masks.key(state))[_UP]))
+
+        def solid_choice(
+            pos: Vec3, get_block: Callable[[Vec3], BlockState | None], candidate_locks: Collection[Vec3],
+        ) -> BlockState | None:
+            return next((state for key, state in legal_candidates(pos, full_pool(pool_at(pos)), get_block,
+                                                                   candidate_locks)
+                         if key == _FULL_KEY and double_allows(pos, state, get_block, candidate_locks)), None)
+
+        def stairs_allow(
+            updates: Mapping[Vec3, BlockState], proposed: Callable[[Vec3], BlockState | None],
+            proposed_locks: Collection[Vec3],
+        ) -> bool:
+            if not closed:
+                return True
+            # 上段の提案によっても、既存の下段に逆向きの段差が生じる。
+            for pos in updates.keys() | {point - up for point in updates}:
+                if pos not in states or (states[pos] == original[pos] and pos not in updates):
+                    continue
+                if (stair_inset(pos, proposed(pos), proposed(pos + up))
+                        and solid_choice(pos, proposed, proposed_locks) is not None):
+                    return False
+            return True
+
         def choices_at(
             pos: Vec3, bases: Sequence[BlockState], *, report_rejection: bool = False,
         ) -> dict[bytes, BlockState]:
@@ -1315,16 +1408,19 @@ class VoxelShapeSolver:
 
         def best_state(pos: Vec3, bases: Sequence[BlockState]) -> BlockState:
             target = targets[pos]
-            if target.mask is _EMPTY and preserves_neighbors(pos, AIR):
+            if (target.mask is _EMPTY or pos in ridge_tips) and preserves_neighbors(pos, AIR):
                 return AIR
             # 真下が覆う範囲は、境界の突出や XOR 誤差で下付きハーフを除外しない。
             if pos in caps and (choice := cap_choice(pos, read, locks)) is not None:
                 return choice
             candidates = choices_at(pos, bases, report_rejection=True)
-            return target.best(
+            state = target.best(
                 candidates, self.masks, rotation_penalty, prefer_symmetry=closed,
                 prefer_coverage=not carve_only,
             ) if candidates else states[pos]
+            if stair_inset(pos, state, read(pos + up)) and _FULL_KEY in candidates:
+                return candidates[_FULL_KEY]
+            return state
 
         # 一様な深部には全占有候補を先に置き、境界の接続評価から参照できるようにする。
         for pos, target in targets.items():
@@ -1475,6 +1571,179 @@ class VoxelShapeSolver:
             states = original.copy()
             locks = external_locks | {pos for pos, state in states.items() if fixed_corner(state)}
 
+        # 上段から確定し、最後の接続解決によって生じた逆段差も閉じる。
+        if closed:
+            for pos in sorted(states, key=lambda point: -point.y):
+                if states[pos] != original[pos] and stair_inset(pos, states[pos], read(pos + up)):
+                    if (solid := solid_choice(pos, read, locks)) is not None:
+                        apply_updates({pos: solid})
+
+        plate_keys: dict[Vec3, bytes] = {}
+
+        def plate_allows(pos: Vec3, state: BlockState) -> bool:
+            return pos not in plate_keys or self.masks.key(state) == plate_keys[pos]
+
+        def plate_placement_allows(updates: Mapping[Vec3, BlockState]) -> bool:
+            def proposed(pos: Vec3) -> BlockState | None:
+                return updates[pos] if pos in updates else read(pos)
+
+            if not all(preserves_neighbors(pos, state, proposed, locks) for pos, state in updates.items()):
+                return False
+            affected = {pos + offset for pos in updates for offset in _REPAIR_NEIGHBORS} & states.keys()
+            for pos in affected:
+                state = proposed(pos)
+                if _is_air(state):
+                    continue
+                adjacent = neighbors_at(pos, proposed)
+                if (not self._allows(state, adjacent) or not backing_allows(pos, state, adjacent)
+                        or self._connected(pos, state, proposed, locks) != state):
+                    return False
+            return True
+
+        def place_plates() -> None:
+            columns_xz: dict[tuple[int, int], list[Vec3]] = {}
+            for pos, target in targets.items():
+                if target.count:
+                    columns_xz.setdefault((pos.x, pos.z), []).append(pos)
+
+            pitched = set()
+            for column in columns_xz.values():
+                if (any(pos in locks or pos in host_cells or pos in caps or pos in ridge_tips
+                        or requires_backing(pos, states[pos])
+                        or cell_role(pos) in _WINDOW_CUTOUT_ROLES for pos in column)
+                        or len({cell_role(pos) for pos in column}) != 1):
+                    continue
+                layer = _thin_layer(column, targets)
+                if layer is None:
+                    continue
+                # 保護セルで途中を切り取られた列を薄板とみなさない。
+                if any(point not in targets and field.bounds.contains(point) and editable_at(point) is None
+                       and sample_cell_occupancy_mask(field, point)[1]
+                       for point in (column[0] - up, column[-1] + up)):
+                    continue
+                center, horizontal, thickness = layer
+                level = round(2 * center - 0.5)
+                y, half = divmod(level, 2)
+                pos = Vec3(column[0].x, y, column[0].z)
+                if pos not in column:
+                    continue
+                desired = "top" if half else "bottom"
+                need_full = False
+                if horizontal:
+                    adjacent = []
+                    for offset, face in ((-1, _UP), (1, _DOWN)):
+                        point = pos + up * offset
+                        other = read(point)
+                        adjacent.append(point not in column and not _is_air(other) and self.index.get(other.id) is not None
+                                        and bool(occupied_faces(self.masks.key(other))[face]))
+                    below, above = adjacent
+                    need_full = thickness >= 0.75 or below and above
+                    if below != above:
+                        desired = "bottom" if below else "top"
+                candidates = choices_at(pos, pool_at(pos))
+                slab = next((state for state in candidates.values() if state.get("type") == desired), None)
+                selected = candidates.get(_FULL_KEY) if need_full or slab is None else slab
+                if selected is None:
+                    selected = slab
+                if selected is None:
+                    continue
+                updates = {point: selected if point == pos else AIR for point in column}
+                if not plate_placement_allows(updates):
+                    continue
+                for point, state in updates.items():
+                    set_state(point, state)
+                    plate_keys[point] = self.masks.key(state)
+                if not horizontal:
+                    pitched.add(pos)
+            if pitched:
+                connect_plates(pitched, columns_xz)
+
+        def connect_plates(pitched: set[Vec3], columns_xz: Mapping[tuple[int, int], list[Vec3]]) -> None:
+            # 既存の支持壁を含め、最下層へ面接触でつながる部分を調べる。
+            placed = {pos for pos, _ in volume if not _is_air(read(pos))}
+            placed.update(pos for pos, state in states.items() if not _is_air(state))
+            ground = min(pos.y for pos in placed)
+            shape_cache = VisualShapeCache(self.index.visual_shape)
+
+            @cache
+            def contact(a: BlockState, face: str, b: BlockState) -> bool:
+                if self.index.get(a.id) is None or self.index.get(b.id) is None:
+                    return False
+                return is_valid_structural_contact(a, shape_cache.get(a), face, b, shape_cache.get(b))[0]
+
+            def touches(pos: Vec3, state: BlockState, face: str) -> bool:
+                other = read(pos + DIRECTIONS[face])
+                return not _is_air(other) and contact(state, face, other)
+
+            reached = {point for point in placed if point.y == ground}
+
+            def spread(points: Iterable[Vec3]) -> None:
+                pending = deque(points)
+                while pending:
+                    point = pending.popleft()
+                    state = read(point)
+                    assert state is not None
+                    for face, step in DIRECTIONS.items():
+                        other = point + step
+                        if other not in reached and touches(point, state, face):
+                            reached.add(other)
+                            pending.append(other)
+
+            spread(reached)
+            if pitched <= reached:
+                return
+            sites = sorted({point for pos in pitched for point in columns_xz[pos.x, pos.z]}, key=tuple)
+            while pitched - reached:
+                best = None
+                for pos in sites:
+                    current = states[pos]
+                    if self.masks.key(current) == _FULL_KEY:
+                        continue
+                    for key, state in choices_at(pos, pool_at(pos)).items():
+                        # 斜めに隣接する板には、同じ列の薄層が通るセルだけで橋を掛ける。
+                        if key != _FULL_KEY and (not _is_air(current) or state.get("type") not in ("top", "bottom")):
+                            continue
+                        neighbors = {pos + step for face, step in DIRECTIONS.items() if touches(pos, state, face)}
+                        if (pos not in reached and not neighbors & reached
+                                or not neighbors - reached and (pos in reached or _is_air(current))):
+                            continue
+                        rank = (key == _FULL_KEY, -len(neighbors - reached), -targets[pos].count, tuple(pos))
+                        if (best is None or rank < best[0]) and plate_placement_allows({pos: state}):
+                            best = rank, pos, state
+                if best is None:
+                    break
+                _, pos, state = best
+                set_state(pos, state)
+                plate_keys[pos] = self.masks.key(state)
+                reached.add(pos)
+                spread((pos,))
+
+        if not carve_only and not closed:
+            place_plates()
+
+        extrusions = {}
+        if active_rules.preserve_invariant_axes and not carve_only:
+            for pos, target in targets.items():
+                if not 0 < target.count < 4096 or not target.invariant_axes & 0b110:
+                    continue
+                for face, axis in (("south", 1), ("east", 2)):
+                    other = pos + DIRECTIONS[face]
+                    if (target.invariant_axes & (1 << axis) and other in targets
+                            and np.array_equal(target.mask, targets[other].mask)
+                            and (key := column_key(pos, states[pos])) is not None
+                            and key == column_key(other, states[other])):
+                        extrusions.setdefault(pos, []).append(other)
+                        extrusions.setdefault(other, []).append(pos)
+
+        def extrusions_allow(updates: Mapping[Vec3, BlockState], proposed: Callable[[Vec3], BlockState | None]) -> bool:
+            for pos in updates.keys() & extrusions.keys():
+                key = column_key(pos, proposed(pos))
+                if key is not None and any(
+                    column_key(other, proposed(other)) not in (None, key) for other in extrusions[pos]
+                ):
+                    return False
+            return True
+
         ground_y = None
         if closed:
             repair_locks: Collection[Vec3] = ()
@@ -1535,6 +1804,7 @@ class VoxelShapeSolver:
                                 or self._connected(pos, state, proposed, proposed_locks) != state):
                             return False
                 if (not columns_allow(updates, proposed) or not caps_allow(updates, proposed, proposed_locks)
+                        or not extrusions_allow(updates, proposed) or not stairs_allow(updates, proposed, proposed_locks)
                         or not all(double_allows(pos, proposed(pos), proposed, proposed_locks)
                                    for pos in affected & states.keys())):
                     return False
@@ -1675,6 +1945,8 @@ class VoxelShapeSolver:
                 candidate_locks = locks if (pos in locks) == fixed_corner(candidate) else locks ^ {pos}
                 updates = {pos: candidate}
                 if (not columns_allow(updates, proposed) or not caps_allow(updates, proposed, candidate_locks)
+                        or not extrusions_allow(updates, proposed) or not stairs_allow(updates, proposed, candidate_locks)
+                        or (pos in ridge_tips and not _is_air(candidate)) or not plate_allows(pos, candidate)
                         or not double_allows(pos, candidate, proposed, candidate_locks)):
                     return False
                 for offset in _REPAIR_NEIGHBORS:
@@ -2102,6 +2374,7 @@ class VoxelShapeSolver:
                         if authored_open and _is_air(state) != _is_air(states[pos]):
                             return False
                         if (pos in locks or pos in seeds or (pos in host_cells and _is_air(state))
+                                or (pos in ridge_tips and not _is_air(state)) or not plate_allows(pos, state)
                                 or not invariant_allows(pos, state)
                                 or (not _is_air(state) and placement_key(state) not in placements_at(pos))):
                             return False
@@ -2116,6 +2389,8 @@ class VoxelShapeSolver:
                         and all(preserves_neighbors(pos, state, proposed, proposed_locks)
                                 for pos, state in updates.items())
                         and columns_allow(updates, proposed)
+                        and extrusions_allow(updates, proposed)
+                        and stairs_allow(updates, proposed, proposed_locks)
                         and caps_allow(updates, proposed, proposed_locks)
                         and all(double_allows(pos, proposed(pos), proposed, proposed_locks)
                                 for pos in affected)

@@ -11,7 +11,10 @@ from worldforge.blockdata.index import default_block_index
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.compiler import compile_authoring_ir
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import BoxField, EllipsoidShellField, GeometryField, OffsetShellField, SphereShellField, UnionField
+from worldforge.ir.geometry_field import (
+    BoxField, EllipsoidShellField, GeometryField, OffsetShellField, SphereShellField, UnionField,
+    sample_cell_occupancy_mask,
+)
 from worldforge.ir.normalizer import normalize_authoring_ir
 from worldforge.ir.palette_resolver import resolve_material_palette
 from worldforge.ir.primitives import generate_revolved_shell
@@ -60,6 +63,34 @@ def _verify_air(field, volume, seals=()):
         assert air[y, z, x] and not exterior[y, z, x]
 
 
+def _assert_no_dome_stair_insets(field, volume):
+    from worldforge.blockdata.geometry import unpack_occupancy16
+
+    checked = 0
+    for pos, state in volume:
+        above = pos + Vec3(0, 1, 0)
+        upper = volume.get(above)
+        if upper is None or upper.get("half") != "bottom" or not upper.id.endswith("_stairs"):
+            continue
+        lower_face = unpack_occupancy16(sample_cell_occupancy_mask(field, pos)[0])[-1]
+        upper_face = unpack_occupancy16(sample_cell_occupancy_mask(field, above)[0])[0]
+        if not np.any(upper_face & ~lower_face):
+            checked += 1
+            assert state.get("half") != "bottom" or not state.id.endswith("_stairs"), (pos, state, upper)
+    return checked
+
+
+@pytest.mark.parametrize("radius", (4, 6, 8))
+def test_upper_dome_side_has_no_stair_under_a_stair(radius):
+    field = SphereShellField((0, 0, 0), radius, 1, y_min=0)
+    volume = BlockVolume()
+    VoxelShapeSolver().solve(field, volume, "stone_bricks", source_id="dome")
+    assert _assert_no_dome_stair_insets(field, volume) > 0
+    _verify_air(field, volume)
+    assert not tuple(item for item in VerificationEngine().verify(volume, build_id="dome", revision=1).violations
+                     if item.code in _CHECKS)
+
+
 @pytest.mark.parametrize("radius", (4, 6, 8))
 @pytest.mark.parametrize("dome", (False, True), ids=("sphere", "dome"))
 def test_closed_shell_metrics(radius, dome):
@@ -82,6 +113,8 @@ def test_closed_shell_metrics(radius, dome):
             solver = VoxelShapeSolver(constraints=PlacementConstraints(normal_placement_only=mode == "normal"))
             solver.solve(field, volume, "stone_bricks", source_id="shell")
             _verify_air(field, volume)
+            if dome:
+                _assert_no_dome_stair_insets(field, volume)
             if mode == "normal":
                 assert AutoStateLinker().apply(volume).modified_cells == 0
         verification = VerificationEngine().verify(volume, build_id="shell", revision=1)
