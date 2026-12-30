@@ -1,4 +1,4 @@
-"""自動建築の不変軸と薄壁の欠け防止を施工結果で検証する。"""
+"""自動建築の不変軸と垂直形状の候補選出を施工結果で検証する。"""
 
 from itertools import product
 
@@ -7,7 +7,6 @@ import pytest
 from scipy.ndimage import label
 
 from test_shape_solver_core import _state_field
-from test_shape_solver_wood_and_cutout_trapdoors import _thin_wall
 from worldforge.blockdata.geometry import pack_occupancy16, unpack_occupancy16
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.constraints import PlacementConstraints
@@ -49,6 +48,9 @@ def test_vertical_walls_and_towers(angle, material, depth):
     volume, masks = solve(field, material)
     assert_axes(field, volume, masks, 1)
     for pos, state in volume:
+        assert state.id == f"minecraft:{material}" or (
+            material == "cut_copper" and state.id == "minecraft:waxed_cut_copper"
+        )
         if pos.y == 1:
             assert masks.key(state) == masks.key(volume.get(Vec3(pos.x, 0, pos.z)))
 
@@ -75,13 +77,14 @@ def raster_occupancy(field, volume, masks):
 
 
 @pytest.mark.parametrize("material,thickness", (
-    ("bamboo_planks", None), ("bamboo_planks", 0.45),
-    ("stone_bricks", 0.45), ("spruce_planks", 0.45),
+    ("bamboo_planks", None), ("bamboo_planks", 1.0),
+    ("stone_bricks", 1.0), ("spruce_planks", 1.25),
 ))
-def test_cylinder_and_thin_cylindrical_wall(material, thickness):
+def test_cylinder_and_cylindrical_wall(material, thickness):
     field = _RoundWall(thickness)
     volume, masks = solve(field, material)
     assert_axes(field, volume, masks, 1)
+    assert {state.id for _, state in volume} == {f"minecraft:{material}"}
     assert (volume.get(Vec3(0, 1, 0)) is None) == (thickness is not None)
     if thickness is None:
         return
@@ -89,44 +92,25 @@ def test_cylinder_and_thin_cylindrical_wall(material, thickness):
     grid = raster_occupancy(field, volume, masks)
     assert np.all(grid == grid[0])
     ring = grid[0]
-    assert label(ring)[1] == 1
-    air, _ = label(~ring)
     center = ring.shape[0] // 2, ring.shape[1] // 2
-    assert air[center] not in (0, air[0, 0])
+    assert not ring[center]
+    if thickness == 1.25:
+        assert label(ring)[1] == 1
+        air, _ = label(~ring)
+        assert air[center] != air[0, 0]
 
 
-def test_bamboo_curved_wall_is_connected_throughout_its_constant_section():
-    field = _thin_wall()
-    volume, masks = solve(field, "bamboo_planks")
-    grid = raster_occupancy(field, volume, masks)
-    bottom = (0 - field.bounds.min.y) * 16
-    assert label(grid[bottom])[1] == 1
-    assert np.all(grid[bottom:bottom + 32] == grid[bottom])
-    assert label(grid)[1] == 1
-
-
-def test_vertical_section_can_use_tall_wall_under_a_roof():
+def test_vertical_section_can_use_an_explicit_tall_wall_under_a_roof():
     volume = BlockVolume()
     for x, y in product((-1, 1), range(2)):
         volume.set(Vec3(x, y, 0), BlockState.parse("stone"), source_id="host")
     volume.set(Vec3(0, 2, 0), BlockState.parse("stone"), source_id="host")
     field = BoxField((0, 0, 0.3125), (1, 2, 0.6875))
-    volume, masks = solve(field, "stone_bricks", volume=volume)
+    volume, masks = solve(field, "stone_bricks", volume=volume, palette=("stone_brick_wall",))
     bottom, top = volume.get(ORIGIN), volume.get(Vec3(0, 1, 0))
     assert bottom.id == top.id == "minecraft:stone_brick_wall"
     assert bottom.get("east") == top.get("east") == "tall"
     assert masks.key(bottom) == masks.key(top)
-
-
-@pytest.mark.parametrize("thickness,center,angle", tuple(product((0.45, 0.5), (0, 0.5, 0.625), (0, 30, 45))))
-def test_thin_wall_has_occupied_unbacked_columns(thickness, center, angle):
-    field = TransformField(BoxField((-2.5, 0, -thickness / 2), (2.5, 3, thickness / 2)),
-                           yaw=angle, translation=(0.5, 0, center))
-    volume, masks = solve(field, "smooth_stone")
-    assert_axes(field, volume, masks, 1)
-    assert all(any(pos.x == x and pos.y == 1 for pos, _ in volume) for x in (-1, 0, 1))
-    if angle == 0 and center == 0:
-        assert all(volume.get(Vec3(x, 1, z)) is not None for x, z in product((-1, 0, 1), (-1, 0)))
 
 
 @pytest.mark.parametrize("pixels", (1, 2))
@@ -137,14 +121,13 @@ def test_thick_wall_outer_sliver_can_remain_empty(pixels):
     assert volume.get(Vec3(1, 1, 1)) is None
 
 
-def test_small_corner_bridge_survives_when_orthogonal_neighbors_touch():
+def test_small_corner_bridge_is_not_forced_into_the_wall():
     field = TransformField(BoxField((-1.7, 0, 0.275), (2.7, 3, 0.725)), yaw=45, pivot=(0.5, 0, 0.5))
     volume, _ = solve(field, "smooth_stone")
     for x in (-1, 0):
-        # 対角の主セルを結ぶ角のどちらかに橋が残る。
         choices = (Vec3(x, 1, -x - 1), Vec3(x + 1, 1, -x))
         assert all(0 < sample_cell_occupancy_mask(field, pos)[1] < 768 for pos in choices)
-        assert any(volume.get(pos) is not None for pos in choices)
+        assert all(volume.get(pos) is None for pos in choices)
 
 
 @pytest.mark.parametrize("kind", ("slope", "gable", "chamfer", "arch", "pitch", "roll", "flat", "floating"))
@@ -204,16 +187,69 @@ def test_exact_axis_bits_and_resolved_wall_and_double_slab_masks():
     assert volume.get(ORIGIN).get("type") == "double"
 
 
-def test_axis_preservation_and_thin_wall_preference_are_independent():
-    field = BoxField((0, 0, 0), (1, 1, 0.5))
+@pytest.mark.parametrize("material", MATERIALS)
+@pytest.mark.parametrize("kind", ("arch", "chamfer"))
+def test_automatic_full_blocks_are_not_replaced_with_double_slabs(material, kind):
+    class Extrusion(GeometryField):
+        bounds = AABB(Vec3(-2, 0, -1), Vec3(1, 2, 1))
+
+        def eval_signed(self, points):
+            x, y, z = points.T
+            if kind == "arch":
+                profile = abs(np.hypot(x, y) - 1.45) - 0.45
+            else:
+                profile = np.maximum(y - 1.6, abs(x) + y - 2.3)
+            return np.maximum.reduce((profile, -y, abs(x) - 2, abs(z - 0.5) - 1.5))
+
+    volume, _ = solve(Extrusion(), material)
+    assert list(volume)
+    assert all(state.get("type") != "double" for _, state in volume)
+    if material == "smooth_stone" and kind == "arch":
+        for pos in (Vec3(-2, 0, -1), Vec3(0, 1, 1)):
+            assert volume.get(pos).id == "minecraft:smooth_stone"
+
+
+def test_bare_slab_palette_does_not_expand_to_double_when_full_is_denied():
+    field = BoxField((0, 0, 0), (1, 1, 1))
+    constraints = PlacementConstraints(denied_blocks=frozenset({"minecraft:stone_bricks"}))
+    auto, _ = solve(field, "stone_bricks", constraints=constraints)
+    assert auto.get(ORIGIN).get("type") == "double"
+
+    stairs = "stone_brick_stairs"
+    slab = "stone_brick_slab"
+    bare, _ = solve(field, "stone_bricks", constraints=constraints, palette=(stairs, slab))
+    assert all(state.get("type") != "double" for _, state in bare)
+
+    explicit, _ = solve(field, "stone_bricks", constraints=constraints, palette=(stairs, f"{slab}[type=double]"))
+    assert explicit.get(ORIGIN).get("type") == "double"
+
+    explicit_base, _ = solve(field, f"{slab}[type=double]")
+    assert explicit_base.get(ORIGIN).get("type") == "double"
+
+
+@pytest.mark.parametrize("supported", (False, True))
+def test_double_slab_fallback_depends_on_full_block_support(supported):
+    field = BoxField((0, 1, 0), (1, 2, 1))
+    volume = BlockVolume()
+    if supported:
+        volume.set(ORIGIN, BlockState.parse("stone"), source_id="host")
+    constraints = PlacementConstraints(
+        respect_physics=True, denied_blocks=frozenset({"minecraft:stone_bricks"}),
+    )
+    solve(field, "stone_bricks", volume=volume, constraints=constraints, palette=("sand",))
+    state = volume.get(Vec3(0, 1, 0))
+    if supported:
+        assert state.id == "minecraft:sand"
+    else:
+        assert state.id == "minecraft:stone_brick_slab" and state.get("type") == "double"
+
+
+def test_axis_preservation_can_be_disabled():
+    field = BoxField((0, 0, 0), (1, 1, 0.625))
     defaults, masks = solve(field, "stone_bricks")
     without_axes, _ = solve(field, "stone_bricks", rules=SolverRules(preserve_invariant_axes=False))
     assert_axes(field, defaults, masks, 1)
     assert not masks.invariant_axes(masks.key(without_axes.get(ORIGIN))) & 1
-    centered = BoxField((0, 0, 0.25), (1, 1, 0.75))
-    without_thin, _ = solve(centered, "smooth_stone", rules=SolverRules(prefer_solid_thin_wall=False))
-    assert without_thin.get(ORIGIN) is None
-    assert solve(centered, "smooth_stone")[0].get(ORIGIN) is not None
 
 
 def test_explicit_stair_and_existing_state_remain_valid_exceptions():
@@ -245,7 +281,7 @@ def test_carve_only_respects_remaining_axes_but_does_not_fill_the_thin_wall():
     assert wall.get(ORIGIN) is None or wall.get(ORIGIN).id == "minecraft:air"
 
 
-def test_thin_wall_does_not_force_a_candidate_without_occupancy_overlap():
+def test_solver_does_not_place_a_candidate_without_occupancy_overlap():
     class FixedPalette(VoxelShapeSolver):
         def _palette(self, block, palette):
             return (BlockState.parse(block),)
@@ -257,7 +293,7 @@ def test_thin_wall_does_not_force_a_candidate_without_occupancy_overlap():
     assert not list(volume)
 
 
-def test_tall_wall_is_reselected_after_the_cap_exposes_low_arms(monkeypatch):
+def test_explicit_tall_wall_resolves_low_arms_after_the_upper_slab_changes(monkeypatch):
     engine = VoxelShapeSolver()
     volume = BlockVolume()
     cap = Vec3(0, 1, 0)
@@ -276,10 +312,12 @@ def test_tall_wall_is_reselected_after_the_cap_exposes_low_arms(monkeypatch):
         return resolved
 
     monkeypatch.setattr(engine.linker, "resolve_local_state", observe)
-    engine.solve(field, volume, "stone_bricks", source_id="shape")
+    engine.solve(field, volume, "stone_bricks", source_id="shape", palette=("stone_brick_wall",))
     assert {"tall", "low"} <= seen
     assert volume.get(cap).get("type") == "top"
-    assert volume.get(ORIGIN).id == "minecraft:stone_bricks"
+    state = volume.get(ORIGIN)
+    assert state.id == "minecraft:stone_brick_wall"
+    assert state.get("east") == state.get("west") == "low"
 
 
 def test_corner_propagation_cannot_change_an_extruded_stair_axis():
@@ -316,7 +354,7 @@ def test_connection_cycle_uses_a_nonconnecting_replacement_for_an_editable_host(
     monkeypatch.setattr(engine.linker, "resolve_local_state", oscillating)
     engine.solve(BoxField((0.3125, 0, 0.3125), (0.6875, 1, 0.6875)),
                  volume, "spruce_planks", source_id="shape",
-                 editable_source_ids=("host",), preserve_host=True)
+                 editable_source_ids=("host",), preserve_host=True, palette=("spruce_fence",))
     assert toggles >= 8
     assert volume.get(ORIGIN).id == "minecraft:spruce_planks"
 

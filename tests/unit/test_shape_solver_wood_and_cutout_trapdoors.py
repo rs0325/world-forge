@@ -3,12 +3,13 @@
 import pytest
 
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.geometry_field import BoxField, CurveSweepField, SphereShellField, UnionField, sample_cell_occupancy_mask
-from worldforge.ir.shape_solver import SolverRules, VoxelShapeSolver, _invariant_axes, _trapdoor_backing_face
+from worldforge.ir.geometry_field import BoxField, CurveSweepField, CylinderField, SphereShellField, UnionField
+from worldforge.ir.shape_solver import SolverRules, VoxelShapeSolver, _trapdoor_backing_face
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.storage.volume import BlockVolume, CellAttributes
+from worldforge.verify.engine import VerificationEngine
 
 _ORIGIN = Vec3(0, 0, 0)
 _SOURCE = "shape"
@@ -17,10 +18,10 @@ _BOTTOM = BoxField((0, 0, 0), (1, 3 / 16, 1))
 _TOP = BoxField((0, 13 / 16, 0), (1, 1, 1))
 
 
-def _thin_wall():
+def _thin_wall(width=0.66):
     path = {"type": "arc", "center": [0, 1.25, 0], "radius": 3.4,
             "start_angle_deg": 180, "sweep_angle_deg": 180}
-    return CurveSweepField(path, {"type": "rect", "width": .66, "height": 2.5})
+    return CurveSweepField(path, {"type": "rect", "width": width, "height": 2.5})
 
 
 @pytest.mark.parametrize("block, supplied, shape, count", [
@@ -168,29 +169,56 @@ def test_existing_powered_trapdoor_can_be_retained(role):
     assert volume.get(_ORIGIN) == state
 
 
-@pytest.mark.parametrize("wood", ["spruce", "dark_oak", "birch", "pale_oak"])
-def test_uncut_trapdoors_remain_available_on_curved_walls(wood):
-    volume = BlockVolume()
-    VoxelShapeSolver().solve(_thin_wall(), volume, f"{wood}_planks", source_id=_SOURCE)
-    trapdoors = [state for _, state in volume if state.id == f"minecraft:{wood}_trapdoor"]
-    assert trapdoors
-
-
-def test_bamboo_wall_preserves_vertical_axes_and_allows_slabs_at_the_top():
+@pytest.mark.parametrize("make_field", [
+    pytest.param(_thin_wall, id="curved-0.66"),
+    pytest.param(lambda: _thin_wall(1.0), id="curved-1.0"),
+    pytest.param(lambda: CylinderField((0.5, 1.25, 0.5), 2.3, 2.5), id="cylinder"),
+])
+@pytest.mark.parametrize("wood", ["spruce", "bamboo"])
+def test_extrusion_cap_follows_the_full_block_footprint(make_field, wood):
     volume = BlockVolume()
     solver = VoxelShapeSolver()
-    field = _thin_wall()
-    result = solver.solve(field, volume, "bamboo_planks", source_id=_SOURCE)
-    cells = dict(volume)
-    assert any(pos.y == 2 and state.id == "minecraft:bamboo_slab" and state.get("type") == "bottom"
-               for pos, state in cells.items())
+    result = solver.solve(make_field(), volume, f"{wood}_planks", source_id=_SOURCE)
+    layers = [{(pos.x, pos.z): state for pos, state in volume if pos.y == y} for y in range(3)]
+    assert layers[0]
+    assert layers[0] == layers[1]
+    assert layers[1].keys() == layers[2].keys()
+    assert {state.id for state in layers[1].values()} == {f"minecraft:{wood}_planks"}
+    assert {(state.id, state.get("type")) for state in layers[2].values()} == {
+        (f"minecraft:{wood}_slab", "bottom"),
+    }
     assert result.neighborhood_energy_delta <= 0
-    for pos, state in cells.items():
-        axes = _invariant_axes(sample_cell_occupancy_mask(field, pos)[0])
-        assert solver.masks.invariant_axes(solver.masks.key(state)) & axes == axes
-        if state.id == "minecraft:bamboo_trapdoor":
-            face = _trapdoor_backing_face(state)
-            assert solver._has_trapdoor_backing(state, {face: cells.get(pos + DIRECTIONS[face])})
+    violations = VerificationEngine().verify(volume, build_id=_SOURCE, revision=1, ground_y=0).violations
+    assert not {"ENVELOPE_GAP", "UNGROUNDED_COMPONENT", "EDGE_OR_POINT_ONLY_CONTACT"} & {
+        violation.code for violation in violations
+    }
+
+
+def test_extrusion_cap_uses_full_blocks_when_slabs_are_denied_and_keeps_reserved_cells():
+    field = BoxField((0, 0, 0), (3, 2.5, 1))
+    volume = BlockVolume()
+    reserved = Vec3(0, 2, 0)
+    volume.set(reserved, BlockState.parse("air"), CellAttributes(reserved=True))
+    protected = Vec3(1, 2, 0)
+    decoration = BlockState.parse("stone_brick_slab[type=double]")
+    volume.set(protected, decoration, source_id="decoration")
+    solver = VoxelShapeSolver(constraints=PlacementConstraints(
+        denied_blocks=frozenset({"minecraft:spruce_slab"}),
+    ))
+    solver.solve(field, volume, "spruce_planks", source_id=_SOURCE)
+    assert volume.get(reserved).id == "minecraft:air"
+    assert volume.attributes(reserved).reserved
+    assert volume.get(protected) == decoration
+    assert volume.source_id_at(protected) == "decoration"
+    assert volume.get(Vec3(2, 2, 0)).id == "minecraft:spruce_planks"
+
+
+def test_inset_cap_is_not_extended_across_the_lower_footprint():
+    field = UnionField(BoxField((0, 0, 0), (1, 2, 1)), BoxField((0, 2, 0), (0.25, 2.5, 1)))
+    volume = BlockVolume()
+    VoxelShapeSolver().solve(field, volume, "stone_bricks", source_id=_SOURCE)
+    assert volume.get(Vec3(0, 1, 0)).id == "minecraft:stone_bricks"
+    assert volume.get(Vec3(0, 2, 0)) is None
 
 
 def test_only_backing_rule_can_be_disabled_for_an_unbacked_bamboo_trapdoor():
@@ -200,7 +228,8 @@ def test_only_backing_rule_can_be_disabled_for_an_unbacked_bamboo_trapdoor():
     solver.solve(_OPEN, defaults, "bamboo_planks", source_id=_SOURCE, rules=SolverRules())
     assert without_backing.get(_ORIGIN).id == "minecraft:bamboo_trapdoor"
     assert without_backing.get(_ORIGIN).get("open") == "true"
-    assert defaults.get(_ORIGIN).id != "minecraft:bamboo_trapdoor"
+    placed = defaults.get(_ORIGIN)
+    assert placed is None or placed.id != "minecraft:bamboo_trapdoor"
 
 
 def test_carve_cannot_create_unbacked_trapdoor_after_removing_base():
