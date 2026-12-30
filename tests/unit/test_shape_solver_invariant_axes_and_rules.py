@@ -344,6 +344,22 @@ def test_gentle_thin_plate_connects_to_ground_without_raising_the_top(roll):
     assert tops == [16, 16, 8, 8, 0, 0, -8, -8]
 
 
+def test_gentle_thin_plate_preserves_unregistered_ground_block():
+    field = _rotated_thin_plate(15, False)
+    volume = BlockVolume()
+    pos = field.bounds.min
+    pedestal = BlockState.parse("mod:custom_pedestal")
+    volume.set(pos, pedestal, source_id="host")
+
+    volume, masks = solve(field, "stone_bricks", volume=volume)
+
+    assert pos.y == min(point.y for point, _ in volume)
+    assert volume.get(pos) == pedestal
+    assert volume.source_id_at(pos) == "host"
+    plate = [(point, state) for point, state in volume if volume.source_id_at(point) == "shape"]
+    assert label(raster_occupancy(field, plate, masks))[1] == 1
+
+
 def test_45_degree_thin_plate_matches_after_swapping_x_and_z():
     pitch, _ = solve(_rotated_thin_plate(45, False), "stone_bricks")
     roll, _ = solve(_rotated_thin_plate(45, True), "stone_bricks")
