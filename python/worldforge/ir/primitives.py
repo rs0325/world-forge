@@ -2252,10 +2252,13 @@ def _pitched_surface_field(
 ):
     ratio = _resolve_slope_ratio(slope_ratio)
     strength = {"linear": 0.0, "convex": curve_strength, "concave": -curve_strength}[curve]
+    thin_linear_plane = join_type is None and not backing and base_y is None and curve == "linear"
 
     def rise(coordinate, length):
         if length == 1:
             return np.zeros_like(coordinate)
+        if thin_linear_plane:
+            return ratio * (coordinate - 0.5)
         distance = np.clip(coordinate - 0.5, 0, length - 1)
         return ratio * distance * (1 + strength * (1 - distance / (length - 1)))
 
@@ -2266,10 +2269,12 @@ def _pitched_surface_field(
         cross = rise(u, width) + 1
         return np.minimum(primary, cross) if join_type == "hip" else np.maximum(primary, cross)
 
+    thickness = 1 + ratio * (1 + abs(strength)) if backing else 0.5
     bottom = base_y - origin.y if base_y is not None else 0
+    if thin_linear_plane:
+        bottom = min(bottom, float(roof(0, 0)) - thickness)
     minimum = (0, bottom, 0)
     maximum = (width, float(roof(width, run)), run)
-    thickness = 1 + ratio * (1 + abs(strength)) if backing else 0.5
 
     def evaluate(points):
         u, v, r = points.T
@@ -2317,6 +2322,7 @@ def generate_pitched_plane(
     facing は下り方向、幅はその時計回り方向。backing は段差間を塞ぎ、
     backing_block は下り方向の隣接セルに隠れる支持部だけに用いる。
     fill_under=True なら下面をワールド座標の base_y（省略時は origin.y）まで充填する。
+    solver="surface" で裏打ちも下埋めもない直線斜面は、垂直厚 0.5 ブロックの薄板とする。
     戻り値の end_pos は幅方向の始点側にある最終列の表面セル。
     """
     if width < 1:

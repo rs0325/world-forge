@@ -1,7 +1,9 @@
 """斜面と凹凸の材質、接続、閉殻の回帰検証。"""
 
 from itertools import product
+from math import radians, tan
 
+import numpy as np
 import pytest
 
 from test_stage1_basic_shapes_sweep import (
@@ -14,6 +16,7 @@ from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE
 from worldforge.ir import generate_depth_relief, generate_pitched_join, generate_pitched_plane
 from worldforge.ir.compiler import _apply_auto_connections
+from worldforge.ir.primitives import _pitched_surface_field
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
@@ -96,6 +99,31 @@ def test_pitched_plane_half_block_steps_and_ground_fill(facing):
     for (x, z), height in tops.items():
         assert all(filled.get(Vec3(x, y, z)) is not None for y in range(int(height + 0.5)))
     assert all(pos.y >= _ORIGIN.y for pos, _ in volume)
+
+
+@pytest.mark.parametrize("ratio", [(1, 2), tan(radians(30))])
+def test_unbacked_pitched_plane_has_one_continuous_thin_layer(ratio):
+    width, run = 2, 7
+    field = _pitched_surface_field(
+        _ORIGIN, Vec3(1, 0, 0), Vec3(0, 0, 1), width, run, ratio, "linear", 0.35, False,
+    )
+    slope = 0.5 if ratio == (1, 2) else ratio
+    for r in (0.125, *np.arange(run) + 0.5, run - 0.125):
+        mid = _ORIGIN.y + 0.75 + slope * (r - 0.5)
+        points = np.array([(0.5, mid + dy, r) for dy in (-0.251, -0.249, 0.249, 0.251)])
+        assert list(field.eval_signed(points) < 0) == [False, True, True, False]
+
+    if ratio == (1, 2):
+        # 後続の薄板ソルバーが使う列重心を、半ブロック中央に量子化する。
+        ys = _ORIGIN.y + (np.arange(16 * 5) + 0.5) / 16
+        rs = (np.arange(16) + 0.5) / 16
+        halves = []
+        for column in range(run):
+            points = np.array([(0.5, y, column + r) for y, r in product(ys, rs)])
+            inside = field.eval_signed(points) < 0
+            assert inside.sum() == 16 * 8
+            halves.append(round(2 * points[inside, 1].mean() - 0.5))
+        assert halves == list(range(2 * _ORIGIN.y + 1, 2 * _ORIGIN.y + 1 + run))
 
 
 @pytest.mark.parametrize("facing, ratio, curve", tuple(product(_FACES, _SLOPES, ("linear", "convex", "concave"))))
