@@ -68,7 +68,7 @@ _STATE_AXES = {
     "trapdoor": ("facing", "half", "open"),
     "fence_gate": ("facing", "open"),
 }
-_FAMILY_SHAPES = frozenset({"full", "slab", "stairs", "wall", "trapdoor", "fence", "pane", "fence_gate"})
+_FAMILY_SHAPES = frozenset({"full", "slab", "stairs", "trapdoor"})
 _WINDOW_CUTOUT_ROLES = frozenset({"window", "glazing", "shutter", "grille", "lattice", "screen", "louver"})
 _FULL_FACE = (1 << 256) - 1
 _SUBCELLS = np.arange(4096).reshape(16, 16, 16)
@@ -822,11 +822,14 @@ class VoxelShapeSolver:
             state = BlockState.parse(entry) if isinstance(entry, str) else entry
             if _is_protected_block(state) or _is_air(state) or self.index.get(state.id) is None:
                 continue
-            if state.id in self.constraints.denied_blocks or (
-                self.constraints.denied_tags & self.index.block_tags_for(state.id)
+            variant = self.constraints.copper_variant(state, self.index)
+            block_ids = (state.id,) if state.id == variant.id else (state.id, variant.id)
+            if any(
+                block_id in self.constraints.denied_blocks
+                or self.constraints.denied_tags & self.index.block_tags_for(block_id)
+                for block_id in block_ids
             ):
                 continue
-            variant = self.constraints.copper_variant(state, self.index)
             rec = self.index.get(variant.id)
             assert rec is not None
             varying = _STATE_AXES.get(rec.shape, ())
@@ -2657,7 +2660,7 @@ class VoxelShapeSolver:
                                      if state not in shortlist and any(actual[other] == key for other in shortlist))
                     return tuple(shortlist)
 
-                ordered = tuple(sorted(boundary, key=tuple))
+                ordered = tuple(sorted(boundary, key=lambda pos: (pos.y, pos.x, pos.z)))
                 accepted_orbits = accepted_pairs = 0
                 limit = False
                 total_delta = 0.0

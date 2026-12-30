@@ -258,6 +258,60 @@ def test_palette_applies_denials_before_ranking_and_reports_explicit_conflicts()
     )
 
 
+@pytest.mark.parametrize(("block", "connected"), (
+    ("glass", "glass_pane"),
+    ("blue_stained_glass", "blue_stained_glass_pane"),
+    ("stone_bricks", "stone_brick_wall"),
+    ("oak_planks", "oak_fence"),
+    ("oak_planks", "oak_fence_gate"),
+))
+def test_shape_palette_requires_explicit_connected_blocks(block, connected):
+    solver = VoxelShapeSolver(index=default_block_index("26.4.1"))
+    connected_id = f"minecraft:{connected}"
+    assert connected_id not in {state.id for state in solver._palette(block, ())}
+    assert connected_id in {state.id for state in solver._palette(block, (connected,))}
+    assert connected_id in {state.id for state in solver._palette(connected, ())}
+
+
+@pytest.mark.parametrize(("block", "dome", "denied"), (
+    ("glass", True, ()),
+    ("glass", False, ()),
+    ("blue_stained_glass", True, ()),
+    ("blue_stained_glass", False, ()),
+    ("stone_bricks", True, ("stone_brick_stairs",)),
+    ("stone_bricks", True, ("stone_brick_stairs", "stone_brick_slab")),
+))
+def test_shell_does_not_place_unspecified_connected_blocks(block, dome, denied):
+    field = SphereShellField((0, 0, 0), 4, 1, y_min=0 if dome else None)
+    constraints = PlacementConstraints(denied_blocks=frozenset(f"minecraft:{name}" for name in denied))
+    solver = VoxelShapeSolver(index=default_block_index("26.4.1"), constraints=constraints)
+    volume = BlockVolume()
+    solver.solve(field, volume, block, source_id="shell")
+    ids = {state.id for _, state in volume}
+    assert ids
+    assert not any(block_id.endswith(("_pane", "_wall")) for block_id in ids)
+    assert ids.isdisjoint(constraints.denied_blocks)
+
+
+@pytest.mark.parametrize("degrading", (False, True))
+@pytest.mark.parametrize("denial", ("original", "variant", "tag"))
+def test_shape_palette_applies_copper_denials_before_and_after_conversion(degrading, denial):
+    index = default_block_index("26.4.1")
+    original, variant = "minecraft:cut_copper", "minecraft:waxed_cut_copper"
+    if degrading:
+        original, variant = variant, original
+    options = (
+        {"denied_tags": frozenset({"minecraft:needs_stone_tool"})}
+        if denial == "tag"
+        else {"denied_blocks": frozenset({original if denial == "original" else variant})}
+    )
+    constraints = PlacementConstraints(use_degrading_blocks=degrading, **options)
+    solver = VoxelShapeSolver(index=index, constraints=constraints)
+    assert variant not in {state.id for state in solver._palette("glass", (original,))}
+    with pytest.raises(WorldForgeError, match="禁止"):
+        constraints.resolve_explicit(BlockState.parse(original), index)
+
+
 def _volume(spec):
     volume = BlockVolume()
     volume.set(_ORIGIN, BlockState.parse(spec), CellAttributes(role="test"), source_id="building.a.cell")

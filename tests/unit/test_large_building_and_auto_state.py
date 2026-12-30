@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from worldforge.blockdata.index import default_block_index
 from worldforge.ir.auto_state import AutoStateLinker, apply_auto_state
 from worldforge.ir.normalizer import make_horizontal_frame, make_wall_frame
 from worldforge.ir.parts import compile_part, resolve_part_template
@@ -470,6 +471,45 @@ def test_auto_state_wall_low_tall_up_and_fence_gate_in_wall() -> None:
     assert fg_in is not None and fg_in.get("in_wall") == "true"
     assert fg_alone is not None and fg_alone.get("in_wall") == "false"
     assert vol.source_id_at(Vec3(1, 0, 10)) == "fg.in_wall"
+
+
+_COPPER_STAGES = ("", "exposed_", "weathered_", "oxidized_")
+_COPPER_PREFIXES = tuple(wax + stage for wax in ("", "waxed_") for stage in _COPPER_STAGES)
+
+
+@pytest.mark.parametrize("prefix", _COPPER_PREFIXES)
+def test_auto_state_copper_bars_connect_to_glass_panes(prefix):
+    index = default_block_index("26.4.1")
+    bars = f"minecraft:{prefix}copper_bars"
+    assert index.get(bars).shape == "pane"
+    vol = BlockVolume()
+    vol.set(Vec3(0, 0, 0), BlockState.of(bars), source_id="bars")
+    vol.set(Vec3(1, 0, 0), BlockState.of("minecraft:glass_pane"), source_id="pane")
+    vol.set(Vec3(0, 0, 1), BlockState.of(bars), source_id="bars")
+    apply_auto_state(vol)
+    corner = vol.get(Vec3(0, 0, 0))
+    assert (corner.get("east"), corner.get("south")) == ("true", "true")
+    assert vol.get(Vec3(1, 0, 0)).get("west") == "true"
+    assert vol.get(Vec3(0, 0, 1)).get("north") == "true"
+    assert apply_auto_state(vol).modified_cells == 0
+
+
+@pytest.mark.parametrize("block", (
+    "iron_chain", *(f"{prefix}copper_chain" for prefix in _COPPER_PREFIXES),
+    *(f"{prefix}lightning_rod" for prefix in _COPPER_PREFIXES),
+))
+def test_auto_state_wall_keeps_center_post_under_chain_or_lightning_rod(block):
+    index = default_block_index("26.4.1")
+    block_id = f"minecraft:{block}"
+    assert index.get(block_id) is not None
+    vol = BlockVolume()
+    for x in (-1, 0, 1):
+        vol.set(Vec3(x, 0, 0), BlockState.of("minecraft:cobblestone_wall"), source_id="wall")
+    vol.set(Vec3(0, 1, 0), BlockState.of(block_id), source_id="support")
+    apply_auto_state(vol)
+    wall = vol.get(Vec3(0, 0, 0))
+    assert (wall.get("west"), wall.get("east"), wall.get("up")) == ("low", "low", "true")
+    assert apply_auto_state(vol).modified_cells == 0
 
 
 def test_auto_state_stairs_shapes_all_five_variants() -> None:

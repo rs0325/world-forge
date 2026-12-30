@@ -297,6 +297,26 @@ def _pitch_strip(z, width):
     )
 
 
+@pytest.mark.parametrize("angle", (15, 22.5, 30, 45))
+def test_tilted_prism_matches_after_swapping_x_and_z(angle):
+    prism = BoxField((0, 0, 0), (2, 8, 2))
+    pivot = (1, 0, 1)
+    pitch, _ = solve(TransformField(prism, pitch=angle, pivot=pivot), "stone_bricks")
+    roll, _ = solve(TransformField(prism, roll=-angle, pivot=pivot), "stone_bricks")
+    swapped = {
+        "north": "west", "west": "north", "south": "east", "east": "south",
+        "inner_left": "inner_right", "inner_right": "inner_left",
+        "outer_left": "outer_right", "outer_right": "outer_left",
+    }
+    pitch_cells = {
+        Vec3(pos.z, pos.y, pos.x): BlockState(
+            state.id, tuple((key, swapped.get(value, value)) for key, value in state.properties),
+        )
+        for pos, state in pitch
+    }
+    assert pitch_cells == dict(roll)
+
+
 def test_pitch_plate_connects_separated_sections_independently():
     field = UnionField(_pitch_strip(0, 2), _pitch_strip(4, 2))
     volume = BlockVolume()

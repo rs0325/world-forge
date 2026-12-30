@@ -102,7 +102,7 @@ def _auto_kind(state: BlockState) -> str | None:
         return "fence_gate"
     if name.endswith("_fence"):
         return "fence"
-    if name == "iron_bars" or name == "glass_pane" or name.endswith("_stained_glass_pane"):
+    if name in ("iron_bars", "copper_bars", "glass_pane") or name.endswith(("_copper_bars", "_stained_glass_pane")):
         return "pane"
     if name.endswith("_stairs"):
         return "stairs"
@@ -115,7 +115,7 @@ def _auto_kind(state: BlockState) -> str | None:
 
 def _needs_wall_center_post_above(above: BlockState) -> bool:
     name = _block_name(above)
-    if name in _CENTER_POST_SUPPORT_BLOCKS or name.endswith("_lantern"):
+    if name in _CENTER_POST_SUPPORT_BLOCKS or name.endswith(("_lantern", "_chain", "_lightning_rod")):
         return True
     kind = _auto_kind(above)
     return kind in ("fence", "pane")
