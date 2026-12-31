@@ -311,7 +311,7 @@
       }
     },
     "BasicDecorProps": {
-      "description": "基本装飾の原点はホスト局所座標 (u, v, w) で指定し、省略時は各軸 0。斜めの回転・放射配置では原点を格子へ丸め、装飾の軸は最寄りの90度方向に揃える。",
+      "description": "基本装飾の原点はホスト局所座標 (u, v, w) で指定し、省略時は各軸 0。斜めの回転・放射配置では原点を格子へ丸め、装飾の軸は最寄りの90度方向に揃える。spiral_wrap は対象外殻の高さと輪郭を使う。",
       "allOf": [
         {
           "if": { "properties": { "type": { "const": "decor.relief_recess" } }, "required": ["type"] },
@@ -328,8 +328,42 @@
         {
           "if": { "properties": { "type": { "const": "decor.surface_pattern" } }, "required": ["type"] },
           "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorSurfacePattern" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "decor.spiral_wrap" } }, "required": ["type"] },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorSpiralWrap" } } }
         }
       ]
+    },
+    "BasicDecorSpiralWrap": {
+      "description": "確定済みの外殻を高さごとに装飾する。角度は東を0度、南を90度とし、pitchは1周あたりの高さ。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {"type": "string", "minLength": 1},
+        "style": {"enum": ["band", "flute", "rib"], "default": "band"},
+        "direction": {"enum": ["cw", "ccw"], "default": "cw"},
+        "total_twist_deg": {"type": "number", "exclusiveMinimum": 0},
+        "pitch": {"type": "number", "exclusiveMinimum": 0},
+        "strands": {"type": "integer", "minimum": 1, "default": 1},
+        "band_width": {"type": "integer", "minimum": 1, "default": 1},
+        "start_angle_deg": {"type": "number", "default": 0},
+        "y_margin_bottom": {"type": "integer", "minimum": 0, "default": 0},
+        "y_margin_top": {"type": "integer", "minimum": 0, "default": 0},
+        "profile": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "allOf": [
+              {"$ref": "#/$defs/BasicDecorProfileElement"},
+              {"properties": {"dw": {"const": 1}}}
+            ]
+          }
+        }
+      },
+      "not": {"required": ["total_twist_deg", "pitch"]},
+      "if": {"required": ["profile"]},
+      "then": {"required": ["style"], "properties": {"style": {"const": "rib"}}}
     },
     "BasicDecorReliefRecess": {
       "description": "壁面の原点から凹凸・段差・陰影溝を生成する。幅と高さの既定値は部品の size。",

@@ -263,6 +263,16 @@ def validate_basic_decor_props(part_type: str, props: Any, source_id: str) -> No
     """上書き適用後の基本装飾の入力を検証する。"""
     spec = basic_decor_spec(part_type)
     assert spec is not None
+    if part_type == "decor.spiral_wrap" and isinstance(props, Mapping):
+        for key in ("total_twist_deg", "pitch", "start_angle_deg"):
+            value = props.get(key)
+            if isinstance(value, (int, float)):
+                try:
+                    finite = math.isfinite(value)
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise WorldForgeError(f"{source_id} の props.{key} は有限数が必要です")
     error = next(_part_props_validator(spec["propsSchema"]).iter_errors(props), None)
     if error is not None:
         field = ".".join(("props", *map(str, error.absolute_path)))

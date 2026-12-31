@@ -74,6 +74,23 @@
       "stage": "openings_trims",
       "structural": false
     },
+    "decor.spiral_wrap": {
+      "shortType": "spiral_wrap",
+      "category": "basic_decoration",
+      "generator": "spiral_wrap",
+      "propsSchema": "BasicDecorSpiralWrap",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "role": "accent",
+      "stage": "openings_trims",
+      "structural": false
+    },
     "decor.surface_pattern": {
       "shortType": "surface_pattern",
       "category": "basic_decoration",

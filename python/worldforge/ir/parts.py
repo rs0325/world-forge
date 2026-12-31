@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -2235,6 +2235,28 @@ def _expand_geometry(
         if carve else []
     )
     return openings, result.locked_stair_positions
+
+
+def compile_spiral_part(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    shell: Collection[Vec3],
+    sources: set[str],
+    outline: set[tuple[int, int]] | None,
+    clearances: Sequence[ClearanceReservation],
+    locked_stairs_out: set[Vec3],
+) -> None:
+    """開口施工後の外殻へスパイラル装飾を適用する。"""
+    from worldforge.ir.spiral_ops import spiral_wrap
+
+    result = spiral_wrap(
+        volume, shell, outline=outline, target_sources=sources,
+        clearances=(*clearances, *getattr(volume, "geometry_clearances", ())),
+        locked_positions=locked_stairs_out, constraints=getattr(volume, "geometry_constraints", None),
+        roles=part.roles, mirrored=part.mirrored, source_id=part.source_id,
+        **{key: value for key, value in part.props.items() if key != "target"},
+    )
+    locked_stairs_out.difference_update(result.placed_cells, result.carved_cells)
 
 
 def _expand_basic_decor(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import fields, replace
 from pathlib import Path
@@ -49,6 +50,7 @@ from worldforge.ir.palette_resolver import MaterialPaletteResolver
 from worldforge.ir.parts import (
     _WriteTrackingVolume,
     compile_part,
+    compile_spiral_part,
     resolve_part_template,
     resolve_role_block,
 )
@@ -77,7 +79,7 @@ from worldforge.ir.shaders import (
     apply_material_shader,
     load_building_shader_preset,
 )
-from worldforge.ir.symmetry_ops import is_derived_source_id, parent_source_id
+from worldforge.ir.symmetry_ops import derived_slot_path, is_derived_source_id, parent_source_id
 from worldforge.ir.weather import apply_weather
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -373,7 +375,7 @@ def _compile_story_parts(
     )
 
     for part in story.parts:
-        if part.stage != stage_filter:
+        if part.stage != stage_filter or part.part_type == "decor.spiral_wrap":
             continue
         if _should_skip_part_for_density(part, resolved_decor, catalog):
             continue
@@ -692,6 +694,103 @@ def _collect_structural_source_ids(
     return frozenset(ids)
 
 
+def _compile_spiral_parts(
+    volume: BlockVolume,
+    buildings: Sequence[NormalizedBuilding],
+    clearances: list[ClearanceReservation],
+    locked_stairs: set[Vec3],
+) -> None:
+    scopes = {
+        part.source_id: (building, scope.source_id, part)
+        for building in buildings
+        for scope in (*building.stories, building.roof)
+        if scope is not None
+        for part in scope.parts
+    }
+    wraps = [sid for sid, (_, _, part) in scopes.items() if part.part_type == "decor.spiral_wrap"]
+    if not wraps:
+        return
+
+    def resolve(sid: str) -> str | None:
+        building, scope_id, part = scopes[sid]
+        target = part.props.get("target")
+        if target is None:
+            return None
+        if is_derived_source_id(target) and target in scopes:
+            return target
+        candidates = []
+        path = derived_slot_path(sid)
+        for candidate, (owner, candidate_scope, node) in scopes.items():
+            base = parent_source_id(candidate)
+            full = target in (candidate, base)
+            short = owner is building and (
+                node.id == target or base.removeprefix(candidate_scope + ".") == target
+                or candidate.removeprefix(candidate_scope + ".") == target
+            )
+            if not (full or short):
+                continue
+            slot = derived_slot_path(candidate)
+            matched = bool(slot) and path[:len(slot)] == slot
+            rank = (full, candidate_scope == scope_id, matched, len(slot) if matched else 0, not slot)
+            candidates.append((rank, candidate))
+        if not candidates:
+            raise WorldForgeError(f"{sid} の対象 {target!r} は未生成です")
+        best = max(rank for rank, _ in candidates)
+        matches = [candidate for rank, candidate in candidates if rank == best]
+        if len(matches) != 1:
+            raise WorldForgeError(f"{sid} の対象 {target!r} は曖昧です: {', '.join(matches)}")
+        return matches[0]
+
+    targets = {sid: resolve(sid) for sid in wraps}
+    for sid, target in targets.items():
+        chain = {sid}
+        current = target
+        while current in targets:
+            if current in chain:
+                raise WorldForgeError(f"{sid} の外殻参照が循環しています")
+            chain.add(current)
+            current = targets[current]
+        if target in targets:
+            raise WorldForgeError(f"{sid} の対象 {target!r} は外殻を生成しません")
+        if target is not None and not _should_stage_run(scopes[target][2].stage, "openings_trims"):
+            raise WorldForgeError(f"{sid} の対象 {target!r} は外殻装飾の時点で未生成です")
+
+    source_groups = {
+        building.source_id: {
+            sid
+            for story in building.stories
+            for sid in (
+                f"{story.source_id}.frame.pillars", f"{story.source_id}.frame.beams",
+                *(f"{story.source_id}.walls.{face}" for face in CARDINAL_HOSTS),
+            )
+        }
+        for building, _, _ in (scopes[sid] for sid in wraps if targets[sid] is None)
+        if building.envelope == "box"
+    }
+    relevant = {sid for sid in targets.values() if sid is not None}
+    for group in source_groups.values():
+        relevant.update(group)
+    positions: dict[str, list[Vec3]] = defaultdict(list)
+    for pos in volume.positions():
+        source = volume.source_id_at(pos)
+        if source in relevant and not _is_air_or_empty(volume, pos):
+            positions[source].append(pos)
+
+    for sid in wraps:
+        building, _, part = scopes[sid]
+        target = targets[sid]
+        sources = {target} if target is not None else source_groups.get(building.source_id, set())
+        shell = [pos for source in sources for pos in positions[source]]
+        if not shell:
+            raise WorldForgeError(f"{sid} の対象 {target or building.source_id!r} に生成済み外壁がありません")
+        outline = (
+            {xz for xz, faces in _building_outline(building).items() if faces}
+            if target is None else None
+        )
+        compile_spiral_part(volume, part, shell, sources, outline, clearances, locked_stairs)
+        clearances.extend(part.clearances)
+
+
 def compile_authoring_ir(
     ir_dict: Mapping[str, Any] | NormalizedIR,
     *,
@@ -775,6 +874,39 @@ def compile_authoring_ir(
         for part in scope.parts
         for clearance in part.clearances
     )
+    has_spiral = any(
+        part.part_type == "decor.spiral_wrap"
+        for building in normalized.buildings
+        for scope in (*building.stories, building.roof)
+        if scope is not None
+        for part in scope.parts
+    )
+    deferred_props: list[tuple[NormalizedBuilding, NormalizedBuilding]] = []
+
+    def compile_props(
+        building: NormalizedBuilding, building_for_roof: NormalizedBuilding,
+        outline: Mapping[tuple[int, int], tuple[str, ...]],
+    ) -> None:
+        resolved_decor = resolved_decor_by_building.get(building.id)
+        for idx, story in enumerate(building.stories):
+            c, n = _compile_story_parts(
+                volume, building, story, idx, stage_filter="props_weathering", catalog=resolved_catalog,
+                resolved_decor=resolved_decor, existing_clearances=clearances, locked_stairs_out=locked_stairs,
+            )
+            clearances.extend(c)
+            notices.extend(n)
+        c, n = compile_roof_parts(
+            volume, building_for_roof, stage_filter="props_weathering", catalog=resolved_catalog,
+            existing_clearances=clearances, locked_stairs_out=locked_stairs,
+        )
+        clearances.extend(c)
+        notices.extend(n)
+        if resolved_decor is not None and resolved_decor.density > 0.0:
+            apply_building_decorations(
+                volume, building, outline, resolved_decor, clearances,
+                locked_stairs_out=locked_stairs, constraints=constraints,
+            )
+
     for building in normalized.buildings:
         outline = _building_outline(building) if building.envelope == "box" else {}
         volume.roof_host_sources = _roof_geometry_sources(building)
@@ -789,6 +921,9 @@ def compile_authoring_ir(
             roof_parts_updated: list[NormalizedPart] = []
             roof_parts_changed = False
             for p in building.roof.parts:
+                if p.part_type == "decor.spiral_wrap":
+                    roof_parts_changed = True
+                    continue
                 if resolved_decor is not None and _should_skip_part_for_density(
                     p, resolved_decor, resolved_catalog
                 ):
@@ -921,40 +1056,17 @@ def compile_authoring_ir(
             notices.extend(n)
 
         if _should_stage_run("props_weathering", resolved_stage):
-            for idx, story in enumerate(building.stories):
-                c, n = _compile_story_parts(
-                    volume,
-                    building,
-                    story,
-                    idx,
-                    stage_filter="props_weathering",
-                    catalog=resolved_catalog,
-                    resolved_decor=resolved_decor,
-                    existing_clearances=clearances,
-                    locked_stairs_out=locked_stairs,
-                )
-                clearances.extend(c)
-                notices.extend(n)
-            c, n = compile_roof_parts(
-                volume,
-                building_for_roof,
-                stage_filter="props_weathering",
-                catalog=resolved_catalog,
-                existing_clearances=clearances,
-                locked_stairs_out=locked_stairs,
-            )
-            clearances.extend(c)
-            notices.extend(n)
-            if resolved_decor is not None and resolved_decor.density > 0.0:
-                apply_building_decorations(
-                    volume,
-                    building,
-                    outline,
-                    resolved_decor,
-                    clearances,
-                    locked_stairs_out=locked_stairs,
-                    constraints=constraints,
-                )
+            if has_spiral:
+                deferred_props.append((building, building_for_roof))
+            else:
+                compile_props(building, building_for_roof, outline)
+
+    if has_spiral and _should_stage_run("openings_trims", resolved_stage):
+        _compile_spiral_parts(volume, normalized.buildings, clearances, locked_stairs)
+        for building, building_for_roof in deferred_props:
+            volume.roof_host_sources = _roof_geometry_sources(building)
+            outline = _building_outline(building) if building.envelope == "box" else {}
+            compile_props(building, building_for_roof, outline)
 
     if _should_stage_run("props_weathering", resolved_stage):
         _apply_stage4_shader_and_weather(
