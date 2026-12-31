@@ -1,0 +1,103 @@
+{
+  "catalogVersion": "worldforge.parts.v1",
+  "parts": {
+    "decor.relief_recess": {
+      "shortType": "relief_recess",
+      "category": "basic_decoration",
+      "generator": "relief_recess",
+      "propsSchema": "BasicDecorReliefRecess",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        3,
+        2
+      ],
+      "role": "wall",
+      "stage": "openings_trims",
+      "structural": false
+    },
+    "decor.profile_sweep": {
+      "shortType": "profile_sweep",
+      "category": "basic_decoration",
+      "generator": "profile_sweep",
+      "propsSchema": "BasicDecorProfileSweep",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        3,
+        1
+      ],
+      "role": "trim",
+      "stage": "openings_trims",
+      "structural": false
+    },
+    "decor.stair_sculpt": {
+      "shortType": "stair_sculpt",
+      "category": "basic_decoration",
+      "generator": "stair_sculpt",
+      "propsSchema": "BasicDecorStairSculpt",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        1,
+        1
+      ],
+      "role": "trim",
+      "stage": "openings_trims",
+      "structural": false
+    },
+    "decor.surface_pattern": {
+      "shortType": "surface_pattern",
+      "category": "basic_decoration",
+      "generator": "surface_pattern",
+      "propsSchema": "BasicDecorSurfacePattern",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [
+        1,
+        1
+      ],
+      "defaultSize": [
+        4,
+        4
+      ],
+      "role": "accent",
+      "stage": "openings_trims",
+      "structural": false
+    }
+  }
+}

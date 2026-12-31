@@ -65,9 +65,11 @@ from worldforge.ir.schema import (
     NormalizedPart,
     NormalizedRoof,
     NormalizedStory,
+    basic_decor_spec,
     basic_shape_args,
     basic_shape_spec,
     load_parts_catalog,
+    validate_basic_decor_props,
     validate_basic_shape_coordinates,
 )
 from worldforge.ir.shaders import (
@@ -1031,6 +1033,8 @@ def _apply_part_patch(
         raise WorldForgeError(f"patch_part で変更できないフィールドが含まれています: {sorted(extra)}")
 
     new_type = str(patch_fields.get("type", part.part_type))
+    shape = basic_shape_spec(new_type)
+    decor = basic_decor_spec(new_type)
     parts_table = catalog.get("parts", {})
     spec = parts_table.get(new_type)
     if not isinstance(spec, Mapping):
@@ -1049,7 +1053,7 @@ def _apply_part_patch(
         if raw_size is None:
             new_size = None
         else:
-            if basic_shape_spec(new_type) and (
+            if (shape or decor) and (
                 not isinstance(raw_size, (list, tuple)) or any(type(v) is not int for v in raw_size)
             ):
                 raise WorldForgeError(f"{part.source_id} の size は正の整数2要素が必要です")
@@ -1064,16 +1068,21 @@ def _apply_part_patch(
             new_roles[str(k)] = new_roles.get(val, val)
 
     new_props = dict(part.props)
-    if new_type != part.part_type and (basic_shape_spec(new_type) or basic_shape_spec(part.part_type)):
+    if new_type != part.part_type and (
+        shape or decor or basic_shape_spec(part.part_type) or basic_decor_spec(part.part_type)
+    ):
         new_props.clear()
     if "props" in patch_fields and patch_fields["props"] is not None:
-        if basic_shape_spec(new_type) and not isinstance(patch_fields["props"], Mapping):
+        if (shape or decor) and not isinstance(patch_fields["props"], Mapping):
             raise WorldForgeError(f"{part.source_id} の props はオブジェクトが必要です")
         new_props.update(patch_fields["props"])
 
-    if basic_shape_spec(new_type):
+    if shape or decor:
         validate_basic_shape_coordinates(patch_fields, part.source_id)
+    if shape:
         basic_shape_args(new_type, new_props, new_size, new_host, part.source_id)
+    elif decor:
+        validate_basic_decor_props(new_type, new_props, part.source_id)
 
     new_min_density = part.min_density
     if "minDensity" in patch_fields or "min_density" in patch_fields:
@@ -1102,6 +1111,7 @@ def _apply_part_patch(
         mirrored=part.mirrored,
         explicit_instance=part.explicit_instance,
         geometry_pose=part.geometry_pose if new_type == part.part_type else None,
+        decor_rotation=part.decor_rotation if decor else 0,
     )
 
 

@@ -27,11 +27,13 @@ from worldforge.ir.schema import (
     NormalizedStory,
     PlinthSpec,
     SecondaryMassSpec,
+    basic_decor_spec,
     basic_shape_args,
     basic_shape_spec,
     building_envelope,
     load_parts_catalog,
     roof_is_disabled,
+    validate_basic_decor_props,
     validate_basic_shape_coordinates,
 )
 from worldforge.ir.symmetry_ops import (
@@ -661,8 +663,10 @@ def _project_expanded_coords(
         return expanded.u, expanded.v, expanded.w
 
     spec = catalog_parts.get(expanded.part_type, {})
-    is_shape = basic_shape_spec(expanded.part_type) is not None
-    shape_y = old_frame.origin.y if is_shape and old_frame is not None else surface_y
+    uses_local_origin = (
+        basic_shape_spec(expanded.part_type) is not None or basic_decor_spec(expanded.part_type) is not None
+    )
+    origin_y = old_frame.origin.y if uses_local_origin and old_frame is not None else surface_y
     default_size = spec.get("defaultSize") if isinstance(spec, Mapping) else None
     part_w = (
         expanded.size[0]
@@ -676,9 +680,9 @@ def _project_expanded_coords(
             rep_face = "south" if along_axis == "x" else "west"
             new_frame = make_wall_frame(rep_face, origin_xz, size_wd, surface_y)
         else:
-            new_frame = make_wall_frame(expanded.host, origin_xz, size_wd, shape_y)
+            new_frame = make_wall_frame(expanded.host, origin_xz, size_wd, origin_y)
         q0 = expanded.position
-        if is_shape:
+        if uses_local_origin:
             delta = q0 - new_frame.origin
             return _dot_xz(delta, new_frame.u_axis), delta.y, _dot_xz(delta, new_frame.w_axis)
         if old_frame is not None and expanded.u is not None:
@@ -695,9 +699,9 @@ def _project_expanded_coords(
         return expanded.u, expanded.v, expanded.w
 
     if expanded.host in HORIZONTAL_HOSTS:
-        new_frame = make_horizontal_frame(expanded.host, facing, origin_xz, size_wd, shape_y)
+        new_frame = make_horizontal_frame(expanded.host, facing, origin_xz, size_wd, origin_y)
         q0 = expanded.position
-        if is_shape:
+        if uses_local_origin:
             delta = q0 - new_frame.origin
             return _dot_xz(delta, new_frame.u_axis), _dot_xz(delta, new_frame.v_axis), delta.y * new_frame.w_axis.y
         if old_frame is not None and expanded.u is not None and expanded.v is not None:
@@ -788,6 +792,7 @@ def _expanded_to_normalized_part(
         mirrored=bool(expanded.mirrored),
         explicit_instance=explicit_instance,
         geometry_pose=expanded.geometry_pose,
+        decor_rotation=expanded.decor_rotation,
     )
 
 
@@ -852,7 +857,8 @@ def _expand_op_with_frames(
                 or p_sid in instance_parent_ids
                 or any(full_parent.startswith(f"{ins}.") for ins in instance_parent_ids)
             )
-            frame = ctx.basic_shape_frame if basic_shape_spec(item.part_type) and ctx.basic_shape_frame else old_frame
+            uses_local_origin = basic_shape_spec(item.part_type) or basic_decor_spec(item.part_type)
+            frame = (ctx.basic_shape_frame or old_frame) if uses_local_origin else old_frame
             results.append((item, frame, md, from_instance))
     return results
 
@@ -938,6 +944,8 @@ def _validate_unique_source_ids(ir: NormalizedIR) -> None:
         _register(part.source_id)
         if basic_shape_spec(part.part_type) is not None:
             basic_shape_args(part.part_type, part.props, part.size, part.host, part.source_id)
+        elif basic_decor_spec(part.part_type) is not None:
+            validate_basic_decor_props(part.part_type, part.props, part.source_id)
 
     for building in ir.buildings:
         _register(building.source_id)
@@ -1047,8 +1055,11 @@ def _normalize_part(
             f"部品 {part_type!r} は host={host!r} に配置できません（許可: {list(allowed_hosts)}）"
         )
 
-    if basic_shape_spec(part_type) is not None:
+    is_shape = basic_shape_spec(part_type) is not None
+    uses_local_origin = is_shape or basic_decor_spec(part_type) is not None
+    if uses_local_origin:
         validate_basic_shape_coordinates(raw, str(raw.get("sourceId") or f"{parent_path}.{raw.get('id', part_type)}"))
+    if is_shape:
         inherited_roles = _shape_role_blocks(inherited_roles, auto_axis_roles)
     part_id = raw.get("id")
     explicit_source_id = raw.get("sourceId")
@@ -1079,7 +1090,7 @@ def _normalize_part(
     size_raw = raw.get("size")
     size: tuple[int, int] | None = None
     props = raw.get("props", {})
-    if basic_shape_spec(part_type) is not None:
+    if uses_local_origin:
         if size_raw is not None and (
             not isinstance(size_raw, (list, tuple)) or any(type(v) is not int for v in size_raw)
         ):
