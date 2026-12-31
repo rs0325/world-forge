@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,9 @@ import jsonschema
 import numpy as np
 import pytest
 
+from worldforge.blockdata.index import default_block_index
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.decoration import (
     DECORATION_ANCHORS,
     eval_profile_curve,
@@ -26,9 +29,12 @@ from worldforge.ir.large_terrain import (
     generate_large_terrain_volume,
     verify_tile_boundary_continuity,
 )
+from worldforge.ir.orientation import is_six_face_uniform
+from worldforge.ir.palette_resolver import resolve_visual_profile, validate_layer_group_mixing
 from worldforge.ir.schema import (
     AUTHORING_IR_VERSION,
     STAGES,
+    NormalizedBuilding,
     NormalizedIR,
     load_parts_catalog,
 )
@@ -39,6 +45,7 @@ from worldforge.ir.terrain import (
 )
 from worldforge.ir.vegetation import VegetationSpec
 from worldforge.model.errors import WorldForgeError
+from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
 from worldforge.storage.spool import RegionSpool
 from worldforge.storage.volume import BlockVolume, RegionVolume
@@ -139,16 +146,64 @@ def _build_theme_ir(theme: str, density: float | None = None) -> dict[str, Any]:
     return ir
 
 
-def _count_building_decor_cells(volume: BlockVolume, baseline_d0: BlockVolume) -> int:
-    """自動装飾 sourceId セル数および d=0.00 からの差分装飾セル数を集計する。"""
-    decor_positions: set[Vec3] = set()
-    for pos, state in volume:
-        sid = volume.source_id_at(pos)
-        if sid is not None and ".decor." in sid:
-            decor_positions.add(pos)
-        elif baseline_d0.get(pos) != state:
-            decor_positions.add(pos)
-    return len(decor_positions)
+_BASIC_DECOR = frozenset({"plinth", "rafter_tails", "ridge_finial", "belt_course", "wall_trim", "dense_band"})
+
+
+def _building_decor_cells(volume: BlockVolume) -> dict[Vec3, str]:
+    return {
+        pos: sid.split(".decor.")[-1]
+        for pos, _ in volume
+        if ".decor." in (sid := volume.source_id_at(pos) or "") and not sid.endswith(".decor.weather")
+    }
+
+
+def _assert_geometry_materials(
+    volume: BlockVolume, building: NormalizedBuilding, cells: dict[Vec3, str],
+    constraints: PlacementConstraints,
+) -> Counter[str]:
+    index = default_block_index()
+    bands: Counter[str] = Counter()
+    belt_rows = (
+        {story.base_y for story in building.stories[1:]} if len(building.stories) > 1
+        else {building.base_y + 3}
+    )
+    for pos, kind in cells.items():
+        state = volume.get(pos)
+        assert state is not None
+        record = index.get(state.id)
+        assert record is not None
+        assert not state.id.endswith(("_wall", "_fence", "_bars"))
+        assert state.get("type") != "double"
+        assert volume.attributes(pos).role
+        assert constraints.allows_candidate(
+            state, index, neighbors={
+                face: neighbor for face, delta in DIRECTIONS.items()
+                if (neighbor := volume.get(pos + delta)) is not None
+            },
+        ), (pos, state)
+        if record.material == "wood" and "axis" in record.properties:
+            assert is_six_face_uniform(state.id)
+        if kind in {"column_capital", "curved_column_capital"} and record.shape == "slab":
+            expected = {
+                index.get(story.roles.get("capital_stairs", story.roles["pillar"])).sub_material
+                for story in building.stories
+            }
+            assert record.sub_material in expected
+        if kind == "belt_course":
+            assert pos.y in belt_rows
+        if kind in {"dense_band", "wall_trim"}:
+            face = volume.attributes(pos).face
+            assert face
+            story = next(story for story in building.stories if story.base_y < pos.y < story.base_y + story.height)
+            wall_id = story.roles["wall"]
+            assert validate_layer_group_mixing((wall_id, state.id)).compatible
+            if kind == "dense_band":
+                bands[f"{story.source_id}.walls.{face}"] += 1
+                if record.material == "wood":
+                    grain = resolve_visual_profile(state, index, face=face)
+                    wall = resolve_visual_profile(wall_id, index, face=face)
+                    assert grain.directionality_kind == wall.directionality_kind
+    return bands
 
 
 def _assert_spool_equals_volume(spool: RegionSpool, expected: RegionVolume) -> None:
@@ -257,19 +312,24 @@ def test_all_six_themes_define_decoration_profile_without_duplicate_anchors() ->
 
 
 @pytest.mark.parametrize("theme", ALL_BUILDING_THEMES)
-def test_building_six_themes_five_densities_stage0_to_4_zero_errors_and_monotonic(theme: str) -> None:
+def test_building_six_themes_five_densities_stage0_to_4_zero_errors_and_monotonic(
+    theme: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     engine = VerificationEngine()
-    results_by_density = {}
-    decor_counts: list[int] = []
+    constraints = PlacementConstraints(
+        survival_obtainable_only=True, survival_constructible_only=True,
+        normal_placement_only=True, survival_state_only=True, respect_physics=True,
+    )
+    previous: dict[Vec3, str] = {}
+    geometry_counts = []
+    finish_counts = []
 
     for d in DENSITY_ANCHORS_TEST:
         ir = _build_theme_ir(theme, density=d)
-        compiled = compile_authoring_ir(ir)
-        results_by_density[d] = compiled
 
         # 累積全 Stage (Stage 0〜4) 検証で error == 0
         for stage in STAGES:
-            stage_compiled = compile_authoring_ir(ir, target_stage=stage)
+            stage_compiled = compile_authoring_ir(ir, target_stage=stage, constraints=constraints)
             report = engine.verify(
                 stage_compiled.volume,
                 build_id=f"{theme}_d{int(d * 100)}_{stage}",
@@ -288,23 +348,54 @@ def test_building_six_themes_five_densities_stage0_to_4_zero_errors_and_monotoni
                 + "; ".join(f"{v.code}({v.source_id}): {v.message}" for v in errors)
             )
 
-    vol_d0 = results_by_density[0.00].volume
-    # d == 0.00 では自動装飾セル 0
-    d0_auto = [pos for pos, _ in vol_d0 if (sid := vol_d0.source_id_at(pos)) and ".decor." in sid]
-    assert len(d0_auto) == 0
+        with monkeypatch.context() as patch:
+            patch.setattr("worldforge.ir.compiler.apply_building_density_shader_and_weather", lambda *a, **kw: None)
+            geometry = compile_authoring_ir(ir, constraints=constraints)
+        volume = geometry.volume
+        cells = _building_decor_cells(volume)
+        basic = sum(kind in _BASIC_DECOR for kind in cells.values())
+        geometry_counts.append((basic, len(cells) - basic))
+        finish_counts.append(sum(
+            (before := volume.get(pos)) is not None and before.id != state.id
+            for pos, state in stage_compiled.volume
+        ))
+        for pos, kind in previous.items():
+            if kind in {"planter_box", "wall_trim", "belt_course", "plinth"}:
+                assert cells.get(pos) == kind, (theme, d, pos, kind)
+        previous = cells
 
-    for d in DENSITY_ANCHORS_TEST:
-        decor_counts.append(_count_building_decor_cells(results_by_density[d].volume, vol_d0))
-
-    # 単調非減少かつ 0.00 < 0.45 < 1.00
-    assert decor_counts[0] == 0
-    for idx in range(len(decor_counts) - 1):
-        assert decor_counts[idx] <= decor_counts[idx + 1], (
-            f"{theme} で装飾セル数が単調非減少になりません: {dict(zip(DENSITY_ANCHORS_TEST, decor_counts))}"
+        bands = _assert_geometry_materials(volume, geometry.normalized_ir.buildings[0], cells, constraints)
+        _assert_geometry_materials(
+            stage_compiled.volume, geometry.normalized_ir.buildings[0],
+            _building_decor_cells(stage_compiled.volume), constraints,
         )
-    assert decor_counts[0] < decor_counts[2] < decor_counts[4], (
-        f"{theme} で密度差が十分に出ていません: {dict(zip(DENSITY_ANCHORS_TEST, decor_counts))}"
-    )
+        if d == 1:
+            assert bands
+            with monkeypatch.context() as patch:
+                patch.setattr("worldforge.ir.compiler.apply_building_decorations", lambda *a, **kw: 0)
+                patch.setattr(
+                    "worldforge.ir.compiler.apply_building_density_shader_and_weather", lambda *a, **kw: None,
+                )
+                envelope = compile_authoring_ir(ir, constraints=constraints).volume
+            wall_counts = Counter(
+                sid for pos, _ in envelope if ".walls." in (sid := envelope.source_id_at(pos) or "")
+            )
+            retained = Counter(
+                sid for pos, _ in volume if ".walls." in (sid := volume.source_id_at(pos) or "")
+            )
+            for sid, baseline in wall_counts.items():
+                assert retained[sid] >= 0.60 * baseline
+                assert bands[sid] <= 0.20 * baseline
+
+    assert geometry_counts[0] == (0, 0)
+    assert finish_counts[0] == 0
+    if theme == "stone_keep":
+        assert finish_counts[-1] > 0
+    basic_counts = [basic for basic, _ in geometry_counts]
+    totals = [sum(counts) for counts in geometry_counts]
+    assert basic_counts == sorted(basic_counts), (theme, geometry_counts)
+    assert totals == sorted(totals), (theme, geometry_counts)
+    assert totals[0] < totals[2] < totals[4]
 
 
 def test_building_theme_specific_differences_stone_keep_vs_japanese_hall() -> None:

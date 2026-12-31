@@ -29,7 +29,7 @@ from worldforge.ir.micro_ops import (
     surface_pattern,
 )
 from worldforge.ir.normalizer import CARDINAL_HOSTS, make_wall_frame
-from worldforge.ir.orientation import find_six_sided_sibling
+from worldforge.ir.orientation import find_six_sided_sibling, is_six_face_uniform
 from worldforge.ir.palette_resolver import (
     MaterialPaletteResolver,
     PaletteIntent,
@@ -60,6 +60,7 @@ from worldforge.ir.shaders import (
     MaterialShader,
     _spatial_fbm_unit,
     apply_material_shader,
+    derive_shape_variant_id,
     is_block_excluded,
     load_building_presets,
     load_building_shader_preset,
@@ -585,20 +586,6 @@ _DECOR_FILL_ROLES: tuple[str, ...] = (
     "trim",
     "accent",
     "secondary",
-    "trim_stairs",
-    "trim_slab",
-    "belt_stairs",
-    "corbel_stairs",
-    "capital_stairs",
-    "brace_stairs",
-    "rafter_slab",
-    "column_base",
-    "backing",
-    "lantern_bracket",
-    "lantern",
-    "planter_soil",
-    "planter_plant",
-    "planter_trim",
 )
 
 
@@ -627,6 +614,7 @@ def _resolve_building_palette(
     style: str,
     roles: Mapping[str, str],
     palette_cache: _PaletteCache | None,
+    constraints: PlacementConstraints | None,
 ) -> ResolvedPalette | None:
     """建物/階層の確定主材質を固定指定として ``MaterialPaletteResolver`` を建物単位キャッシュ付きで解決する。"""
     wall_raw = roles.get("wall")
@@ -638,7 +626,7 @@ def _resolve_building_palette(
         return palette_cache[cache_key]
 
     index = default_block_index()
-    resolver = MaterialPaletteResolver(index)
+    resolver = MaterialPaletteResolver(index, constraints=constraints)
     wall_intent = _make_fixed_slot_intent(wall_raw, index)
     foundation_intent = _make_fixed_slot_intent(foundation_raw, index)
     floor_intent = _make_fixed_slot_intent(floor_raw, index)
@@ -667,96 +655,83 @@ def _resolve_building_palette(
     return resolved
 
 
+def _decor_variant(
+    raw: str | None, shape: str, constraints: PlacementConstraints | None,
+) -> str | None:
+    if raw is None:
+        return None
+    index = default_block_index()
+    record = index.get(BlockState.parse(raw).id)
+    if record is None:
+        return None
+    family_full = record.family_variants.get("full", record.block_id)
+    if record.material == "wood" and "axis" in record.properties and record.sub_material:
+        family_full = f"minecraft:{record.sub_material}_planks"
+    candidate = family_full if shape == "full" else derive_shape_variant_id(family_full, shape)
+    if candidate is None or (variant := index.get(candidate)) is None or variant.shape != shape:
+        return None
+    state = BlockState.of(candidate)
+    if constraints is not None:
+        state = constraints.copper_variant(state, index)
+        if not constraints.allows_candidate(state, index):
+            return None
+    if not validate_layer_group_mixing((family_full, state.id), index).compatible:
+        return None
+    return state.id
+
+
 def _derive_decor_roles(
     building: NormalizedBuilding,
     story_roles: Mapping[str, str],
     *,
     style: str | None = None,
     palette_cache: _PaletteCache | None = None,
+    constraints: PlacementConstraints | None = None,
 ) -> dict[str, str]:
-    """未定義・欠落している装飾ロールのみを ``MaterialPaletteResolver`` と既定値で補完する。
-
-    既存の ``building.roles`` / ``story.roles`` / ``roof.roles`` に設定済みのロールは一切上書きしない。
-    """
-    roles = dict(building.roles)
-    roles.update(story_roles)
-
-    needs_palette = any(key not in roles for key in _DECOR_FILL_ROLES)
-    palette = (
-        _resolve_building_palette(style or "medieval", roles, palette_cache)
-        if needs_palette
-        else None
-    )
-
-    if palette is not None:
-        if "trim" not in roles:
-            roles["trim"] = palette.decor.trim
-        if "accent" not in roles:
-            roles["accent"] = palette.decor.accent
-        if "secondary" not in roles:
-            roles["secondary"] = (
-                palette.wall.variations[0] if palette.wall.variations else palette.decor.trim
+    """躯体の部位ごとに材質を引き継ぎ、自動装飾の不足ロールを補う。"""
+    roles = {**building.roles, **story_roles}
+    if any(key not in roles for key in _DECOR_FILL_ROLES):
+        palette = _resolve_building_palette(style or "medieval", roles, palette_cache, constraints)
+        if palette is not None:
+            roles.setdefault("trim", palette.decor.trim)
+            roles.setdefault("accent", palette.decor.accent)
+            roles.setdefault(
+                "secondary", palette.wall.variations[0] if palette.wall.variations else palette.decor.trim
             )
-        if "trim_stairs" not in roles:
-            roles["trim_stairs"] = palette.decor.trim_stairs
-        if "trim_slab" not in roles:
-            roles["trim_slab"] = palette.decor.trim_slab
-        if "backing" not in roles:
-            roles["backing"] = roles.get("wall", palette.wall.primary)
 
-    if "lantern_bracket" not in roles:
-        trim_src = roles.get(
-            "pillar",
-            roles.get("beam", palette.decor.pillar if palette is not None else "minecraft:oak_log"),
-        )
-        if "dark_oak" in trim_src:
-            roles["lantern_bracket"] = "minecraft:dark_oak_fence"
-        elif "spruce" in trim_src:
-            roles["lantern_bracket"] = "minecraft:spruce_fence"
-        else:
-            roles["lantern_bracket"] = "minecraft:oak_fence"
-    if "lantern" not in roles:
-        roles["lantern"] = "minecraft:lantern"
-    if "planter_soil" not in roles:
-        roles["planter_soil"] = "minecraft:dirt"
-    if "planter_plant" not in roles:
-        roles["planter_plant"] = "minecraft:oak_leaves"
-    if "planter_trim" not in roles:
-        roles["planter_trim"] = roles.get("shutter", "minecraft:spruce_trapdoor")
-    if "belt_stairs" not in roles:
-        roles["belt_stairs"] = roles.get(
-            "trim_stairs",
-            palette.decor.trim_stairs if palette is not None else "minecraft:stone_brick_stairs",
-        )
-    if "corbel_stairs" not in roles:
-        roles["corbel_stairs"] = roles.get(
-            "trim_stairs",
-            palette.decor.corbel_stairs if palette is not None else "minecraft:oak_stairs",
-        )
-    if "capital_stairs" not in roles:
-        roles["capital_stairs"] = roles.get(
-            "trim_stairs",
-            palette.decor.trim_stairs if palette is not None else "minecraft:oak_stairs",
-        )
-    if "brace_stairs" not in roles:
-        roles["brace_stairs"] = roles.get(
-            "trim_stairs",
-            palette.decor.trim_stairs if palette is not None else "minecraft:spruce_stairs",
-        )
-    if "rafter_slab" not in roles:
-        roles["rafter_slab"] = roles.get(
-            "roof_ridge_cap",
-            palette.roles.get("roof_slab", palette.decor.trim_slab)
-            if palette is not None
-            else "minecraft:spruce_slab",
-        )
-    if "column_base" not in roles:
-        roles["column_base"] = roles.get(
-            "foundation",
-            palette.foundation.primary if palette is not None else "minecraft:stone_bricks",
-        )
-    if "backing" not in roles:
-        roles["backing"] = roles.get("wall", "minecraft:stone_bricks")
+    wall = roles.get("wall")
+    pillar = roles.get("pillar", wall)
+    beam = roles.get("beam", pillar)
+    roof = roles.get("roof_ridge_cap", roles.get("roof_stairs", beam))
+    foundation = roles.get("foundation", wall)
+    trim_stairs = roles.get("trim_stairs")
+    for key, shape, sources in (
+        ("trim_stairs", "stairs", (wall, beam)),
+        ("trim_slab", "slab", (trim_stairs, wall, beam)),
+        ("belt_stairs", "stairs", (wall, trim_stairs, beam)),
+        ("corbel_stairs", "stairs", (beam, trim_stairs, wall)),
+        ("capital_stairs", "stairs", (pillar,)),
+        ("brace_stairs", "stairs", (beam,)),
+        ("rafter_slab", "slab", (roof,)),
+        ("roof_backing", "stairs", (roof,)),
+        ("door_step", "slab", (foundation,)),
+        ("column_base_slab", "slab", (roles.get("column_base", foundation),)),
+        ("lantern_bracket", "full", (beam, wall)),
+    ):
+        if key not in roles:
+            for source in sources:
+                if (variant := _decor_variant(source, shape, constraints)) is not None:
+                    roles[key] = variant
+                    break
+
+    if foundation is not None:
+        roles.setdefault("column_base", foundation)
+    if wall is not None:
+        roles.setdefault("backing", wall)
+    roles.setdefault("lantern", "minecraft:lantern")
+    roles.setdefault("planter_soil", "minecraft:dirt")
+    roles.setdefault("planter_plant", "minecraft:oak_leaves")
+    roles.setdefault("planter_trim", roles.get("shutter", "minecraft:spruce_trapdoor"))
     return roles
 
 
@@ -801,53 +776,46 @@ def _is_full_opaque_state(state: BlockState | None) -> bool:
     return _is_full_opaque_cell(probe, origin)  # type: ignore[arg-type]
 
 
-def _select_safe_surface_pattern_blocks(
-    wall_block_id: str,
+def _select_frieze_material(
+    wall: BlockState,
     roles: Mapping[str, str],
-) -> tuple[str, str] | None:
-    """``surface_pattern`` 用の控えめ幾何帯ブロック対を、壁材を含む全ペア混合適性で選定する。
-
-    登録済み 6 面 256px フル不透過ブロックに限定し、壁材を含む全ペアで
-    ``validate_layer_group_mixing`` を通過する候補が無い場合は ``None`` を返して省略する。
-    """
-    wall_id = normalize_block_id(wall_block_id)
+    constraints: PlacementConstraints | None,
+) -> BlockState | None:
     index = default_block_index()
-    if index.get(wall_id) is None:
+    wall_record = index.get(wall.id)
+    if wall_record is None:
         return None
 
-    def _valid_registered_full_id(raw: str | None) -> str | None:
-        if not raw:
-            return None
-        try:
-            st = BlockState.parse(raw)
-        except WorldForgeError:
-            return None
-        bid = normalize_block_id(st.id)
-        rec = index.get(bid)
-        if rec is None or rec.shape != "full" or is_block_excluded(bid, block_index=index):
-            return None
-        if not _is_full_opaque_state(st):
-            return None
-        return bid
-
-    candidates: list[str] = []
-    for key in ("accent", "secondary", "trim"):
-        cid = _valid_registered_full_id(roles.get(key))
-        if cid is not None and cid != wall_id and cid not in candidates:
-            candidates.append(cid)
-
-    # 1. 壁材を含む 3 者全ペアで混合適性を満たす 2 色ペアを優先採用
-    for i in range(len(candidates)):
-        for j in range(i + 1, len(candidates)):
-            c1, c2 = candidates[i], candidates[j]
-            if validate_layer_group_mixing((wall_id, c1, c2), index).compatible:
-                return (c1, c2)
-
-    # 2. 壁材とのペアで混合適性を満たす単一候補を採用
-    for cid in candidates:
-        if validate_layer_group_mixing((wall_id, cid), index).compatible:
-            return (cid, cid)
-
+    for raw in (roles.get("accent"), roles.get("secondary"), roles.get("trim")):
+        if raw is None:
+            continue
+        state = BlockState.parse(raw)
+        record = index.get(state.id)
+        if record is None or record.shape != "full":
+            continue
+        if wall_record.material == "wood" and (
+            record.material != "wood" or record.sub_material != wall_record.sub_material
+        ):
+            continue
+        if record.material == "wood" and "axis" in record.properties:
+            if not is_six_face_uniform(state.id, index):
+                sibling = find_six_sided_sibling(state.id, index)
+                if sibling is None:
+                    continue
+                state = BlockState.of(sibling)
+            # フレームの東西方向を木目の基準にする。
+            state = state.with_property("axis", "x")
+        if constraints is not None:
+            state = constraints.copper_variant(state, index)
+            if not constraints.allows_candidate(state, index):
+                continue
+        if (
+            state.id != wall.id
+            and not is_block_excluded(state.id, block_index=index)
+            and _is_full_opaque_state(state)
+            and validate_layer_group_mixing((wall.id, state.id), index).compatible
+        ):
+            return state
     return None
 
 
@@ -909,7 +877,7 @@ def _apply_auto_plinth(
     constraints: PlacementConstraints | None = None,
 ) -> int:
     """基壇水切り帯（y = base_y, w = +1）を安全な外周位置に配置する。"""
-    if building.plinth is not None:
+    if building.plinth is not None or "door_step" not in roles:
         return 0
     sid = f"{building.source_id}.decor.plinth"
     foundation_st = resolve_role_block(roles, "foundation", "minecraft:stone_bricks")
@@ -967,11 +935,13 @@ def _apply_auto_ridge_finials(
         return 0
 
     sid = f"{building.source_id}.decor.ridge_finial"
-    post = resolve_role_block(roles, "roof_finial_post", "minecraft:stone_brick_wall")
-    finial_raw = resolve_role_block(
-        roles, "roof_finial", roles.get("roof_ridge_cap", "minecraft:stone_brick_slab")
-    )
-    finial = finial_raw.with_property("type", "bottom") if finial_raw.id.endswith("_slab") else finial_raw
+    roof_material = roles.get("roof_ridge_cap", roles.get("roof_stairs"))
+    post_id = _decor_variant(roof_material, "full", constraints)
+    cap_id = _decor_variant(roof_material, "slab", constraints)
+    if post_id is None or cap_id is None:
+        return 0
+    post = BlockState.of(post_id)
+    finial = BlockState.of(cap_id, type="bottom")
 
     ox, oz = building.origin
     bw, bd = building.size
@@ -1162,7 +1132,7 @@ def _apply_plain_wall_bay_allocations(
         if wall_h < 2:
             continue
         s_roles = _derive_decor_roles(
-            building, story.roles, style=resolved.style, palette_cache=palette_cache
+            building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
         lintel_stair = resolve_role_block(
             s_roles,
@@ -1281,6 +1251,7 @@ def apply_building_decorations(
         building.stories[0].roles,
         style=resolved.style,
         palette_cache=palette_cache,
+        constraints=constraints,
     )
     straight_by_face = _iter_straight_wall_columns(building, outline)
     corners = _iter_corner_columns(outline)
@@ -1309,7 +1280,7 @@ def apply_building_decorations(
         sid = f"{building.source_id}.decor.rafter_tails"
         cornice_sid = f"{building.source_id}.decor.compound_cornice"
         rafter_roles = _derive_decor_roles(
-            building, roof.roles, style=resolved.style, palette_cache=palette_cache
+            building, roof.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
         rafter_stair = resolve_role_block(
             rafter_roles, "roof_backing", "minecraft:spruce_stairs",
@@ -1319,9 +1290,11 @@ def apply_building_decorations(
             rafter_roles, "rafter_slab", "minecraft:spruce_slab", type="top"
         )
         for face in eave_faces:
+            if "roof_backing" not in rafter_roles or "rafter_slab" not in rafter_roles:
+                break
             cols = straight_by_face[face]
             promoted_cols: set[tuple[int, int]] = set()
-            if promote_compound:
+            if promote_compound and "corbel_stairs" in rafter_roles:
                 for span in _split_straight_spans(face, cols):
                     if not span:
                         continue
@@ -1417,9 +1390,11 @@ def apply_building_decorations(
         beam_y = roof.base_y - 1
         sid = f"{building.source_id}.decor.bargeboard"
         barge_roles = _derive_decor_roles(
-            building, roof.roles, style=resolved.style, palette_cache=palette_cache
+            building, roof.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
         for face in gable_faces:
+            if "roof_backing" not in barge_roles:
+                break
             cols = straight_by_face[face]
             for idx, (x, z) in enumerate(cols):
                 if idx % 2 != 0 and resolved.density < 0.80:
@@ -1441,7 +1416,7 @@ def apply_building_decorations(
     # 4. 棟飾り・鬼瓦
     if resolved.enabled("ridgeFinial") and roof is not None:
         finial_roles = _derive_decor_roles(
-            building, roof.roles, style=resolved.style, palette_cache=palette_cache
+            building, roof.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
         added += _apply_auto_ridge_finials(
             volume, building, finial_roles, protected, locked_stairs_out=locked_stairs_out,
@@ -1453,9 +1428,14 @@ def apply_building_decorations(
         first_story = building.stories[0]
         sid = f"{building.source_id}.decor.column_base"
         s_roles = _derive_decor_roles(
-            building, first_story.roles, style=resolved.style, palette_cache=palette_cache
+            building, first_story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
+        base_stair = _decor_variant(s_roles.get("column_base"), "stairs", constraints)
+        if base_stair is not None:
+            s_roles["capital_stairs"] = base_stair
         for x, z, faces in corners:
+            if base_stair is None or "column_base_slab" not in s_roles:
+                break
             if not _is_full_wall_support(volume.get(Vec3(x, first_story.base_y + 1, z))):
                 continue
             for face in faces:
@@ -1479,20 +1459,26 @@ def apply_building_decorations(
         for story in building.stories:
             cap_y = story.base_y + story.height - 1
             s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
+                building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
             )
+            if "capital_stairs" not in s_roles:
+                continue
+            capital_slab = _decor_variant(s_roles["capital_stairs"], "slab", constraints)
             for x, z, faces in corners:
                 if not _is_full_wall_support(volume.get(Vec3(x, cap_y, z))):
                     continue
                 promoted_corner = False
                 if (
                     promote_compound
+                    and capital_slab is not None
                     and story.height >= 4
                     and _is_full_wall_support(volume.get(Vec3(x, cap_y - 1, z)))
                 ):
                     frame = _make_column_frame(faces[0], x, cap_y - 1, z)
+                    curved_sid = f"{building.source_id}.decor.curved_column_capital"
                     part = _make_decor_part(
-                        sid, faces[0], "joint.curved_column_capital", s_roles, size=(1, 2)
+                        curved_sid, faces[0], "joint.curved_column_capital",
+                        {**s_roles, "trim": capital_slab}, size=(1, 2),
                     )
                     probe = _UnitProbeVolume(volume)
                     unit_locked: set[Vec3] = set()
@@ -1511,7 +1497,7 @@ def apply_building_decorations(
                         added += _commit_unit(
                             volume,
                             probe.pending,
-                            sid,
+                            curved_sid,
                             locked_stairs_out=locked_stairs_out,
                             locked_positions=unit_locked & probe.pending.keys(),
                         )
@@ -1535,13 +1521,15 @@ def apply_building_decorations(
     if resolved.enabled("beamCorbel"):
         sid = f"{building.source_id}.decor.beam_corbel"
         step = resolved.corbel_step
-        if resolved.density >= 0.80:
-            step = max(1, step - 1)
         for story in building.stories:
             corbel_y = story.base_y + story.height - 1
             s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
+                building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
             )
+            lower = _decor_variant(s_roles.get("corbel_stairs"), "slab", constraints)
+            if lower is None:
+                continue
+            s_roles.setdefault("corbel_lower", lower)
             for face in CARDINAL_HOSTS:
                 cols = straight_by_face[face]
                 for idx, (x, z) in enumerate(cols):
@@ -1556,113 +1544,6 @@ def apply_building_decorations(
                         protected,
                         sid,
                         lambda pr, p=part, fr=frame: _expand_beam_corbel(pr, p, fr, 0, 0, 0, (1, 1)),
-                        forbidden_xz=concave_xz,
-                        locked_stairs_out=locked_stairs_out,
-                        constraints=constraints,
-                    )
-
-    # 8. 胴差し帯 (中間階梁または 1 階腰壁帯、micro_ops.profile_sweep(path_kind="line") 統合)
-    if resolved.enabled("beltCourse"):
-        sid = f"{building.source_id}.decor.belt_course"
-        belt_profile = (
-            ProfileElement(
-                dv=0,
-                dw=1,
-                block_shape="stairs_top",
-                facing_mode="inward",
-                role="belt_stairs",
-            ),
-        )
-        for s_idx, story in enumerate(building.stories):
-            s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
-            )
-            belt_ys: list[int] = []
-            if s_idx < len(building.stories) - 1:
-                belt_ys.append(story.base_y + story.height)
-            else:
-                # 最上階（単階含む）は腰壁ライン (base_y + 1) へ配置し軒垂木と干渉させない
-                belt_ys.append(story.base_y + 1)
-            for belt_y in belt_ys:
-                for face in CARDINAL_HOSTS:
-                    out_delta = DIRECTIONS[face]
-                    for span in _split_straight_spans(face, straight_by_face[face]):
-                        # 既存占有・クリアランス・入隅を避けた連続無地外壁サブスパンごとに掃引
-                        sub_spans: list[list[tuple[int, int]]] = []
-                        cur_seg: list[tuple[int, int]] = []
-                        for x, z in span:
-                            wall_pos = Vec3(x, belt_y, z)
-                            out_pos = wall_pos + out_delta
-                            if (
-                                _is_full_wall_support(volume.get(wall_pos))
-                                and (out_pos.x, out_pos.z) not in concave_xz
-                                and not _pos_in_clearances(out_pos, protected)
-                                and _is_empty_cell(volume, out_pos)
-                            ):
-                                cur_seg.append((x, z))
-                            else:
-                                if cur_seg:
-                                    sub_spans.append(cur_seg)
-                                    cur_seg = []
-                        if cur_seg:
-                            sub_spans.append(cur_seg)
-
-                        for seg in sub_spans:
-                            x0, z0 = seg[0]
-                            frame = _make_column_frame(face, x0, belt_y, z0)
-                            probe = _UnitProbeVolume(volume)
-                            res = profile_sweep(
-                                probe,  # type: ignore[arg-type]
-                                frame,
-                                belt_profile,
-                                path_kind="line",
-                                u0=0,
-                                v0=0,
-                                w0=0,
-                                width=len(seg),
-                                roles=s_roles,
-                                clearances=protected,
-                                lock_stairs=True,
-                                source_id=sid,
-                            )
-                            if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz, constraints=constraints):
-                                added += _commit_unit(
-                                    volume,
-                                    probe.pending,
-                                    sid,
-                                    locked_stairs_out=locked_stairs_out,
-                                    locked_positions=res.locked_stair_positions,
-                                )
-
-    # 9. 方杖 (軒下・梁直下のベイ位置、既存 joint.knee_brace 再利用)
-    if resolved.enabled("kneeBrace"):
-        sid = f"{building.source_id}.decor.knee_brace"
-        for story in building.stories:
-            if story.height < 3:
-                continue
-            brace_y = story.base_y + story.height - 1
-            s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
-            )
-            for face in CARDINAL_HOSTS:
-                cols = straight_by_face[face]
-                for idx, (x, z) in enumerate(cols):
-                    if idx not in (0, len(cols) - 1) and idx % resolved.bay_spacing != 0:
-                        continue
-                    if not (
-                        _is_full_wall_support(volume.get(Vec3(x, brace_y, z)))
-                        and _is_full_wall_support(volume.get(Vec3(x, brace_y - 1, z)))
-                    ):
-                        continue
-                    frame = _make_column_frame(face, x, brace_y, z)
-                    part = _make_decor_part(sid, face, "joint.knee_brace", s_roles)
-                    added += _try_run_part_expander(
-                        volume,
-                        protected,
-                        sid,
-                        lambda pr, p=part, fr=frame: expand_large_building_part(
-                            pr, p, fr, (1, 1), u0=0, v0=0, w0=0  # type: ignore[arg-type]
-                        ),
                         forbidden_xz=concave_xz,
                         locked_stairs_out=locked_stairs_out,
                         constraints=constraints,
@@ -1690,13 +1571,18 @@ def apply_building_decorations(
         if first_story.height >= 3:
             sid = f"{building.source_id}.decor.wall_lantern"
             s_roles = _derive_decor_roles(
-                building, first_story.roles, style=resolved.style, palette_cache=palette_cache
+                building, first_story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
             )
+            bracket_id = s_roles.get("lantern_bracket")
+            if bracket_id is None or BlockState.parse(bracket_id).id.endswith(("_fence", "_wall", "_bars")):
+                bracket_id = _decor_variant(s_roles.get("beam", s_roles.get("wall")), "full", constraints)
+            if bracket_id is not None:
+                s_roles["lantern_bracket"] = bracket_id
             lantern_v_y = first_story.base_y + min(2, first_story.height - 2)
             bracket_y = lantern_v_y + 1
             for face in CARDINAL_HOSTS:
                 cols = straight_by_face[face]
-                if not cols:
+                if bracket_id is None or not cols:
                     continue
                 if face in plain_faces:
                     # 無地壁面では片側 1 箇所のみ非対称ワンポイント配置（ベイ列と重複させない）
@@ -1728,8 +1614,6 @@ def apply_building_decorations(
                     continue
 
                 pick_indices = sorted({1, max(0, len(cols) - 2)}) if len(cols) >= 3 else [0]
-                if resolved.density >= 0.80 and len(cols) >= 5:
-                    pick_indices = sorted(set(pick_indices) | {len(cols) // 2})
                 for idx in pick_indices:
                     x, z = cols[idx]
                     if not _is_full_wall_support(volume.get(Vec3(x, bracket_y, z))):
@@ -1753,7 +1637,7 @@ def apply_building_decorations(
         first_story = building.stories[0]
         sid = f"{building.source_id}.decor.planter_box"
         s_roles = _derive_decor_roles(
-            building, first_story.roles, style=resolved.style, palette_cache=palette_cache
+            building, first_story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
         )
         soil_y = first_story.base_y + 1
         step = max(3, resolved.bay_spacing)
@@ -1770,18 +1654,22 @@ def apply_building_decorations(
             candidate_starts = (
                 range(len(cols) - 2, -1, -1)
                 if is_plain
-                else range(0, len(cols) - 1, step)
+                else range(1, len(cols) - 1, step)
             )
+            wall_sid = f"{first_story.source_id}.walls.{face}"
             for idx in candidate_starts:
+                if any(i % resolved.bay_spacing == 0 for i in (idx, idx + 1)):
+                    continue
                 x0, z0 = cols[idx]
                 x1, z1 = cols[idx + 1]
                 if is_plain and ((x0, z0) in used_cols or (x1, z1) in used_cols):
                     continue
                 if abs(x1 - x0) + abs(z1 - z0) != 1:
                     continue
-                if not (
-                    _is_full_wall_support(volume.get(Vec3(x0, soil_y, z0)))
-                    and _is_full_wall_support(volume.get(Vec3(x1, soil_y, z1)))
+                if not all(
+                    volume.source_id_at(Vec3(x, soil_y + 1, z)) == wall_sid
+                    and _is_full_wall_support(volume.get(Vec3(x, soil_y, z)))
+                    for x, z in ((x0, z0), (x1, z1))
                 ):
                     continue
                 frame = _make_column_frame(face, x0, soil_y, z0)
@@ -1811,14 +1699,15 @@ def apply_building_decorations(
     if resolved.enabled("wallTrim"):
         sid = f"{building.source_id}.decor.wall_trim"
         for story in building.stories:
-            s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
-            )
             for face in CARDINAL_HOSTS:
                 wall_sid = f"{story.source_id}.walls.{face}"
                 out_delta = DIRECTIONS[face]
                 cols = straight_by_face[face]
+                wall_rows = range(story.base_y + 1, story.base_y + story.height)
+                budget = sum(volume.source_id_at(Vec3(x, y, z)) == wall_sid for x, z in cols for y in wall_rows) // 5
                 for idx, (x, z) in enumerate(cols):
+                    if budget == 0:
+                        break
                     if idx % resolved.bay_spacing != 0:
                         continue
                     if (x, z) in concave_xz:
@@ -1828,7 +1717,7 @@ def apply_building_decorations(
                     cur_ys: list[int] = []
                     col_frame = _make_column_frame(face, x, story.base_y + 1, z)
                     u_delta = col_frame.u_axis
-                    for y in range(story.base_y + 1, story.base_y + story.height):
+                    for y in wall_rows:
                         wall_pos = Vec3(x, y, z)
                         out_pos = wall_pos + out_delta
                         back_pos = wall_pos - out_delta
@@ -1855,6 +1744,8 @@ def apply_building_decorations(
                     for ys in v_segments:
                         y0 = ys[0]
                         seg_h = len(ys)
+                        if seg_h > budget:
+                            continue
                         # 上下端隣接も 6 面 256px フル不透過であることを確認し、真裏 1 列裏打ちで完全気密を保証
                         if not (
                             _is_full_opaque_cell(volume, Vec3(x, y0 - 1, z))
@@ -1864,8 +1755,10 @@ def apply_building_decorations(
                         wall_st = volume.get(Vec3(x, y0, z))
                         if wall_st is None:
                             continue
-                        backing_st = resolve_role_block(s_roles, "backing", wall_st.id)
-                        backing_id = backing_st.id if _is_full_opaque_state(backing_st) else wall_st.id
+                        groove_id = _decor_variant(wall_st.id, "stairs", constraints)
+                        if groove_id is None:
+                            continue
+                        backing_id = find_six_sided_sibling(wall_st.id) or wall_st.id
                         frame = _make_column_frame(face, x, y0, z)
                         probe = _UnitProbeVolume(volume)
                         res = relief_recess(
@@ -1877,8 +1770,9 @@ def apply_building_decorations(
                             width=1,
                             height=seg_h,
                             mode="shadow_groove",
-                            groove_style="auto",
-                            groove_axis="vertical",
+                            groove_style="stairs",
+                            groove_axis="horizontal",
+                            groove_block=groove_id,
                             block=wall_st.id,
                             backing_block=backing_id,
                             auto_backing=True,
@@ -1956,6 +1850,7 @@ def apply_building_decorations(
                             forbidden_xz=concave_xz,
                             constraints=constraints,
                         ):
+                            budget -= seg_h
                             added += _commit_unit(
                                 volume,
                                 minimal_pending,
@@ -1964,77 +1859,197 @@ def apply_building_decorations(
                                 locked_positions=res.locked_stair_positions & minimal_pending.keys(),
                             )
 
-    # 13. 最大密度時の開口・縁取り非干渉無地帯幾何帯 (d >= thresholds["denseBand"], surface_pattern 統合)
+    # 胴差しは階の境目に一段だけ置く。平屋では基壇、腰壁、軒下と高さを分ける。
+    if resolved.enabled("beltCourse"):
+        sid = f"{building.source_id}.decor.belt_course"
+        belt_profile = (
+            ProfileElement(
+                dv=0,
+                dw=1,
+                block_shape="stairs_top",
+                facing_mode="inward",
+                role="belt_stairs",
+            ),
+        )
+        belt_stories = building.stories[1:] if len(building.stories) > 1 else building.stories
+        for story in belt_stories:
+            s_roles = _derive_decor_roles(
+                building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
+            )
+            if "belt_stairs" not in s_roles:
+                continue
+            belt_y = story.base_y if len(building.stories) > 1 else story.base_y + 3
+            if len(building.stories) == 1 and story.height < 5:
+                continue
+            for face in CARDINAL_HOSTS:
+                out_delta = DIRECTIONS[face]
+                for span in _split_straight_spans(face, straight_by_face[face]):
+                    # 既存占有・クリアランス・入隅を避けた連続無地外壁サブスパンごとに掃引
+                    sub_spans: list[list[tuple[int, int]]] = []
+                    cur_seg: list[tuple[int, int]] = []
+                    for x, z in span:
+                        wall_pos = Vec3(x, belt_y, z)
+                        out_pos = wall_pos + out_delta
+                        if (
+                            _is_full_wall_support(volume.get(wall_pos))
+                            and (out_pos.x, out_pos.z) not in concave_xz
+                            and not _pos_in_clearances(out_pos, protected)
+                            and _is_empty_cell(volume, out_pos)
+                        ):
+                            cur_seg.append((x, z))
+                        else:
+                            if cur_seg:
+                                sub_spans.append(cur_seg)
+                                cur_seg = []
+                    if cur_seg:
+                        sub_spans.append(cur_seg)
+
+                    for seg in sub_spans:
+                        x0, z0 = seg[0]
+                        frame = _make_column_frame(face, x0, belt_y, z0)
+                        probe = _UnitProbeVolume(volume)
+                        res = profile_sweep(
+                            probe,  # type: ignore[arg-type]
+                            frame,
+                            belt_profile,
+                            path_kind="line",
+                            u0=0,
+                            v0=0,
+                            w0=0,
+                            width=len(seg),
+                            roles=s_roles,
+                            clearances=protected,
+                            lock_stairs=True,
+                            source_id=sid,
+                        )
+                        if _can_commit_unit(volume, probe.pending, protected, forbidden_xz=concave_xz, constraints=constraints):
+                            added += _commit_unit(
+                                volume,
+                                probe.pending,
+                                sid,
+                                locked_stairs_out=locked_stairs_out,
+                                locked_positions=res.locked_stair_positions,
+                            )
+
+    # 9. 方杖 (軒下・梁直下のベイ位置、既存 joint.knee_brace 再利用)
+    if resolved.enabled("kneeBrace"):
+        sid = f"{building.source_id}.decor.knee_brace"
+        for story in building.stories:
+            if story.height < 3:
+                continue
+            brace_y = story.base_y + story.height - 1
+            s_roles = _derive_decor_roles(
+                building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
+            )
+            for face in CARDINAL_HOSTS:
+                cols = straight_by_face[face]
+                for idx, (x, z) in enumerate(cols):
+                    if idx not in (0, len(cols) - 1) and idx % resolved.bay_spacing != 0:
+                        continue
+                    if not (
+                        _is_full_wall_support(volume.get(Vec3(x, brace_y, z)))
+                        and _is_full_wall_support(volume.get(Vec3(x, brace_y - 1, z)))
+                    ):
+                        continue
+                    frame = _make_column_frame(face, x, brace_y, z)
+                    brace = s_roles.get("brace_stairs")
+                    post = _decor_variant(brace, "full", constraints)
+                    slab = _decor_variant(brace, "slab", constraints)
+                    if post is None or slab is None:
+                        continue
+                    brace_roles = {**s_roles, "knee_brace_post": post, "rafter_slab": slab}
+                    part = _make_decor_part(sid, face, "joint.knee_brace", brace_roles)
+                    added += _try_run_part_expander(
+                        volume,
+                        protected,
+                        sid,
+                        lambda pr, p=part, fr=frame: expand_large_building_part(
+                            pr, p, fr, (1, 1), u0=0, v0=0, w0=0  # type: ignore[arg-type]
+                        ),
+                        forbidden_xz=concave_xz,
+                        locked_stairs_out=locked_stairs_out,
+                        constraints=constraints,
+                    )
+
+    # 壁面の空いた区間を中央揃えの一段の幕板に使う。
     if resolved.enabled("denseBand"):
         sid = f"{building.source_id}.decor.dense_band"
         for story in building.stories:
-            wall_height = story.height - 1
-            if wall_height < 1:
+            if story.height < 4:
                 continue
             s_roles = _derive_decor_roles(
-                building, story.roles, style=resolved.style, palette_cache=palette_cache
+                building, story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
             )
-            wall_role_block = resolve_role_block(s_roles, "wall", "minecraft:stone_bricks").id
-            pattern_pair = _select_safe_surface_pattern_blocks(wall_role_block, s_roles)
-            if pattern_pair is None:
+            wall = resolve_role_block(s_roles, "wall", "minecraft:stone_bricks")
+            band = _select_frieze_material(wall, s_roles, constraints)
+            if band is None:
                 continue
-            pattern_roles = dict(s_roles)
-            pattern_roles["_pattern_primary"] = pattern_pair[0]
-            pattern_roles["_pattern_secondary"] = pattern_pair[1]
-            pattern_name = "inlay" if (resolved.density >= 0.96 and wall_height >= 3) else "band"
+            band_roles = {"band": str(band)}
 
             for face in CARDINAL_HOSTS:
                 wall_sid = f"{story.source_id}.walls.{face}"
                 out_delta = DIRECTIONS[face]
-                for span in _split_straight_spans(face, straight_by_face[face]):
-                    x0, z0 = span[0]
-                    frame = _make_column_frame(face, x0, story.base_y + 1, z0)
+                y_range = range(story.base_y + 1, story.base_y + story.height)
+                cols = straight_by_face[face]
+                visible_wall_cells = sum(
+                    volume.source_id_at(Vec3(x, y, z)) == wall_sid
+                    for x, z in cols for y in y_range
+                )
+                budget = visible_wall_cells // 5
+                # 軒下を残し、腰壁までの平らな壁面から帯を選ぶ。
+                band_rows = range(story.base_y + 1, story.base_y + story.height - 1)
+                runs_by_row = {}
+                for y in band_rows:
+                    supported_cols = []
+                    for x, z in cols:
+                        pos = Vec3(x, y, z)
+                        if (
+                            volume.source_id_at(pos) == wall_sid
+                            and (state := volume.get(pos)) is not None
+                            and state.id == wall.id
+                            and _is_full_opaque_cell(volume, pos)
+                            and _is_empty_cell(volume, pos + out_delta)
+                            and (x, z) not in concave_xz
+                            and not _pos_in_clearances(pos, protected)
+                            and not volume.attributes(pos).reserved
+                        ):
+                            supported_cols.append((x, z))
+                    runs_by_row[y] = [
+                        run for run in _split_straight_spans(face, supported_cols) if len(run) >= 3
+                    ]
+                y = max(runs_by_row, key=lambda row: sum(map(len, runs_by_row[row])))
+                for run in runs_by_row[y]:
+                    if budget < 3:
+                        break
+                    width = min(len(run), budget)
+                    x, z = run[(len(run) - width) // 2]
+                    frame = _make_column_frame(face, x, y, z)
                     probe = _UnitProbeVolume(volume)
-                    res = surface_pattern(
+                    surface_pattern(
                         probe,  # type: ignore[arg-type]
                         frame,
                         u0=0,
                         v0=0,
                         w0=0,
-                        width=len(span),
-                        height=wall_height,
-                        pattern=pattern_name,
-                        period_u=2,
-                        period_v=2,
-                        roles=pattern_roles,
-                        primary_role="_pattern_primary",
-                        secondary_role="_pattern_secondary",
-                        relief_w=0,
+                        width=width,
+                        height=1,
+                        pattern="band",
+                        roles=band_roles,
+                        primary_role="band",
+                        secondary_role="band",
                         clearances=protected,
                         source_id=sid,
                     )
-                    # 開口・縁取り非干渉の無地外壁セルのみ抽出して安全に適用
-                    filtered_pending: dict[Vec3, _UnitCell] = {}
-                    for pos, entry in probe.pending.items():
-                        out_pos = pos + out_delta
-                        if (
-                            volume.source_id_at(pos) == wall_sid
-                            and _is_full_opaque_cell(volume, pos)
-                            and _is_empty_cell(volume, out_pos)
-                            and (pos.x, pos.z) not in concave_xz
-                            and not _pos_in_clearances(pos, protected)
-                        ):
-                            filtered_pending[pos] = entry
-                    if filtered_pending and _can_commit_unit(
-                        volume,
-                        filtered_pending,
-                        protected,
-                        allow_overwrite=frozenset(filtered_pending.keys()),
+                    if len(probe.pending) == width and _can_commit_unit(
+                        volume, probe.pending, protected,
+                        allow_overwrite=frozenset(probe.pending),
                         forbidden_xz=concave_xz,
                         constraints=constraints,
                     ):
                         added += _commit_unit(
-                            volume,
-                            filtered_pending,
-                            sid,
-                            locked_stairs_out=locked_stairs_out,
-                            locked_positions=res.locked_stair_positions & filtered_pending.keys(),
+                            volume, probe.pending, sid, locked_stairs_out=locked_stairs_out,
                         )
+                        budget -= width
 
     if locked_stairs_out is not None:
         stale = {
@@ -2207,6 +2222,12 @@ def apply_building_density_shader_and_weather(
                 eff_shader_mix = resolved.shader_mix
 
             if shader_to_apply is not None and eff_shader_mix > 0.0:
+                # 幾何装飾で選んだ材質と木目は、密度連動の自動シェーダから保護する。
+                decor_prefix = f"{building.source_id}.decor."
+                decor_cells = {
+                    pos for pos in b_cells
+                    if (local_vol.source_id_at(pos) or "").startswith(decor_prefix)
+                }
                 if eff_shader_mix >= 0.999:
                     apply_material_shader(
                         local_vol,
@@ -2218,7 +2239,15 @@ def apply_building_density_shader_and_weather(
                     )
                     for pos in b_cells:
                         new_st = local_vol.get(pos)
-                        if new_st is not None and new_st != volume.get(pos):
+                        orig_st = volume.get(pos)
+                        if new_st == orig_st:
+                            continue
+                        if pos in decor_cells:
+                            if orig_st is not None:
+                                local_vol.set(
+                                    pos, orig_st, volume.attributes(pos), source_id=volume.source_id_at(pos),
+                                )
+                        elif new_st is not None:
                             volume.set(
                                 pos,
                                 new_st,
@@ -2241,7 +2270,10 @@ def apply_building_density_shader_and_weather(
                         clearances=clearances,
                         constraints=constraints,
                     )
-                    diff_positions = [pos for pos in b_cells if local_vol.get(pos) != shader_vol.get(pos)]
+                    diff_positions = [
+                        pos for pos in b_cells
+                        if pos not in decor_cells and local_vol.get(pos) != shader_vol.get(pos)
+                    ]
                     if diff_positions:
                         xs = np.array([p.x for p in diff_positions], dtype=np.float32)
                         ys = np.array([p.y for p in diff_positions], dtype=np.float32)
