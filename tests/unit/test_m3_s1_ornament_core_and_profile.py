@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import replace
 
 import pytest
@@ -35,6 +37,20 @@ _PROFILE = ("overhang", "plinth", "cyma", "torus_band")
 _RELIEF = ("recessed", "raised", "coffered", "fluted", "boss_niche")
 _FRAME = LocalFrame("south", Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1), Transform.identity())
 _STONE = BlockState.of("stone_bricks")
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    ("worldforge.verify.decor_metrics", "worldforge.ir.ornament"),
+)
+def test_ornament_modules_importable_in_fresh_subprocess(module_name: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {module_name}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def _wall(spec: OrnamentSpec, state: BlockState = _STONE, *, thickness: int | None = None) -> BlockVolume:
