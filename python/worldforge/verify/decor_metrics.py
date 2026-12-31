@@ -1,0 +1,547 @@
+"""装飾単体の正面形状・支持・素材・多様性を測る独立検証。"""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from itertools import combinations
+from math import ceil, dist, floor
+from statistics import mean, pstdev
+from typing import TYPE_CHECKING, Literal
+
+from worldforge.blockdata.classification import copper_oxidation_stage
+from worldforge.blockdata.geometry import contact_pixels
+from worldforge.blockdata.index import BlockIndex
+from worldforge.contracts.types import OPPOSITE_FACE
+from worldforge.ir.orientation import compute_end_face_discord, is_six_face_uniform
+from worldforge.ir.palette_resolver import oriented_directionality_diff, resolve_visual_profile
+from worldforge.model.block import BlockState
+from worldforge.model.transform import DIRECTIONS
+from worldforge.model.vec import AABB, Vec3
+from worldforge.storage.volume import Volume
+from worldforge.verify.contact import VisualShapeCache, is_air_state
+
+if TYPE_CHECKING:
+    from worldforge.ir.schema import LocalFrame
+
+_CONNECTED_SUFFIXES = ("_wall", "_fence", "_bars", "_pane", "_chain")
+_AXES = (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1))
+_NEIGHBORS_2D = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_NEIGHBORS_8 = tuple(
+    (du, dv) for du in (-1, 0, 1) for dv in (-1, 0, 1) if du or dv
+)
+type _Pixel = tuple[int, int]
+type _ShapeColumn = tuple[int, int, int, int]
+type _Projection = dict[_Pixel, tuple[int, float, Vec3]]
+
+
+@dataclass(frozen=True, slots=True)
+class OrnamentShapeSignature:
+    """変化セルの局所原点を揃えた 1px 列。各列は (u, v, 配置後の占有, 除去された占有)。
+
+    奥行きビットの最上位が正面深度を表す。幅は左・右端の変化セル間の画素数。
+    """
+
+    width_px: int
+    columns: tuple[_ShapeColumn, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OrnamentMaterialSignature:
+    """変化セルの (u, v, w, ブロック ID, 素材ロール)。座標は局所原点からの相対値。"""
+
+    cells: tuple[tuple[int, int, int, str | None, str | None], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OrnamentMetricsReport:
+    """正面形状と配置の実測値、判定理由、および多様性比較用の署名。"""
+
+    depth_change_ratio: float
+    depth_stddev_px: float
+    stepped_shadow_edge_ratio: float
+    coverage_ratio: float
+    solid_pimple_only: bool
+    flat_inlay_contrast_oklab: float | None
+    flat_inlay_regularity_diff: float | None
+    flat_inlay_directionality_diff: float | None
+    isolated_cell_ratio: float
+    mirror_symmetry_error: float
+    groove_orientation_score: float
+    unsupported_cells: tuple[Vec3, ...]
+    auto_double_slab_count: int
+    non_explicit_connected_count: int
+    unbacked_cutout_trapdoor_count: int
+    non_waxed_copper_count: int
+    end_grain_exposed_count: int
+    pinhole_count: int
+    strict_constraint_violations: tuple[str, ...]
+    quality_violations: tuple[str, ...]
+    shape_signature: OrnamentShapeSignature
+    material_signature: OrnamentMaterialSignature
+
+    @property
+    def violations(self) -> tuple[str, ...]:
+        """品質・厳格配置の全判定理由を返す。"""
+        return self.quality_violations + self.strict_constraint_violations
+
+
+@dataclass(frozen=True, slots=True)
+class OrnamentDiversityReport:
+    """多様性統計。per_pair は入力順の (候補番号, 候補番号, 距離)。"""
+
+    unique_shape_count: int
+    mean_pairwise_jaccard: float
+    min_nonzero_jaccard: float | None
+    per_pair: tuple[tuple[int, int, float], ...]
+
+
+def _pos_key(pos: Vec3) -> tuple[int, int, int]:
+    return pos.y, pos.z, pos.x
+
+
+def strict_face_contact_support(
+    volume: Volume,
+    placed_coords: Iterable[Vec3],
+    host_coords: Iterable[Vec3],
+    index: BlockIndex,
+    min_contact_pixels: int = 16,
+) -> tuple[Vec3, ...]:
+    """指定セル間の生の対向面積で支持体への到達を調べ、未到達座標を (y, z, x) 順で返す。
+
+    探索は配置セルと支持セルに限定する。空気セルは経路に使わない。
+    """
+    placed = set(placed_coords)
+    hosts = set(host_coords)
+    cache = VisualShapeCache(index.visual_shape)
+    frontier = deque(pos for pos in hosts & placed if not is_air_state(volume.get(pos)))
+    reached = set(frontier)
+    for pos in placed - reached:
+        state = volume.get(pos)
+        if is_air_state(state):
+            continue
+        for face, offset in DIRECTIONS.items():
+            neighbor = pos + offset
+            if neighbor not in hosts:
+                continue
+            other = volume.get(neighbor)
+            if not is_air_state(other) and contact_pixels(
+                cache.get(state), face, cache.get(other)
+            ) >= min_contact_pixels:
+                reached.add(pos)
+                frontier.append(pos)
+                break
+    while frontier:
+        pos = frontier.popleft()
+        shape = cache.get(volume.get(pos))
+        for face, offset in DIRECTIONS.items():
+            neighbor = pos + offset
+            if neighbor not in placed or neighbor in reached:
+                continue
+            state = volume.get(neighbor)
+            if not is_air_state(state) and contact_pixels(
+                shape, face, cache.get(state)
+            ) >= min_contact_pixels:
+                reached.add(neighbor)
+                frontier.append(neighbor)
+    return tuple(sorted(placed - reached, key=_pos_key))
+
+
+def _project(
+    cells: dict[Vec3, BlockState],
+    local: dict[Vec3, Vec3],
+    axes: tuple[Vec3, Vec3, Vec3],
+    origin: Vec3,
+    shapes: VisualShapeCache,
+) -> _Projection:
+    """視覚ボックスを正面画素列に投影し、占有・実前面深度・最前面セルを保持する。"""
+    axis_order = tuple(next(i for i, sign in enumerate(axis) if sign) for axis in axes)
+    signs = tuple(axis[i] for axis, i in zip(axes, axis_order, strict=True))
+    result: _Projection = {}
+    for pos, state in cells.items():
+        u, v, w = (local[pos] - origin) * 16
+        for box in shapes.get(state).vis_boxes16:
+            lo, hi = box[:3], box[3:]
+            spans = tuple(
+                (lo[i], hi[i]) if sign > 0 else (16 - hi[i], 16 - lo[i])
+                for i, sign in zip(axis_order, signs, strict=True)
+            )
+            (u0, u1), (v0, v1), (w0, w1) = spans
+            start = w + floor(w0 + 1e-6)
+            end = w + ceil(w1 - 1e-6)
+            mask = ((1 << (end - start)) - 1) << start
+            depth = w + w1
+            for px in range(u + floor(u0 + 1e-6), u + ceil(u1 - 1e-6)):
+                for py in range(v + floor(v0 + 1e-6), v + ceil(v1 - 1e-6)):
+                    key = (px, py)
+                    previous = result.get(key)
+                    if previous is None:
+                        result[key] = (mask, depth, pos)
+                    else:
+                        bits, front, owner = previous
+                        result[key] = (bits | mask, depth, pos) if depth > front else (bits | mask, front, owner)
+    return result
+
+
+def _depth(field: _Projection, key: _Pixel) -> float:
+    column = field.get(key)
+    return column[1] if column is not None else 0.0
+
+
+def _shape_columns(before: _Projection, after: _Projection) -> tuple[_ShapeColumn, ...]:
+    columns = []
+    for u, v in sorted(before.keys() | after.keys()):
+        old = before[(u, v)][0] if (u, v) in before else 0
+        new = after[(u, v)][0] if (u, v) in after else 0
+        columns.append((u, v, new, old & ~new))
+    return tuple(columns)
+
+
+def _jaccard(
+    a: dict[_Pixel, tuple[int, int]], b: dict[_Pixel, tuple[int, int]]
+) -> float:
+    different = total = 0
+    for key in a.keys() | b.keys():
+        for left, right in zip(a.get(key, (0, 0)), b.get(key, (0, 0)), strict=True):
+            different += (left ^ right).bit_count()
+            total += (left | right).bit_count()
+    return different / total if total else 0.0
+
+
+def compute_ornament_diversity(
+    candidates: Sequence[OrnamentShapeSignature | OrnamentMetricsReport],
+) -> OrnamentDiversityReport:
+    """全候補ペアの直接・左右鏡映 Jaccard 距離の小さい方を返す。"""
+    signatures = [
+        candidate.shape_signature if isinstance(candidate, OrnamentMetricsReport) else candidate
+        for candidate in candidates
+    ]
+    direct = [{(u, v): (new, cut) for u, v, new, cut in sig.columns} for sig in signatures]
+    mirrored = [
+        {(sig.width_px - 1 - u, v): (new, cut) for u, v, new, cut in sig.columns}
+        for sig in signatures
+    ]
+    duplicates = set()
+    pairs = []
+    for i, j in combinations(range(len(signatures)), 2):
+        distance = min(_jaccard(direct[i], direct[j]), _jaccard(direct[i], mirrored[j]))
+        if distance == 0:
+            duplicates.add(j)
+        pairs.append((i, j, distance))
+    nonzero = [distance for _, _, distance in pairs if distance > 0]
+    return OrnamentDiversityReport(
+        len(signatures) - len(duplicates),
+        mean(distance for _, _, distance in pairs) if pairs else 0.0,
+        min(nonzero, default=None),
+        tuple(pairs),
+    )
+
+
+def _pinhole_count(before: _Projection, after: _Projection) -> int:
+    """基準壁の厚み内で正面から背面まで連結する空隙を背面セル単位で数える。"""
+    air = {}
+    rear = {}
+    frontier = deque()
+    for key, (solid, _, _) in before.items():
+        back_bit = solid & -solid
+        front_bit = 1 << (solid.bit_length() - 1)
+        span = (front_bit << 1) - back_bit
+        remaining = after[key][0] if key in after else 0
+        voids = span & ~remaining
+        if voids:
+            air[key] = voids
+            if voids & back_bit and not remaining & (back_bit - 1):
+                rear[key] = back_bit
+            if voids & front_bit and remaining < front_bit:
+                frontier.append((key, front_bit))
+
+    leaks = set()
+    while frontier:
+        key, mask = frontier.popleft()
+        available = air.get(key, 0)
+        reached = mask & available
+        if not reached:
+            continue
+        while True:
+            expanded = reached | ((reached << 1 | reached >> 1) & available)
+            if expanded == reached:
+                break
+            reached = expanded
+        air[key] ^= reached
+        u, v = key
+        if reached & rear.get(key, 0):
+            leaks.add((u // 16, v // 16))
+        for du, dv in _NEIGHBORS_2D:
+            adjacent = (u + du, v + dv)
+            if reached & air.get(adjacent, 0):
+                frontier.append((adjacent, reached))
+    return len(leaks)
+
+
+def _face_covered(
+    volume: Volume, pos: Vec3, face: str, index: BlockIndex, shapes: VisualShapeCache
+) -> bool:
+    state = volume.get(pos + DIRECTIONS[face])
+    if is_air_state(state):
+        return False
+    record = index.get(state.id)
+    return (
+        record is not None and not record.translucent and not record.has_cutout
+        and shapes.get(state).face_pixel_count(OPPOSITE_FACE[face]) == 256
+    )
+
+
+def _strict_counts(
+    volume: Volume,
+    baseline: Volume,
+    placed: dict[Vec3, BlockState],
+    changed: set[Vec3],
+    explicit: set[Vec3],
+    index: BlockIndex,
+    shapes: VisualShapeCache,
+) -> tuple[int, int, int, int, int]:
+    double = connected = unbacked = copper = end_grain = 0
+    for pos, state in placed.items():
+        name = state.id.partition(":")[2]
+        if pos not in explicit:
+            double += name.endswith("_slab") and state.get("type") == "double"
+            connected += name.endswith(_CONNECTED_SUFFIXES) or name == "chain"
+        oxidation = copper_oxidation_stage(state.id)
+        copper += oxidation is not None and not oxidation[1]
+        record = index.get(state.id)
+        if record is not None and record.shape == "trapdoor" and record.has_cutout:
+            if state.get("open") == "true":
+                face = OPPOSITE_FACE[state.get("facing") or "north"]
+            else:
+                face = "up" if state.get("half") == "top" else "down"
+            unbacked += not _face_covered(volume, pos, face, index, shapes)
+
+    # 彫り込みで周囲の既存材の木口が新たに見える場合も数える。
+    affected = changed | {pos + delta for pos in changed for delta in DIRECTIONS.values()}
+    for pos in affected:
+        state = volume.get(pos)
+        if is_air_state(state):
+            continue
+        record = index.get(state.id)
+        if record is None or not ("axis" in record.properties or "axis" in record.default_properties):
+            continue
+        if is_six_face_uniform(state.id, index):
+            continue
+        axis = state.get("axis") or record.default_properties.get("axis") or "y"
+        faces = ("west", "east") if axis == "x" else ("north", "south") if axis == "z" else ("down", "up")
+        if any(
+            not _face_covered(volume, pos, face, index, shapes)
+            and (pos in placed or _face_covered(baseline, pos, face, index, shapes))
+            for face in faces
+        ) and compute_end_face_discord(state.id, index) > 0:
+            end_grain += 1
+    return double, connected, unbacked, copper, end_grain
+
+
+def _inlay_contrast(
+    before: _Projection,
+    after: _Projection,
+    baseline: dict[Vec3, BlockState],
+    decorated: dict[Vec3, BlockState],
+    changed: set[Vec3],
+    face: str,
+    index: BlockIndex,
+) -> tuple[float | None, float | None, float | None]:
+    materials = Counter(baseline[owner] for _, _, owner in before.values())
+    foreground = Counter(decorated[owner] for _, _, owner in after.values() if owner in changed)
+    if not materials or not foreground:
+        return None, None, None
+    background = resolve_visual_profile(materials.most_common(1)[0][0], index, face=face)
+    if background is None:
+        return None, None, None
+    totals = [0.0, 0.0, 0.0]
+    color_pixels = texture_pixels = 0
+    for state, pixels in foreground.items():
+        profile = resolve_visual_profile(state, index, face=face)
+        if profile is None:
+            continue
+        if background.target_oklab is not None and profile.target_oklab is not None:
+            totals[0] += pixels * dist(background.target_oklab, profile.target_oklab)
+            color_pixels += pixels
+        totals[1] += pixels * abs(background.pattern_regularity - profile.pattern_regularity)
+        totals[2] += pixels * oriented_directionality_diff(background, profile)
+        texture_pixels += pixels
+    return (
+        totals[0] / color_pixels if color_pixels else None,
+        totals[1] / texture_pixels if texture_pixels else None,
+        totals[2] / texture_pixels if texture_pixels else None,
+    )
+
+
+def evaluate_standalone_ornament(
+    baseline_volume: Volume,
+    decorated_volume: Volume,
+    index: BlockIndex,
+    *,
+    frame: LocalFrame | None = None,
+    region: AABB | None = None,
+    host_coords: Iterable[Vec3] | None = None,
+    explicit_coords: Iterable[Vec3] = (),
+    central_focus: tuple[int, int] | None = None,
+    symmetry: Literal["mirror", "asymmetric"] | None = None,
+    groove_orientation: Literal["vertical", "horizontal"] | None = None,
+    sealed_support: bool = False,
+) -> OrnamentMetricsReport:
+    """基準壁と装飾後を比較する。未指定のフレームは +X/+Y/+Z を (u, v, w) とする。
+
+    region は両端を含む局所セル範囲で、鏡映軸はその幅の中央を通る。w の正方向が外側。
+    範囲未指定時は両入力の非空気セル全体を使う。基準壁のない正面画素も深度変化に含める。
+    host_coords はワールド座標で、未指定時は変更していない基準セルを支持体とする。
+    explicit_coords は明示配置したワールド座標。central_focus は孤立判定から除く局所 (u, v)。
+    sealed_support は基準壁が密閉すべき面の場合に指定する。
+    """
+    axes = _AXES if frame is None else (frame.u_axis, frame.v_axis, frame.w_axis)
+    world_origin = Vec3(0, 0, 0) if frame is None else frame.origin
+    local = {}
+    scoped = []
+    for volume in (baseline_volume, decorated_volume):
+        cells = {}
+        for pos, state in volume:
+            if is_air_state(state):
+                continue
+            delta = pos - world_origin
+            uvw = Vec3(*(sum(a * b for a, b in zip(axis, delta, strict=True)) for axis in axes))
+            if region is None or region.contains(uvw):
+                local[pos] = uvw
+                cells[pos] = state
+        scoped.append(cells)
+    baseline, decorated = scoped
+    bounds = region or AABB.from_points(local.values())
+    origin = bounds.min if bounds is not None else Vec3(0, 0, 0)
+    width_px = 16 * (bounds.max.x - origin.x + 1) if bounds is not None else 0
+    changed = {pos for pos in local if baseline.get(pos) != decorated.get(pos)}
+    placed = {pos: decorated[pos] for pos in changed & decorated.keys()}
+    cut = {pos: baseline[pos] for pos in changed & baseline.keys()}
+
+    shapes = VisualShapeCache(index.visual_shape)
+    before = _project(baseline, local, axes, origin, shapes)
+    after = _project(decorated, local, axes, origin, shapes)
+    changed_before = _project(cut, local, axes, origin, shapes)
+    changed_after = _project(placed, local, axes, origin, shapes)
+    effective = before.keys() | after.keys()
+    depth_changes = {key for key in effective if abs(_depth(before, key) - _depth(after, key)) > 1e-6}
+    shadow_edges = edges = 0
+    gradients = [0.0, 0.0]
+    for u, v in effective:
+        for axis, adjacent in enumerate(((u + 1, v), (u, v + 1))):
+            if adjacent not in effective:
+                continue
+            difference = abs(_depth(after, (u, v)) - _depth(after, adjacent))
+            gradients[axis] += difference
+            edges += 1
+            shadow_edges += 4 <= difference <= 12
+    gradient_total = sum(gradients)
+    groove_score = gradients[0] / gradient_total if gradient_total else 0.5
+
+    changes_2d = {(local[pos].x, local[pos].y) for pos in changed}
+    wall_2d = {(u // 16 + origin.x, v // 16 + origin.y) for u, v in before}
+    coverage = len(changes_2d & wall_2d) / len(wall_2d) if wall_2d else 0.0
+    tested = changes_2d - {central_focus}
+    isolated = sum(
+        all((u + du, v + dv) not in changes_2d for du, dv in _NEIGHBORS_8)
+        for u, v in tested
+    )
+    isolated_ratio = isolated / len(tested) if tested else 0.0
+
+    protrusions = {
+        after[key][2] for key in depth_changes & after.keys()
+        if after[key][1] > _depth(before, key) and after[key][2] in placed
+    }
+    added = placed.keys() - baseline.keys()
+    pimple = bool(protrusions) and all(
+        all((pos + offset) not in protrusions and (pos + offset) not in added
+            for offset in DIRECTIONS.values())
+        and (0, 0, 0, 16, 16, 16) in shapes.get(placed[pos]).vis_boxes16
+        for pos in protrusions
+    )
+    columns = _shape_columns(changed_before, changed_after)
+    mirror_error = _jaccard(
+        {(u, v): (new, removed) for u, v, new, removed in columns},
+        {(width_px - 1 - u, v): (new, removed) for u, v, new, removed in columns},
+    )
+    change_bounds = AABB.from_points(local[pos] for pos in changed)
+    if change_bounds is not None:
+        du, dv, dw = (change_bounds.min - origin) * 16
+        sig_width = (change_bounds.max.x - change_bounds.min.x + 1) * 16
+        signature = OrnamentShapeSignature(sig_width, tuple(
+            (u - du, v - dv, new >> dw, removed >> dw) for u, v, new, removed in columns
+        ))
+        material = OrnamentMaterialSignature(tuple(
+            (*tuple(local[pos] - change_bounds.min),
+             placed[pos].id if pos in placed else None,
+             decorated_volume.attributes(pos).role if pos in placed else None)
+            for pos in sorted(changed, key=lambda point: tuple(local[point]))
+        ))
+    else:
+        signature = OrnamentShapeSignature(0, ())
+        material = OrnamentMaterialSignature(())
+
+    contrast = regularity = directionality = None
+    if changed and not depth_changes:
+        face = next(face for face, delta in DIRECTIONS.items() if delta == axes[2])
+        contrast, regularity, directionality = _inlay_contrast(
+            before, after, baseline, decorated, changed, face, index
+        )
+    if host_coords is None:
+        neighbors = {pos + offset for pos in placed for offset in DIRECTIONS.values()}
+        host_coords = {
+            pos for pos in neighbors - changed
+            if not is_air_state(baseline_volume.get(pos))
+            and baseline_volume.get(pos) == decorated_volume.get(pos)
+        }
+    unsupported = strict_face_contact_support(decorated_volume, placed, host_coords, index)
+    double, connected, unbacked, copper, grain = _strict_counts(
+        decorated_volume, baseline_volume, placed, changed, set(explicit_coords), index, shapes
+    )
+    pinholes = _pinhole_count(before, after) if sealed_support else 0
+    strict = tuple(code for code, count in (
+        ("unsupported_cells", len(unsupported)),
+        ("auto_double_slab", double),
+        ("non_explicit_connected", connected),
+        ("unbacked_cutout_trapdoor", unbacked),
+        ("non_waxed_copper", copper),
+        ("end_grain_exposed", grain),
+        ("pinhole", pinholes),
+    ) if count)
+    quality = tuple(code for code, invalid in (
+        ("unchanged", not changed),
+        ("coverage_out_of_range", not 0.12 <= coverage <= 0.88),
+        ("solid_pimple_only", pimple),
+        ("isolated_cells", isolated_ratio > 0.25),
+        ("insufficient_inlay_contrast", bool(changed) and not depth_changes
+         and (contrast or 0) < 0.04 and max(regularity or 0, directionality or 0) < 0.15),
+        ("mirror_symmetry", symmetry == "mirror" and mirror_error > 0),
+        ("insufficient_asymmetry", symmetry == "asymmetric" and mirror_error < 0.15),
+        ("groove_orientation", (groove_orientation == "vertical" and groove_score <= 0.5)
+         or (groove_orientation == "horizontal" and groove_score >= 0.5)),
+    ) if invalid)
+    return OrnamentMetricsReport(
+        depth_change_ratio=len(depth_changes) / len(effective) if effective else 0.0,
+        depth_stddev_px=pstdev(_depth(after, key) for key in effective) if effective else 0.0,
+        stepped_shadow_edge_ratio=shadow_edges / edges if edges else 0.0,
+        coverage_ratio=coverage,
+        solid_pimple_only=pimple,
+        flat_inlay_contrast_oklab=contrast,
+        flat_inlay_regularity_diff=regularity,
+        flat_inlay_directionality_diff=directionality,
+        isolated_cell_ratio=isolated_ratio,
+        mirror_symmetry_error=mirror_error,
+        groove_orientation_score=groove_score,
+        unsupported_cells=unsupported,
+        auto_double_slab_count=double,
+        non_explicit_connected_count=connected,
+        unbacked_cutout_trapdoor_count=unbacked,
+        non_waxed_copper_count=copper,
+        end_grain_exposed_count=grain,
+        pinhole_count=pinholes,
+        strict_constraint_violations=strict,
+        quality_violations=quality,
+        shape_signature=signature,
+        material_signature=material,
+    )
