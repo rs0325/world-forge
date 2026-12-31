@@ -15,6 +15,7 @@ from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.compiler import _building_outline, compile_authoring_ir
 from worldforge.ir.decoration import (
     MaterialPaletteResolver,
+    _apply_auto_plinth,
     _derive_decor_roles,
     _make_column_frame,
     _select_frieze_material,
@@ -30,7 +31,7 @@ from worldforge.ir.schema import AUTHORING_IR_VERSION, NormalizedBuilding
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.storage.volume import BlockVolume, CellAttributes
 from worldforge.verify.contact import is_air_state
 from worldforge.verify.engine import VerificationEngine, _default_visual_shape_resolver
 from worldforge.verify.texturing import evaluate_texturing_quality
@@ -235,6 +236,7 @@ def test_belt_course_wall_trim_and_dense_band_apply_without_duplication_or_ir_mu
     trim_backings = [p for p in trim_cells if _is_full_opaque(vol.get(p))]
     assert len(trim_stairs) > 0
     assert len(trim_backings) == len(trim_stairs)
+    assert all(vol.attributes(pos).role == "trim" for pos in trim_stairs)
 
     # 書込み履歴を直接記録し、belt_course / wall_trim / dense_band 間で二重上書きが 0 件であることを検証
     base = compile_authoring_ir(
@@ -284,6 +286,67 @@ def test_belt_course_wall_trim_and_dense_band_apply_without_duplication_or_ir_mu
     errors = [v for v in report.violations if v.severity == "error"]
     assert errors == []
     assert not any(v.code == "ENVELOPE_GAP" for v in report.violations)
+
+
+@pytest.mark.parametrize("slab_type,reserved,placed", [
+    ("bottom", False, True),
+    ("top", False, False),
+    ("bottom", True, False),
+])
+def test_auto_plinth_corner_requires_real_contact_and_an_unreserved_cell(slab_type, reserved, placed) -> None:
+    building = compile_authoring_ir(
+        _sample_cottage_ir(density=None), target_stage="envelope_roof",
+    ).normalized_ir.buildings[0]
+    base = Vec3(0, building.base_y, 0)
+    corner = base + DIRECTIONS["north"] + DIRECTIONS["west"]
+    volume = BlockVolume()
+    volume.set(base, BlockState.of("minecraft:stone_bricks"))
+    neighbor = BlockState.of("minecraft:stone_brick_slab").with_property("type", slab_type)
+    for face in ("north", "west"):
+        volume.set(base + DIRECTIONS[face], neighbor)
+    if reserved:
+        volume.set(corner, BlockState.of("minecraft:air"), CellAttributes(reserved=True))
+
+    added = _apply_auto_plinth(
+        volume, building, {(base.x, base.z): ("north", "west")},
+        {"door_step": "minecraft:stone_brick_slab"}, (),
+    )
+
+    assert added == int(placed)
+    assert (not is_air_state(volume.get(corner))) == placed
+    assert bool(volume.attributes(corner).reserved) == reserved
+
+
+@pytest.mark.parametrize("style", ["medieval_cottage", "stone_keep", "japanese_hall"])
+@pytest.mark.parametrize("height", [4, 5])
+def test_ordinary_building_keeps_simple_corner_capitals(style, height) -> None:
+    ir = _sample_cottage_ir(style=style, include_door=False)
+    ir["buildings"][0]["stories"][0]["height"] = height
+    volume = compile_authoring_ir(ir).volume
+    sources = {volume.source_id_at(pos) for pos in volume.positions()}
+
+    assert "b1.decor.column_capital" in sources
+    assert "b1.decor.curved_column_capital" not in sources
+    if height == 4:
+        assert "b1.decor.belt_course" not in sources
+
+
+def test_large_story_can_promote_corner_capitals() -> None:
+    ir = _sample_cottage_ir(size=[15, 13], include_door=False)
+    ir["buildings"][0]["stories"][0]["height"] = 6
+    volume = compile_authoring_ir(ir).volume
+    assert any(volume.source_id_at(pos) == "b1.decor.curved_column_capital" for pos in volume.positions())
+
+
+def test_belt_course_on_low_stories_marks_only_the_story_boundary() -> None:
+    ir = _sample_cottage_ir(include_door=False)
+    stories = ir["buildings"][0]["stories"]
+    stories[0]["height"] = 4
+    stories.append({"id": "s2", "height": 4, "parts": []})
+    result = compile_authoring_ir(ir)
+    volume = result.volume
+    belt_y = {pos.y for pos in volume.positions() if volume.source_id_at(pos) == "b1.decor.belt_course"}
+    assert belt_y == {result.normalized_ir.buildings[0].stories[1].base_y}
 
 
 def test_wall_trim_shadow_groove_preserves_full_opaque_airtight_envelope() -> None:

@@ -35,6 +35,7 @@ from worldforge.verify.contact import is_air_state
 _FACES = ("east", "south", "west", "north")
 _XZ = ((1, 0), (0, 1), (-1, 0), (0, -1))
 _VERTICES = ((1, 0), (1, 1), (0, 1), (0, 0))
+_CONTACT_FACES = {delta: face for face, delta in DIRECTIONS.items()}
 _AIR = BlockState.of("minecraft:air")
 _ACCENT = "minecraft:chiseled_stone_bricks"
 _BAND_DEFAULTS = (_ACCENT, "minecraft:spruce_planks", "minecraft:oak_wood")
@@ -179,10 +180,13 @@ def _compatible(old: str, new: str, index: BlockIndex) -> bool:
 
 def _band_state(
     old: BlockState, candidates: Sequence[BlockState], index: BlockIndex, constraints: PlacementConstraints,
+    *, require_mixing: bool = True,
 ) -> BlockState | None:
     for candidate in candidates:
         state = constraints.copper_variant(candidate, index)
-        if state.id == old.id or not _is_full_opaque(state, index) or not _compatible(old.id, state.id, index):
+        if state.id == old.id or not _is_full_opaque(state, index):
+            continue
+        if require_mixing and not _compatible(old.id, state.id, index):
             continue
         record = index.get(state.id)
         if old.get("axis") is not None and "axis" in record.default_properties:
@@ -229,6 +233,12 @@ def spiral_wrap(
     if bottom >= top:
         raise WorldForgeError(f"{source_id} の有効高さは2セル以上が必要です")
 
+    if outline is None:
+        # 呼び出し元が開口前の外殻を保持していれば、その座標で輪郭を復元する。
+        for pos in shell:
+            if y_min <= pos.y <= y_max:
+                cells[pos.y].add((pos.x, pos.z))
+
     points: set[Vec3] = set()
     boxes: dict[int, list[AABB]] = defaultdict(list)
     columns = set().union(*cells.values()) if outline is None and clearances else set()
@@ -237,12 +247,15 @@ def spiral_wrap(
         if bounds.min == bounds.max:
             p = bounds.min
             points.add(p)
-            if y_min <= p.y <= y_max and (clearance.owner_id in target_sources or (p.x, p.z) in columns):
+            if (
+                outline is None and y_min <= p.y <= y_max and clearance.kind in {"opening", "arch_opening"}
+                and (clearance.owner_id in target_sources or (p.x, p.z) in columns)
+            ):
                 cells[p.y].add((p.x, p.z))
         else:
             for y in range(max(y_min - 1, bounds.min.y), min(y_max + 1, bounds.max.y) + 1):
                 boxes[y].append(bounds)
-                if columns and y_min <= y <= y_max:
+                if columns and y_min <= y <= y_max and clearance.kind in {"opening", "arch_opening"}:
                     cells[y].update(
                         (x, z) for x, z in columns
                         if bounds.min.x <= x <= bounds.max.x and bounds.min.z <= z <= bounds.max.z
@@ -270,6 +283,18 @@ def spiral_wrap(
         refs = _missing_section_refs(cells, footprints)
         loops_by_y.update({y: loops_by_y[ref] for y, ref in refs.items()})
         footprints.update({y: footprints[ref] for y, ref in refs.items()})
+        for y in range(bottom, top + 1):
+            if y in refs:
+                continue
+            for loop in loops_by_y.get(y, ()):
+                # 同じ外周が空間を挟む場合は、内壁と外側のくぼみを区別できない。
+                crossings: dict[tuple[int, int], int] = defaultdict(int)
+                for face in loop:
+                    axis = face.side % 2
+                    key = (axis, face.x if axis else face.z)
+                    crossings[key] += 1
+                    if crossings[key] > 2:
+                        raise WorldForgeError(f"{source_id} の開いた外殻で外周と内壁を区別できません (y={y})")
 
     sign = 1 if direction == "cw" else -1
     start = start_angle_deg % 360
@@ -356,6 +381,7 @@ def spiral_wrap(
     attrs: dict[Vec3, CellAttributes] = {}
     supports: dict[Vec3, set[Vec3]] = defaultdict(set)
     explicit: set[Vec3] = set()
+    connections: list[tuple[Vec3, Vec3]] = []
     candidates = [resolve_role_block(roles, role, _ACCENT) for role in ("accent", "secondary", "trim") if role in roles]
     defaults = [BlockState.parse(block) for block in _BAND_DEFAULTS]
     if style == "flute":
@@ -377,8 +403,12 @@ def spiral_wrap(
     if style == "band":
         for pos in selected:
             old = volume.get(pos)
-            choices = [*candidates, *defaults]
-            if not _is_full_opaque(old, index) or (state := _band_state(old, choices, index, constraints)) is None:
+            if not _is_full_opaque(old, index):
+                raise WorldForgeError(f"{source_id} の帯にはフル不透過外壁が必要です")
+            state = _band_state(old, candidates, index, constraints, require_mixing=False)
+            if state is None:
+                state = _band_state(old, defaults, index, constraints)
+            if state is None:
                 raise WorldForgeError(f"{source_id} の帯には {old} と調和する別のフル不透過材が必要です")
             states[pos] = state
             attrs[pos] = volume.attributes(pos)
@@ -392,7 +422,7 @@ def spiral_wrap(
             for entry in profile:
                 shape = entry.get("block_shape", "full")
                 elements.append(ProfileElement(**{**entry, "block_shape": BlockState.parse(shape) if ":" in shape else shape}))
-        _plan_ribs(
+        connections = _plan_ribs(
             volume, paths, elements, roles, mirrored, exposed, protected, cells, footprints, bottom, top,
             index, constraints, source_id, states, attrs, supports, explicit,
         )
@@ -406,9 +436,16 @@ def spiral_wrap(
             for face, delta in DIRECTIONS.items() if (wall := pos + delta) in walls
         ):
             raise WorldForgeError(f"{source_id} のリブには16px以上の外殻支持面が必要です: {pos}")
+    for a, b in connections:
+        if not _rib_contact(a, b, states[a], states[b], index):
+            raise WorldForgeError(f"{source_id} のリブを y={a.y} と y={b.y} の間で実面接触させられません")
     for pos, state in states.items():
         volume.set(pos, state, attrs[pos], source_id=source_id)
     return MicroOpResult(source_id, tuple(states))
+
+
+def _rib_contact(a: Vec3, b: Vec3, first: BlockState, second: BlockState, index: BlockIndex) -> bool:
+    return contact_pixels(index.visual_shape(first), _CONTACT_FACES[b - a], index.visual_shape(second)) >= 16
 
 
 def _plan_ribs(
@@ -430,7 +467,7 @@ def _plan_ribs(
     attrs: dict[Vec3, CellAttributes],
     supports: dict[Vec3, set[Vec3]],
     explicit: set[Vec3],
-) -> None:
+) -> list[tuple[Vec3, Vec3]]:
     canonical = [
         _resolve_shaped_block(roles, elem.role, elem.block_shape, facing=_line_canonical_facing(elem.facing_mode))[0]
         for elem in elements
@@ -439,6 +476,7 @@ def _plan_ribs(
     reflect = Transform.mirror("x", 0) if mirrored else Transform.identity()
     owners: dict[Vec3, tuple[int, int]] = {}
     ends: dict[tuple[int, tuple[int, int], int], Vec3] = {}
+    connections: list[tuple[Vec3, Vec3]] = []
 
     for y, group, faces in paths:
         for i, (elem, state) in enumerate(zip(elements, canonical, strict=True)):
@@ -447,7 +485,6 @@ def _plan_ribs(
                 continue
             previous = None
             first = last = None
-            placed = 0
             for face in faces:
                 if not exposed(face, y) or not exposed(face, level):
                     previous = None
@@ -472,9 +509,10 @@ def _plan_ribs(
                     } or elem.role in roles:
                         explicit.add(pos)
                 supports[pos].add(wall)
-                placed += 1
-                first = first or pos
-                last = pos
+                if face == faces[0]:
+                    first = pos
+                if face == faces[-1]:
+                    last = pos
                 if previous is not None and previous.x == face.x and previous.z == face.z:
                     # 凸角の斜め外側には支持面がないので、外殻の角セルを継ぎ目に使う。
                     old = volume.get(wall)
@@ -483,14 +521,18 @@ def _plan_ribs(
                         states[wall] = _band_state(old, (full,), index, constraints) or old
                         attrs[wall] = volume.attributes(wall)
                 previous = face
-            if placed == len(faces):
-                earlier = ends.get((level - 1, group, i))
-                if earlier is not None and (earlier.x, earlier.z) != (first.x, first.z):
-                    _bridge_step(
+            earlier = ends.get((level - 1, group, i))
+            if earlier is not None and first is not None:
+                if (earlier.x, earlier.z) == (first.x, first.z):
+                    connections.append((earlier, first))
+                else:
+                    connections.extend(_bridge_step(
                         earlier, first, group, elem, volume, cells, footprints, protected,
                         states, attrs, supports, owners, roles, index, constraints, source_id,
-                    )
+                    ))
+            if last is not None:
                 ends[level, group, i] = last
+    return connections
 
 
 def _bridge_step(
@@ -510,12 +552,13 @@ def _bridge_step(
     index: BlockIndex,
     constraints: PlacementConstraints,
     source_id: str,
-) -> None:
+) -> list[tuple[Vec3, Vec3]]:
     # 上下の外周を結べる支持付き経路を、両端の間で探す。
     queue = deque([lower])
     parents = {lower: lower}
     backing: dict[Vec3, set[Vec3]] = {}
     interrupted = False
+    state = constraints.copper_variant(resolve_role_block(roles, elem.role, _ACCENT), index)
     while queue and upper not in parents:
         pos = queue.popleft()
         for axis in ("x", "z", "y"):
@@ -528,7 +571,8 @@ def _bridge_step(
                 continue
             if p in parents or owners.get(p, group) != group:
                 continue
-            if p not in states:
+            next_state = states.get(p)
+            if next_state is None:
                 old = volume.get(p)
                 walls = {
                     q for delta in DIRECTIONS.values()
@@ -545,16 +589,24 @@ def _bridge_step(
                 elif not walls or _inside(footprints.get(p.y, {}), p):
                     continue
                 backing[p] = walls
+                next_state = state if is_air_state(old) else old
+            prev_state = states.get(pos) or volume.get(pos)
+            if is_air_state(prev_state):
+                prev_state = state
+            if not _rib_contact(pos, p, prev_state, next_state, index):
+                continue
             parents[p] = pos
             queue.append(p)
 
     if upper not in parents:
         if interrupted:
-            return
+            return []
         raise WorldForgeError(f"{source_id} のリブを y={lower.y} と y={upper.y} の間で支持面に沿って接続できません")
-    pos = parents[upper]
-    state = resolve_role_block(roles, elem.role, _ACCENT)
+    connections = []
+    pos = upper
     while pos != lower:
+        parent = parents[pos]
+        connections.append((parent, pos))
         if pos not in states:
             old = volume.get(pos)
             if is_air_state(old):
@@ -565,4 +617,5 @@ def _bridge_step(
             else:
                 states[pos] = _band_state(old, (state,), index, constraints) or old
                 attrs[pos] = volume.attributes(pos)
-        pos = parents[pos]
+        pos = parent
+    return connections

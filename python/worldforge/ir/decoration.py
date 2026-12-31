@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -453,6 +453,7 @@ def _can_commit_unit(
     protected: Sequence[AABB],
     *,
     allow_overwrite: frozenset[Vec3] = frozenset(),
+    partial_support: frozenset[Vec3] = frozenset(),
     forbidden_xz: frozenset[tuple[int, int]] = frozenset(),
     constraints: PlacementConstraints | None = None,
     index: BlockIndex | None = None,
@@ -492,9 +493,10 @@ def _can_commit_unit(
             in_unit = neighbor is not None
             if neighbor is None:
                 neighbor = volume.get(neighbor_pos)
-                if not _is_full_wall_support(neighbor, index):
+                if neighbor is None or neighbor.id in _AIR_IDS or (
+                    neighbor_pos not in partial_support and not _is_full_wall_support(neighbor, index)
+                ):
                     continue
-            assert neighbor is not None
             if index.get(neighbor.id) is None:
                 continue
             pixels = contact_pixels(shape, face, index.visual_shape(neighbor))
@@ -904,17 +906,12 @@ def _apply_auto_plinth(
             d0 = DIRECTIONS[faces[0]]
             d1 = DIRECTIONS[faces[1]]
             diag_pos = Vec3(x + d0.x + d1.x, building.base_y, z + d0.z + d1.z)
-            adj0 = Vec3(x + d0.x, building.base_y, z + d0.z)
-            adj1 = Vec3(x + d1.x, building.base_y, z + d1.z)
-            if (
-                (diag_pos.x, diag_pos.z) not in forbidden_xz
-                and not _pos_in_clearances(diag_pos, protected)
-                and _is_empty_cell(volume, diag_pos)
-                and (not _is_empty_cell(volume, adj0) or not _is_empty_cell(volume, adj1))
+            pending = {diag_pos: (wt_slab if wt_slab.id.endswith("_slab") else foundation_st, sid)}
+            if _can_commit_unit(
+                volume, pending, protected, partial_support=frozenset((base_pos + d0, base_pos + d1)),
+                forbidden_xz=forbidden_xz, constraints=constraints,
             ):
-                pending = {diag_pos: (wt_slab if wt_slab.id.endswith("_slab") else foundation_st, sid)}
-                if constraints is None or _constrain_unit(volume, pending, constraints):
-                    added += _commit_unit(volume, pending, sid, locked_stairs_out=locked_stairs_out)
+                added += _commit_unit(volume, pending, sid, locked_stairs_out=locked_stairs_out)
     return added
 
 
@@ -1453,7 +1450,7 @@ def apply_building_decorations(
                     constraints=constraints,
                 )
 
-    # 6. 柱頭（高密度帯 d >= 0.65 かつ階高 >= 4 は多段曲線柱頭へ自動昇格、不可時は既存柱頭へフォールバック）
+    # 6. 柱頭（高密度の大きな階では複合曲面柱頭を試す）
     if resolved.enabled("columnCapital"):
         sid = f"{building.source_id}.decor.column_capital"
         for story in building.stories:
@@ -1471,7 +1468,8 @@ def apply_building_decorations(
                 if (
                     promote_compound
                     and capital_slab is not None
-                    and story.height >= 4
+                    and story.height >= 6
+                    and min(building.size) >= 13
                     and _is_full_wall_support(volume.get(Vec3(x, cap_y - 1, z)))
                 ):
                     frame = _make_column_frame(faces[0], x, cap_y - 1, z)
@@ -1794,6 +1792,9 @@ def apply_building_decorations(
                             for pos in (*groove_cells, *backing_cells)
                             if pos in probe.pending
                         }
+                        for pos in groove_cells & minimal_pending.keys():
+                            state, source = minimal_pending[pos][:2]
+                            minimal_pending[pos] = (state, source, replace(probe.attributes(pos), role="trim"))
                         # 階段頭上空間（直下 1..3 マス・近傍）および狭い室内通路（有効幅・2 マス高さ連続性）の侵食を防止
                         blocks_passage = False
                         walk_y = story.base_y + 1
@@ -2205,10 +2206,22 @@ def apply_building_density_shader_and_weather(
 
         # 対象棟のセルのみを格納した局所ボリュームを構築
         local_vol = BlockVolume()
+        decor_prefix = f"{building.source_id}.decor."
+        explicit_decor_sources = {
+            part.source_id
+            for scope in (*building.stories, building.roof)
+            if scope is not None
+            for part in scope.parts
+            if part.part_type.startswith("decor.")
+        }
+        decor_cells: set[Vec3] = set()
         for pos in b_cells:
             st = volume.get(pos)
+            sid = volume.source_id_at(pos)
             if st is not None:
-                local_vol.set(pos, st, volume.attributes(pos), source_id=volume.source_id_at(pos))
+                local_vol.set(pos, st, volume.attributes(pos), source_id=sid)
+            if sid is not None and (sid.startswith(decor_prefix) or sid in explicit_decor_sources):
+                decor_cells.add(pos)
 
         # 1. 空間相関 MaterialShader（palette 由来シェーダ > テーマプリセット、decorationDensity 指定時は空間ブレンド連動）
         if normalized.material_shader is None:
@@ -2223,11 +2236,6 @@ def apply_building_density_shader_and_weather(
 
             if shader_to_apply is not None and eff_shader_mix > 0.0:
                 # 幾何装飾で選んだ材質と木目は、密度連動の自動シェーダから保護する。
-                decor_prefix = f"{building.source_id}.decor."
-                decor_cells = {
-                    pos for pos in b_cells
-                    if (local_vol.source_id_at(pos) or "").startswith(decor_prefix)
-                }
                 if eff_shader_mix >= 0.999:
                     apply_material_shader(
                         local_vol,
@@ -2361,7 +2369,7 @@ def apply_building_density_shader_and_weather(
             # 対象棟の更新セルと新規植物セルだけを全体 volume へ反映
             for pos, st in local_vol:
                 if pos in before_positions:
-                    if st != volume.get(pos):
+                    if pos not in decor_cells and st != volume.get(pos):
                         volume.set(
                             pos,
                             st,

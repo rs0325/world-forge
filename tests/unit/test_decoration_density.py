@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from worldforge.blockdata.index import default_block_index
+from worldforge.ir import decoration
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
 from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.decoration import (
@@ -44,6 +45,7 @@ from worldforge.ir.terrain import (
     generate_basic_terrain,
 )
 from worldforge.ir.vegetation import VegetationSpec
+from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import Vec3
@@ -495,6 +497,51 @@ def test_patch_part_preserves_source_ids_and_min_density_filtering() -> None:
     high_sids = {compiled_80.volume.source_id_at(p) for p, _ in compiled_80.volume}
     assert part_ids_before[1] not in low_sids
     assert part_ids_before[1] in high_sids
+
+
+@pytest.mark.parametrize("effect,other_effect", [
+    ("apply_material_shader", "apply_weather"),
+    ("apply_weather", "apply_material_shader"),
+])
+def test_density_material_effects_protect_nested_explicit_decoration(monkeypatch, effect, other_effect) -> None:
+    ir = {
+        "irVersion": AUTHORING_IR_VERSION,
+        "style": "medieval_cottage",
+        "decorationDensity": 1.0,
+        "buildings": [{
+            "id": "house",
+            "size": [13, 9],
+            "roles": {"wall": "minecraft:stone_bricks"},
+            "stories": [{
+                "id": "main",
+                "height": 6,
+                "parts": [{
+                    "id": "band", "type": "decor.spiral_wrap", "host": "floor",
+                    "roles": {"accent": "minecraft:waxed_cut_copper"},
+                }],
+            }],
+            "roof": {"type": "none"},
+        }],
+    }
+    band_sid = "house.main.band"
+    changed = BlockState.of("minecraft:mossy_stone_bricks")
+    attempted: set[Vec3] = set()
+
+    def replace_materials(volume, *args, **kwargs):
+        for pos, _ in list(volume):
+            sid = volume.source_id_at(pos)
+            if sid == band_sid or sid.startswith("house.main.walls."):
+                volume.set(pos, changed, volume.attributes(pos), source_id=sid)
+                attempted.add(pos)
+
+    monkeypatch.setattr(decoration, effect, replace_materials)
+    monkeypatch.setattr(decoration, other_effect, lambda *args, **kwargs: None)
+    volume = compile_authoring_ir(ir).volume
+    band = {pos for pos, _ in volume if volume.source_id_at(pos) == band_sid}
+
+    assert band and band <= attempted
+    assert {volume.get(pos).id for pos in band} == {"minecraft:waxed_cut_copper"}
+    assert any(volume.get(pos) == changed for pos in attempted - band)
 
 
 def test_multi_building_decoration_density_isolation() -> None:
