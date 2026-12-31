@@ -1536,6 +1536,7 @@ def _expand_tri_depth_window(
     eff_roles.setdefault("trim_stairs", "minecraft:stone_brick_stairs")
     eff_roles["wall"] = wall_block.id
     eff_roles["backing"] = backing_block.id
+    constraints = getattr(volume, "geometry_constraints", None)
 
     # 1. w=-1: 後退彫込み + 6面256px気密裏打ち + 後退ガラス（広幅時マリオン分割）
     relief_res = relief_recess(
@@ -1552,6 +1553,7 @@ def _expand_tri_depth_window(
         backing_block=backing_block,
         stepped=False,
         auto_backing=True,
+        constraints=constraints,
         source_id=sid,
     )
 
@@ -1651,6 +1653,7 @@ def _expand_tri_depth_window(
         v0=0,
         w0=0,
         roles=eff_roles,
+        constraints=constraints,
         source_id=sid,
     )
 
@@ -1683,6 +1686,7 @@ def _expand_tri_depth_window(
         roles=eff_roles,
         clearances=outer_clearances,
         lock_stairs=True,
+        constraints=constraints,
         source_id=sid,
     )
 

@@ -26,9 +26,12 @@ from dataclasses import dataclass
 import pytest
 
 from worldforge.blockdata.geometry import visual_shape_for_state
+from worldforge.blockdata.index import default_block_index
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import FACE_INDEX
 from worldforge.ir.auto_state import AutoStateLinker, filter_locked_stair_positions
+from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.decoration import _UnitProbeVolume, _can_commit_unit, _commit_unit, _is_full_wall_support
 from worldforge.ir.micro_ops import (
     ProfileElement,
     SculptCell,
@@ -40,11 +43,12 @@ from worldforge.ir.micro_ops import (
     surface_pattern,
 )
 from worldforge.ir.normalizer import make_wall_frame
-from worldforge.ir.schema import ClearanceReservation, LocalFrame
+from worldforge.ir.parts import compile_part
+from worldforge.ir.schema import ClearanceReservation, LocalFrame, NormalizedPart
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
-from worldforge.model.vec import Vec3
-from worldforge.storage.volume import BlockVolume
+from worldforge.model.vec import AABB, Vec3
+from worldforge.storage.volume import BlockVolume, CellAttributes
 from worldforge.verify.clearance import ClearanceReservation as VerifyClearance
 from worldforge.verify.contact import is_air_state
 from worldforge.verify.engine import VerificationEngine, _default_visual_shape_resolver
@@ -1183,3 +1187,232 @@ def test_negative_fixtures_detect_all_defects() -> None:
             _assert_full_opaque_backing(
                 vol_ng, frame_ng, u0=0, v0=0, w_back=-1, width=3, height=2
             )
+
+
+_STRICT = PlacementConstraints(
+    survival_obtainable_only=True,
+    survival_constructible_only=True,
+    normal_placement_only=True,
+    survival_state_only=True,
+    respect_physics=True,
+    use_degrading_blocks=False,
+)
+
+
+def test_vertical_groove_preserves_wall_when_only_backing_is_reserved() -> None:
+    volume, frame, seed = _build_sealed_wall_box(5, 4, host="south", mirrored=False)
+    wall = frame.to_world(1, 1, 0)
+    backing = frame.to_world(1, 1, -1)
+    existing = volume.get(wall)
+    reservation = ClearanceReservation("interior", "passage", AABB(backing, backing))
+    result = relief_recess(
+        volume, frame, width=3, height=3, mode="shadow_groove", clearances=(reservation,),
+    )
+    assert backing in result.skipped_clearance_cells
+    assert volume.get(wall) == existing and volume.get(backing) is None
+    assert frame.to_world(0, 1, 0) in result.placed_cells
+    AutoStateLinker().apply(volume)
+    report = _evaluate_decoration(
+        volume, build_id="groove_reserved_backing", check_envelope=True,
+        interior_seed=seed, clearances=(reservation,),
+    )
+    assert report.envelope_gaps == 0
+    assert not report.shell_breach
+
+
+def test_groove_keeps_cell_reserved_by_attributes() -> None:
+    volume, frame, _ = _build_sealed_wall_box(5, 4, host="south", mirrored=False)
+    wall = frame.to_world(1, 1, 0)
+    backing = frame.to_world(1, 1, -1)
+    attrs = CellAttributes(reserved="passage", owner="interior")
+    volume.set(backing, _AIR, attrs)
+    existing = volume.get(wall)
+    result = relief_recess(volume, frame, width=3, height=3, mode="shadow_groove")
+    assert backing in result.skipped_clearance_cells
+    assert volume.attributes(backing) == attrs
+    assert volume.get(backing) == _AIR
+    assert volume.get(wall) == existing
+
+
+def test_unit_rejects_each_disconnected_component_and_preserves_attributes() -> None:
+    index = default_block_index("26.4.1")
+    volume = BlockVolume()
+    stone = BlockState.of("minecraft:stone_bricks")
+    anchor, placed = Vec3(0, 0, 0), Vec3(0, 1, 0)
+    volume.set(anchor, stone)
+    attrs = CellAttributes(role="accent", face="west", axis_auto=True)
+    probe = _UnitProbeVolume(volume)
+    probe.set(placed, stone, attrs)
+    assert _can_commit_unit(volume, probe.pending, (), index=index)
+    floating = Vec3(3, 1, 0), Vec3(4, 1, 0)
+    for pos in floating:
+        probe.set(pos, stone)
+    assert not _can_commit_unit(volume, probe.pending, (), index=index)
+    for pos in floating:
+        del probe.pending[pos]
+    _commit_unit(volume, probe.pending, "accent")
+    assert volume.attributes(placed) == attrs
+
+    # セル座標は隣接していても、上下の半ブロックの小口同士は接触しない。
+    probe = _UnitProbeVolume(volume)
+    probe.set(Vec3(1, 1, 0), BlockState.of("minecraft:stone_brick_slab", type="bottom"))
+    probe.set(Vec3(2, 1, 0), BlockState.of("minecraft:stone_brick_slab", type="top"))
+    assert not _can_commit_unit(volume, probe.pending, (), index=index)
+
+
+def test_wall_lantern_requires_a_grounded_bracket() -> None:
+    index = default_block_index("26.4.1")
+    volume = BlockVolume()
+    wall, bracket, lantern = Vec3(0, 2, 0), Vec3(1, 2, 0), Vec3(1, 1, 0)
+    volume.set(wall, BlockState.of("minecraft:stone_bricks"))
+    probe = _UnitProbeVolume(volume)
+    probe.set(bracket, BlockState.of("minecraft:oak_fence"))
+    probe.set(lantern, BlockState.of("minecraft:lantern", hanging="true"))
+    assert _can_commit_unit(volume, probe.pending, (), index=index)
+    volume.set(wall, _AIR)
+    assert not _can_commit_unit(volume, probe.pending, (), index=index)
+
+
+@pytest.mark.parametrize("name", ["iron_chain", "waxed_copper_chain", "waxed_copper_bars", "waxed_copper_grate"])
+def test_partial_blocks_are_not_full_wall_support(name: str) -> None:
+    index = default_block_index("26.4.1")
+    state = BlockState.of(f"minecraft:{name}")
+    assert index.get(state.id) is not None
+    assert not _is_full_wall_support(state, index)
+    assert _is_full_wall_support(BlockState.of("minecraft:stone_bricks"), index)
+
+
+@pytest.mark.parametrize(
+    ("material", "variant"),
+    [("stone_bricks", "stone_brick"), ("oak_planks", "oak"),
+     ("deepslate_bricks", "deepslate_brick"), ("cut_copper", "waxed_cut_copper")],
+)
+def test_micro_ops_respect_strict_constraints_after_linking(material: str, variant: str) -> None:
+    index = default_block_index("26.4.1")
+    volume, frame, _ = _build_sealed_wall_box(9, 7, host="east", mirrored=True)
+    block = f"minecraft:{material}"
+    roles = dict.fromkeys(("trim", "accent", "secondary"), block)
+    options = dict(constraints=_STRICT, index=index)
+    results = (
+        relief_recess(
+            volume, frame, width=2, height=2, mode="shadow_groove", block=block, **options,
+        ),
+        profile_sweep(
+            volume, frame, (ProfileElement(0, 1, "stairs_frame"),), path_kind="rect_frame",
+            u0=4, v0=2, width=3, height=3, roles=roles, **options,
+        ),
+        stair_sculpt(
+            volume, frame, (SculptCell(0, 0, 0, shape="outer_left"), SculptCell(1, 0, 0, kind="slab")),
+            u0=3, w0=2, roles=roles, **options,
+        ),
+        surface_pattern(
+            volume, frame, width=6, height=2, v0=5, pattern="inlay", inlay_mask=("#+",),
+            roles=roles, align="center", **options,
+        ),
+    )
+    for result in results:
+        assert result.placed_cells
+    states = {pos: volume.get(pos) for result in results for pos in result.placed_cells}
+    AutoStateLinker().apply(volume)
+    for pos, original in states.items():
+        state = volume.get(pos)
+        assert state is not None and state == original
+        neighbors = {
+            face: neighbor for face, delta in DIRECTIONS.items()
+            if (neighbor := volume.get(pos + delta)) is not None
+        }
+        assert _STRICT.allows_candidate(state, index, neighbors=neighbors)
+        assert state.get("type") != "double"
+        assert not state.id.endswith(("_wall", "_fence", "_bars", "_trapdoor"))
+        assert volume.attributes(pos).role is not None
+    assert volume.get(frame.to_world(3, 0, 2)).id == f"minecraft:{variant}_stairs"
+    assert volume.get(frame.to_world(3, 0, 2)).get("shape") == "straight"
+
+
+def test_strict_rejects_forbidden_or_unbacked_candidates_and_accepts_explicit_double() -> None:
+    index = default_block_index("26.4.1")
+    volume, frame, _ = _build_sealed_wall_box(5, 4, host="south", mirrored=False)
+    options = dict(constraints=_STRICT, index=index, roles={"trim": "minecraft:oak_planks"})
+    for cell in (
+        SculptCell(0, 0, 0, kind="trapdoor", open=True),
+        SculptCell(0, 0, 0, kind="block", block="minecraft:sand"),
+        SculptCell(0, 0, 0, kind="block", block="minecraft:command_block"),
+        SculptCell(0, 0, 0, kind="block", block="minecraft:stone[axis=y]"),
+    ):
+        assert not stair_sculpt(volume, frame, (cell,), w0=2, **options).placed_cells
+
+    backed = stair_sculpt(
+        volume, frame, (SculptCell(0, 0, 0, kind="trapdoor", facing="south", open=True),),
+        w0=1, **options,
+    )
+    assert backed.placed_cells == (frame.to_world(0, 0, 1),)
+    result = profile_sweep(
+        volume, frame, (ProfileElement(0, 1, "slab_double"),), u0=1, **options,
+    )
+    assert result.placed_cells == (frame.to_world(1, 0, 1),)
+    assert volume.get(result.placed_cells[0]).get("type") == "double"
+
+
+@pytest.mark.parametrize("host", _CARDINALS)
+def test_tri_depth_window_corners_are_natural_in_strict_placement(host: str) -> None:
+    index = default_block_index("26.4.1")
+    volume, frame, _ = _build_sealed_wall_box(5, 5, host=host, mirrored=False)
+    volume.geometry_constraints = _STRICT
+    part = NormalizedPart(
+        source_id="window", part_type="opening.tri_depth_window", host=host, u=0, v=0, w=0,
+        size=(5, 5), roles={"trim_stairs": "minecraft:cut_copper_stairs"}, props={},
+        structural=False, stage="openings",
+    )
+    locked: set[Vec3] = set()
+    compile_part(volume, part, frame, (5, 5), locked_stairs_out=locked)
+    linker = AutoStateLinker()
+    for u, v in ((0, 0), (0, 4), (4, 0), (4, 4)):
+        inner, outer = frame.to_world(u, v, 0), frame.to_world(u, v, 1)
+        assert _is_full_wall_support(volume.get(inner), index)
+        state = volume.get(outer)
+        assert state is not None and state.id == "minecraft:waxed_cut_copper_stairs"
+        assert state.get("shape") == linker.stair_shape(outer, state, volume.get)
+        assert outer not in locked
+    for pos, state in volume:
+        if volume.source_id_at(pos) == part.source_id and not is_air_state(state):
+            neighbors = {
+                face: neighbor for face, delta in DIRECTIONS.items()
+                if (neighbor := volume.get(pos + delta)) is not None
+            }
+            assert _STRICT.allows_candidate(state, index, neighbors=neighbors)
+            assert state.get("type") != "double"
+            assert not state.id.endswith(("_wall", "_fence", "_bars", "_trapdoor"))
+
+
+def test_pattern_centers_complete_units_and_preserves_wood_orientation() -> None:
+    volume, frame, _ = _build_sealed_wall_box(8, 2, host="south", mirrored=False)
+    preserved = frame.to_world(4, 0, 0)
+    attrs = CellAttributes(role="wall", face="south", axis_auto=True)
+    volume.set(preserved, BlockState.of("minecraft:oak_wood", axis="x"), attrs)
+    opening = frame.to_world(2, 0, 0)
+    options = dict(
+        width=8, height=1, pattern="inlay", inlay_mask=("#+#",),
+        roles={"accent": "minecraft:spruce_wood"},
+    )
+    result = surface_pattern(
+        volume, frame, align="center", clearances=(AABB(opening, opening),), **options,
+    )
+    assert result.placed_cells == tuple(frame.to_world(u, 0, 0) for u in (4, 5, 6))
+    assert result.skipped_clearance_cells == (opening,)
+    assert volume.attributes(preserved) == attrs
+    assert volume.get(preserved) == BlockState.of("minecraft:spruce_wood", axis="x")
+    assert volume.attributes(frame.to_world(5, 0, 0)).role == "secondary"
+    assert volume.attributes(frame.to_world(6, 0, 0)).axis_auto
+    start = surface_pattern(volume, frame, align="start", **options)
+    assert start.placed_cells == tuple(frame.to_world(u, 0, 0) for u in range(6))
+
+
+def test_centered_diamond_includes_all_four_tips() -> None:
+    volume, frame, _ = _build_sealed_wall_box(7, 7, host="south", mirrored=False)
+    result = surface_pattern(
+        volume, frame, width=7, height=7, pattern="diamond_lattice", period_u=4, align="center",
+    )
+    assert len(result.placed_cells) == 9
+    assert {frame.to_world(u, v, 0) for u, v in ((1, 3), (5, 3), (3, 1), (3, 5))} <= set(
+        result.placed_cells
+    )
