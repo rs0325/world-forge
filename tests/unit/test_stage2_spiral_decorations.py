@@ -124,13 +124,16 @@ def test_material_and_style_sweep(base, accent, style):
     assert report.violations == ()
 
 
-def _assert_connected(positions):
+def _assert_connected(volume, positions):
+    index = default_block_index()
     remaining = set(positions)
     pending = [remaining.pop()]
     while pending:
         pos = pending.pop()
-        for delta in DIRECTIONS.values():
-            if (neighbor := pos + delta) in remaining:
+        for face, delta in DIRECTIONS.items():
+            if (neighbor := pos + delta) in remaining and contact_pixels(
+                index.visual_shape(volume.get(pos)), face, index.visual_shape(volume.get(neighbor)),
+            ) >= 16:
                 remaining.remove(neighbor)
                 pending.append(neighbor)
     assert not remaining
@@ -140,7 +143,18 @@ def test_rib_faces_connect_at_every_layer_and_convex_corner():
     volume, shell = _cylinder()
     result = spiral_wrap(volume, shell, style="rib", total_twist_deg=180, start_angle_deg=7)
     assert set(range(12)) == {pos.y for pos in result.placed_cells}
-    _assert_connected(result.placed_cells)
+    _assert_connected(volume, result.placed_cells)
+
+
+def test_bottom_slab_rib_rejects_disconnected_vertical_steps_before_writing():
+    volume, shell = _cylinder(height=12)
+    original = dict(volume)
+    with pytest.raises(WorldForgeError, match="実面接触"):
+        spiral_wrap(
+            volume, shell, style="rib", total_twist_deg=30,
+            profile=[{"dv": 0, "dw": 1, "block_shape": "slab_bottom"}],
+        )
+    assert dict(volume) == original
 
 
 @pytest.mark.parametrize("setback", [1, 2])
@@ -156,7 +170,7 @@ def test_rib_continues_when_the_supporting_wall_steps_inward(setback):
         volume, tuple(volume.positions()), style="rib", start_angle_deg=-15, total_twist_deg=30,
     )
     assert set(range(12)) == {pos.y for pos in result.placed_cells}
-    _assert_connected(result.placed_cells)
+    _assert_connected(volume, result.placed_cells)
 
 
 def test_flute_keeps_existing_backing_of_a_closed_hollow_tower():
@@ -189,6 +203,36 @@ def test_missing_cells_and_reservations_leave_an_opening_in_a_hollow_tower(reser
     assert any(pos.y < 2 or pos.y > 7 for pos in result.placed_cells)
     assert set(result.placed_cells).isdisjoint(opening)
     assert all(math.hypot(pos.x, pos.z) >= 5 for pos in result.placed_cells)
+
+
+@pytest.mark.parametrize("restore", ["shell", "opening", None])
+def test_full_height_opening_never_exposes_the_inner_wall_to_flute(restore):
+    volume, shell = _cylinder(thickness=3)
+    opening = {pos for pos in shell if pos.x >= 3 and abs(pos.z) <= 2}
+    for pos in opening:
+        volume.set(pos, BlockState.of("minecraft:air"))
+    remaining = tuple(pos for pos in shell if pos not in opening)
+    original = dict(volume)
+    props = dict(style="flute", total_twist_deg=120, start_angle_deg=-60, y_margin_bottom=1, y_margin_top=1)
+    if restore is None:
+        with pytest.raises(WorldForgeError, match="外周と内壁を区別"):
+            spiral_wrap(volume, remaining, **props)
+        assert dict(volume) == original
+        return
+
+    clearances = [
+        ClearanceReservation("shaft", "opening", AABB(pos, pos)) for pos in opening
+    ] if restore == "opening" else []
+    target = shell if restore == "shell" else remaining
+    with pytest.raises(WorldForgeError, match="内側へ貫通"):
+        spiral_wrap(volume, target, target_sources={"shaft"}, clearances=clearances, **props)
+    assert dict(volume) == original
+
+    props["start_angle_deg"] = 90
+    result = spiral_wrap(volume, target, target_sources={"shaft"}, clearances=clearances, **props)
+    assert result.carved_cells
+    assert set(result.carved_cells).isdisjoint(opening)
+    assert all(math.hypot(pos.x, pos.z) >= 5 for pos in result.carved_cells)
 
 
 @pytest.mark.parametrize("props,match", [
@@ -252,6 +296,17 @@ def test_schema_and_normalizer_reject_invalid_props(props):
         normalize_authoring_ir(_ir(_wrap(**props)))
 
 
+def test_band_preserves_the_explicit_copper_accent():
+    shaft = _shape("shaft", _box((-4, 0, -4), (4, 11, 4)), u=9, v=7)
+    shaft["roles"] = {"wall": "minecraft:stone_bricks"}
+    wrap = _wrap(target="shaft", total_twist_deg=90)
+    wrap["roles"] = {"accent": "minecraft:waxed_cut_copper"}
+    result = _compile(shaft, wrap)
+    marks = _decoration(result)
+    assert marks
+    assert {result.volume.get(pos).id for pos in marks} == {"minecraft:waxed_cut_copper"}
+
+
 def test_implicit_box_target_and_openings_stage():
     bare = compile_authoring_ir(_ir(_wrap(), envelope="box"), target_stage="envelope_roof")
     decorated = _compile(_wrap(), envelope="box")
@@ -309,10 +364,11 @@ def test_separate_outer_loops_and_stepped_compound_tower():
     assert all(pos.x < 8 or pos.x >= 11 for pos in marks)
 
 
-def test_cylinder_opening_breaks_contour_without_decorating_interior():
+@pytest.mark.parametrize("y_start,y_end", [(2, 8), (0, 11)])
+def test_cylinder_opening_breaks_contour_without_decorating_interior(y_start, y_end):
     shaft = {"id": "shaft", "type": "shape.cylinder_wall", "host": "floor", "u": 10, "v": 8, "props": {
         "outer_radius": 6, "height": 12, "thickness": 2,
-        "openings": [{"y_start": 2, "y_end": 8, "direction": "east", "width": 7}],
+        "openings": [{"y_start": y_start, "y_end": y_end, "direction": "east", "width": 7}],
     }}
     result = _compile(shaft, _wrap(target="tower.main.shaft", total_twist_deg=90, start_angle_deg=-40))
     assert result.clearances
