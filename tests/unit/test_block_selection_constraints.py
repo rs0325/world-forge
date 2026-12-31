@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +54,6 @@ def _mc26_cache_paths() -> tuple[Path, Path, Path] | None:
     return None
 
 
-@cache
 def _load_real_mc26_blockdata_and_index() -> tuple[dict[str, Any], BlockIndex] | None:
     paths = _mc26_cache_paths()
     if paths is None:
