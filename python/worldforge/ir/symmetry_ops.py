@@ -142,6 +142,7 @@ class ExpandedPart:
     metadata: dict[str, Any] = field(default_factory=dict)
     geometry_pose: tuple[float, float, float, float] | None = None
     decor_rotation: int = 0
+    reference_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1026,6 +1027,7 @@ def _resolve_leaf(
     # 置換後のノード ID から最終派生 ID を確定する（replaceWith による ID 変更を確実に反映）
     base_id = str(resolved_node.get("sourceId", resolved_node.get("id", "part")))
     derived_id = _build_derived_id(base_id, state.id_suffixes)
+    reference_id = resolved_node.get("id")
 
     # 変換ステップ列（内側から外側へ）を LocalFrame に基づいて評価
     raw_host = resolved_node.get("host")
@@ -1200,6 +1202,12 @@ def _resolve_leaf(
         validate_basic_decor_props(part_type, merged_props, derived_id)
         # 装飾の局所データは保持し、生成時にフレームを介して位置と状態を変換する。
         transformed_props = merged_props
+        if decor["generator"] == "spiral_wrap" and steps_inner_to_outer:
+            transformed_props = dict(merged_props)
+            start = merged_props.get("start_angle_deg", 0.0) % 360
+            transformed_props["start_angle_deg"] = _normalize_angle_deg(east_angle + (-start if mirrored else start))
+            if mirrored:
+                transformed_props["direction"] = "ccw" if merged_props.get("direction", "cw") == "cw" else "cw"
         if frame is not None and frame.v_axis.y == 0:
             v_dir = next(name for name, axis in DIRECTIONS.items() if axis == frame.v_axis)
             moved_v = final_tf.apply_direction(v_dir)
@@ -1281,6 +1289,7 @@ def _resolve_leaf(
         metadata=slot_meta,
         geometry_pose=geometry_pose,
         decor_rotation=decor_rotation,
+        reference_id=str(reference_id) if reference_id is not None else None,
     )
     out_parts.append(expanded)
     out_clearances.extend(transformed_clearances)

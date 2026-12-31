@@ -776,7 +776,11 @@ def _expanded_to_normalized_part(
     roles = _merge_roles(inherited_roles, expanded.roles, constraints=constraints, source_id=full_sid)
     return NormalizedPart(
         source_id=full_sid,
-        id=None,
+        id=(
+            expanded.reference_id
+            if parent_source_id(full_sid) != f"{prefix}{expanded.reference_id}"
+            else None
+        ),
         host=host,
         part_type=part_type,
         u=u,
