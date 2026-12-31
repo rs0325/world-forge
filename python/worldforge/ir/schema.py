@@ -138,13 +138,18 @@ _SHAPE_VALIDATOR = validators.extend(
 )
 
 
-@lru_cache(maxsize=None)
-def _part_props_validator(name: str) -> Draft202012Validator:
+@lru_cache(maxsize=1)
+def _load_authoring_schema() -> dict[str, Any]:
     path = (
         _PACKAGED_DATA / "authoring_ir.schema.json" if _PACKAGED_DATA.is_dir()
         else _DATA_PATH / "schemas" / "authoring_ir.schema.json"
     )
-    defs = json.loads(path.read_text(encoding="utf-8"))["$defs"]
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=8)
+def _part_props_validator(name: str) -> Draft202012Validator:
+    defs = _load_authoring_schema()["$defs"]
     return _SHAPE_VALIDATOR({"$defs": defs, "$ref": f"#/$defs/{name}"})
 
 

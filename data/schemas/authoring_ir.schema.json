@@ -332,6 +332,10 @@
         {
           "if": { "properties": { "type": { "const": "decor.spiral_wrap" } }, "required": ["type"] },
           "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorSpiralWrap" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "decor.ornament" } }, "required": ["type"] },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorOrnament" } }, "required": ["props"] }
         }
       ]
     },
@@ -364,6 +368,22 @@
       "not": {"required": ["total_twist_deg", "pitch"]},
       "if": {"required": ["profile"]},
       "then": {"required": ["style"], "properties": {"style": {"const": "rib"}}}
+    },
+    "BasicDecorOrnament": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["family"],
+      "properties": {
+        "family": { "enum": ["profile", "relief", "sculpt", "pattern"] },
+        "motif": { "type": "string", "minLength": 1, "default": "auto" },
+        "density": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+        "depth": { "type": ["integer", "null"], "minimum": 0, "maximum": 2, "default": null },
+        "symmetry": { "enum": ["auto", "mirror", "rotational", "glide", "asymmetric_left", "asymmetric_right"], "default": "auto" },
+        "rhythm": { "enum": ["auto", "continuous", "dentil", "spaced"], "default": "auto" },
+        "relief_mode": { "enum": ["auto", "flat_inlay", "bas_relief", "carved"], "default": "auto" },
+        "seed": { "type": "integer", "default": 0 },
+        "roles": { "$ref": "#/$defs/RoleOverrides" }
+      }
     },
     "BasicDecorReliefRecess": {
       "description": "壁面の原点から凹凸・段差・陰影溝を生成する。幅と高さの既定値は部品の size。",

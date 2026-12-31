@@ -195,5 +195,3 @@ def generate_pattern_ornament(intent: DecorIntent) -> OrnamentSpec:
 
 
 register_ornament_generator("pattern", generate_pattern_ornament)
-
-\n
