@@ -718,7 +718,6 @@ def _derive_decor_roles(
         ("roof_backing", "stairs", (roof,)),
         ("door_step", "slab", (foundation,)),
         ("column_base_slab", "slab", (roles.get("column_base", foundation),)),
-        ("lantern_bracket", "full", (beam, wall)),
     ):
         if key not in roles:
             for source in sources:
@@ -1572,15 +1571,14 @@ def apply_building_decorations(
                 building, first_story.roles, style=resolved.style, palette_cache=palette_cache, constraints=constraints,
             )
             bracket_id = s_roles.get("lantern_bracket")
-            if bracket_id is None or BlockState.parse(bracket_id).id.endswith(("_fence", "_wall", "_bars")):
-                bracket_id = _decor_variant(s_roles.get("beam", s_roles.get("wall")), "full", constraints)
-            if bracket_id is not None:
-                s_roles["lantern_bracket"] = bracket_id
+            if bracket_id is None or not BlockState.parse(bracket_id).id.endswith("_fence"):
+                timber = s_roles.get("pillar", s_roles.get("beam", s_roles.get("wall")))
+                s_roles["lantern_bracket"] = _decor_variant(timber, "fence", None) or "minecraft:oak_fence"
             lantern_v_y = first_story.base_y + min(2, first_story.height - 2)
             bracket_y = lantern_v_y + 1
             for face in CARDINAL_HOSTS:
                 cols = straight_by_face[face]
-                if bracket_id is None or not cols:
+                if not cols:
                     continue
                 if face in plain_faces:
                     # 無地壁面では片側 1 箇所のみ非対称ワンポイント配置（ベイ列と重複させない）

@@ -174,7 +174,10 @@ def _assert_geometry_materials(
         assert state is not None
         record = index.get(state.id)
         assert record is not None
-        assert not state.id.endswith(("_wall", "_fence", "_bars"))
+        if kind == "wall_lantern":
+            assert state.id == "minecraft:lantern" or state.id.endswith("_fence")
+        else:
+            assert not state.id.endswith(("_wall", "_fence", "_bars"))
         assert state.get("type") != "double"
         assert volume.attributes(pos).role
         assert constraints.allows_candidate(
