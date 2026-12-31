@@ -16,12 +16,16 @@ from worldforge.ir.compiler import _building_outline, compile_authoring_ir
 from worldforge.ir.decoration import (
     MaterialPaletteResolver,
     _derive_decor_roles,
-    _select_safe_surface_pattern_blocks,
+    _make_column_frame,
+    _select_frieze_material,
     apply_building_decorations,
     evaluate_building_decoration,
     resolve_building_decoration_profile,
 )
-from worldforge.ir.palette_resolver import validate_layer_group_mixing
+from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.micro_ops import surface_pattern
+from worldforge.ir.orientation import is_six_face_uniform
+from worldforge.ir.palette_resolver import resolve_visual_profile, validate_layer_group_mixing
 from worldforge.ir.schema import AUTHORING_IR_VERSION, NormalizedBuilding
 from worldforge.model.block import BlockState
 from worldforge.model.transform import DIRECTIONS
@@ -29,6 +33,7 @@ from worldforge.model.vec import Vec3
 from worldforge.storage.volume import BlockVolume
 from worldforge.verify.contact import is_air_state
 from worldforge.verify.engine import VerificationEngine, _default_visual_shape_resolver
+from worldforge.verify.texturing import evaluate_texturing_quality
 
 _FULL_FACE_WORD = 0xFFFFFFFFFFFFFFFF
 _PHYSICAL_SHAPES = get_default_physical_shape_registry()
@@ -226,10 +231,10 @@ def test_belt_course_wall_trim_and_dense_band_apply_without_duplication_or_ir_mu
     )
 
     # wall_trim は塀フルーティング (_wall) と必要最小限の真裏 6 面 256px 気密裏打ちで構成される
-    trim_walls = [p for p in trim_cells if (st := vol.get(p)) is not None and st.id.endswith("_wall")]
+    trim_stairs = [p for p in trim_cells if (st := vol.get(p)) is not None and st.id.endswith("_stairs")]
     trim_backings = [p for p in trim_cells if _is_full_opaque(vol.get(p))]
-    assert len(trim_walls) > 0
-    assert len(trim_backings) == len(trim_walls)
+    assert len(trim_stairs) > 0
+    assert len(trim_backings) == len(trim_stairs)
 
     # 書込み履歴を直接記録し、belt_course / wall_trim / dense_band 間で二重上書きが 0 件であることを検証
     base = compile_authoring_ir(
@@ -299,12 +304,12 @@ def test_wall_trim_shadow_groove_preserves_full_opaque_airtight_envelope() -> No
     }
     compiled = compile_authoring_ir(ir)
     vol = compiled.volume
-    trim_walls = [
+    trim_stairs = [
         p
         for p, st in vol
-        if vol.source_id_at(p) == "sealed.decor.wall_trim" and st.id.endswith("_wall")
+        if vol.source_id_at(p) == "sealed.decor.wall_trim" and st.id.endswith("_stairs")
     ]
-    assert len(trim_walls) > 0, "気密棟に wall_trim 縦溝が配置されていません"
+    assert len(trim_stairs) > 0, "気密棟に wall_trim 縦溝が配置されていません"
 
     # 1. VerificationEngine で ENVELOPE_GAP == 0
     engine = VerificationEngine()
@@ -329,79 +334,89 @@ def test_wall_trim_shadow_groove_preserves_full_opaque_airtight_envelope() -> No
     assert _has_interior_leak(sealed_check, Vec3(5, 2, 4)) is False
 
 
-def test_dense_band_supports_band_and_inlay_without_incompatible_mixing() -> None:
-    """denseBand は壁材を含む全ペア混合適性を満たす登録済みフル不透過ブロックのみ採用し、不適合時は省略する。"""
-    for wall_id, roles in (
-        (
-            "minecraft:stone_bricks",
-            {
-                "wall": "minecraft:stone_bricks",
-                "accent": "minecraft:mossy_stone_bricks",
-                "secondary": "minecraft:cracked_stone_bricks",
-                "trim": "minecraft:polished_andesite",
-            },
-        ),
-        (
-            "minecraft:oak_planks",
-            {
-                "wall": "minecraft:oak_planks",
-                "accent": "minecraft:spruce_planks",
-                "secondary": "minecraft:spruce_planks",
-                "trim": "minecraft:dark_oak_planks",
-            },
-        ),
-    ):
-        pair = _select_safe_surface_pattern_blocks(wall_id, roles)
-        assert pair is not None
-        # 壁材を含めた全ペアで混合適性を満たすことを必須検証
-        assert validate_layer_group_mixing((wall_id, *pair)).compatible is True
+def test_frieze_material_uses_same_wood_species_and_honors_constraints() -> None:
+    wall = BlockState.of("minecraft:oak_planks")
+    roles = {
+        "accent": "minecraft:birch_planks",
+        "secondary": "minecraft:stripped_oak_log",
+        "trim": "minecraft:stone_brick_wall",
+    }
+    material = _select_frieze_material(wall, roles, None)
+    assert material == BlockState.of("minecraft:stripped_oak_wood", axis="x")
+    assert _select_frieze_material(
+        wall, roles, PlacementConstraints(denied_blocks=frozenset({material.id}))
+    ) is None
 
-    # 異素材・極端な明度差など不適合候補しか無い場合は無理に配置せず None を返して省略する
-    assert (
-        _select_safe_surface_pattern_blocks(
-            "minecraft:stone_bricks",
-            {
-                "wall": "minecraft:stone_bricks",
-                "accent": "minecraft:deepslate_bricks",
-                "secondary": "minecraft:oak_planks",
-                "trim": "minecraft:polished_blackstone_bricks",
-            },
-        )
-        is None
+
+@pytest.mark.parametrize("density", (0.92, 1.0))
+def test_dense_band_matches_explicit_micro_op_and_improves_wall_boundary(density: float) -> None:
+    base = compile_authoring_ir(_sample_cottage_ir(density=None), target_stage="openings_trims")
+    building = base.normalized_ir.buildings[0]
+    profile = resolve_building_decoration_profile("medieval_cottage")
+    constraints = PlacementConstraints(
+        survival_obtainable_only=True, survival_constructible_only=True,
+        normal_placement_only=True, survival_state_only=True, respect_physics=True,
     )
-    assert (
-        _select_safe_surface_pattern_blocks(
-            "minecraft:stone_bricks",
-            {
-                "wall": "minecraft:stone_bricks",
-                "accent": "minecraft:unknown_custom_block",
-                "secondary": "minecraft:unknown_custom_block_2",
-                "trim": "minecraft:unknown_custom_block_3",
-            },
-        )
-        is None
+    auto = BlockVolume()
+    for pos, state in base.volume:
+        auto.set(pos, state, base.volume.attributes(pos), source_id=base.volume.source_id_at(pos))
+    apply_building_decorations(
+        auto, building, _building_outline(building), evaluate_building_decoration(profile, density),
+        base.clearances, constraints=constraints,
     )
 
-    # d=0.92 (band) と d=1.00 (inlay) の双方で dense_band が生成され、壁材含む全ペア適合であること
-    for density in (0.92, 1.00):
-        base = compile_authoring_ir(
-            _sample_cottage_ir(style="medieval_cottage", density=None),
-            target_stage="openings_trims",
-        )
-        building = base.normalized_ir.buildings[0]
-        outline = _building_outline(building)
-        profile = resolve_building_decoration_profile("medieval_cottage")
-        resolved = evaluate_building_decoration(profile, density)
-        wall_id = building.stories[0].roles.get("wall", building.roles.get("wall", "minecraft:oak_planks"))
+    by_face: dict[str, list[Vec3]] = {}
+    for pos, _ in auto:
+        if auto.source_id_at(pos) == "b1.decor.dense_band":
+            face = auto.attributes(pos).face
+            assert face in ("north", "south", "west", "east")
+            by_face.setdefault(face, []).append(pos)
+    assert by_face
+    face, positions = next(iter(by_face.items()))
+    first = positions[0]
+    frame = _make_column_frame(face, first.x, first.y, first.z)
+    ordered = sorted(positions, key=lambda pos: pos.x * frame.u_axis.x + pos.z * frame.u_axis.z)
+    start = ordered[0]
+    frame = _make_column_frame(face, start.x, start.y, start.z)
+    run = [start]
+    for pos in ordered[1:]:
+        if pos != run[-1] + frame.u_axis:
+            break
+        run.append(pos)
+    assert len(run) >= 3
+    result = surface_pattern(
+        base.volume, frame, u0=0, v0=0, w0=0, width=len(run), height=1, pattern="inlay",
+        inlay_mask=("#" * len(run),), align="center",
+        roles={"band": "minecraft:stripped_oak_wood[axis=x]"},
+        primary_role="band", secondary_role="band", constraints=constraints, source_id="explicit_band",
+    )
+    assert set(result.placed_cells) == set(run)
+    for pos in run:
+        assert base.volume.get(pos) == auto.get(pos)
+        assert base.volume.attributes(pos).role == auto.attributes(pos).role == "wall"
+        assert _is_full_opaque(auto.get(pos))
 
-        apply_building_decorations(base.volume, building, outline, resolved, base.clearances)
-        band_ids = {
-            st.id
-            for pos, st in base.volume
-            if base.volume.source_id_at(pos) == "b1.decor.dense_band"
-        }
-        assert len(band_ids) > 0
-        assert validate_layer_group_mixing((wall_id, *sorted(band_ids))).compatible is True
+    reference = BlockVolume()
+    frieze = BlockVolume()
+    wall_id = "minecraft:oak_planks"
+    for pos, state in auto:
+        sid = auto.source_id_at(pos) or ""
+        attrs = auto.attributes(pos)
+        if ".walls." in sid:
+            reference.set(pos, state, attrs)
+            frieze.set(pos, state, attrs)
+        elif sid == "b1.decor.dense_band":
+            assert is_six_face_uniform(state.id)
+            wood = resolve_visual_profile(state, face=attrs.face)
+            wall = resolve_visual_profile(wall_id, face=attrs.face)
+            assert wood.directionality_kind == wall.directionality_kind == "horizontal"
+            assert validate_layer_group_mixing((wall_id, state.id)).compatible
+            reference.set(pos, BlockState.of("minecraft:stripped_oak_log", axis="y"), attrs)
+            frieze.set(pos, state, attrs)
+    before = evaluate_texturing_quality(reference, primary_block=wall_id)
+    after = evaluate_texturing_quality(frieze, primary_block=wall_id)
+    assert after.boundary_score > before.boundary_score
+    assert after.overall_score > before.overall_score
 
 
 # ---------------------------------------------------------------------------
