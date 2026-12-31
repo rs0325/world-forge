@@ -102,6 +102,28 @@ def test_auto_registration_and_selection():
         assert spec.nominal_size == (5, 4)
 
 
+@pytest.mark.parametrize("symmetry", ("auto", "mirror", "rotational"))
+@pytest.mark.parametrize("size", ((3, 3), (4, 4), (5, 5), (7, 6)))
+def test_blind_arch_preserves_open_center(symmetry, size):
+    for seed in range(16):
+        for density in _DENSITIES:
+            spec = synthesize_ornament(DecorIntent("sculpt", "blind_arch", symmetry=symmetry,
+                                                  seed=seed, density=density, size=size))
+            width, height = spec.nominal_size
+            interior_row = height // 2 if symmetry == "rotational" else min(height // 2, height - 3)
+            assert not any(c.du == width // 2 and c.dv == interior_row for c in spec.cells)
+            assert {c.du for c in spec.cells if c.du in (0, width - 1) and c.dw == 1} == {0, width - 1}
+            assert any(c.du == width // 2 and c.dv == height - 1 for c in spec.cells)
+
+
+def test_crest_has_a_central_peak_and_two_stepped_wings():
+    for seed in range(16):
+        spec = synthesize_ornament(DecorIntent("sculpt", "crest", seed=seed))
+        peaks = [max(c.dv for c in spec.cells if c.du == u) for u in range(5)]
+        assert peaks == peaks[::-1]
+        assert peaks[2] > peaks[0] > peaks[1]
+
+
 @pytest.mark.parametrize("motif", SCULPT_MOTIFS)
 def test_sculpt_respects_explicit_depth_and_size(motif):
     spec = synthesize_ornament(DecorIntent("sculpt", motif, size=(5, 4), depth=1, seed=4))

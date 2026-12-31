@@ -17,12 +17,32 @@ PATTERN_MOTIFS = ("frieze", "lattice", "rosette", "chevron", "meander")
 
 _AUTO_SYMMETRIES = {
     "frieze": ("glide", "glide", "mirror"),
-    "lattice": ("dihedral", "dihedral", "rotational"),
-    "rosette": ("dihedral", "dihedral", "rotational"),
+    "lattice": ("dihedral",),
+    "rosette": ("dihedral",),
     "chevron": ("mirror", "asymmetric_left", "asymmetric_right"),
     "meander": ("glide", "rotational", "mirror"),
 }
 _NEIGHBORS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+# 左下から中央までの線画。# は主線、+ は線につながる細部、. は壁の余白。
+_OPEN_QUADRANTS = {
+    "rosette": (
+        ("..##", ".##+", "##.+"),
+        ("..##", "###.", "#.++"),
+        (".###", ".#.+", "##++"),
+        (".+##", ".##.", "##++"),
+        ("..##", ".##+", "+#.+"),
+        (".###", "##.+", ".#.+"),
+    ),
+    "lattice": (
+        ("###.", "#.+.", "###+"),
+        ("##+.", ".#.+", ".###"),
+        (".###", ".#.+", "+###"),
+        ("###.", "#.#.", "+##+"),
+        ("##+.", "#.+#", "##+#"),
+        ("##+.", "#.#.", "###+"),
+    ),
+}
 
 type _Point = tuple[int, int]
 
@@ -66,10 +86,49 @@ def _connected_cells(points: set[_Point]) -> set[_Point]:
     return {(u, v) for u, v in points if any((u + du, v + dv) in points for du, dv in _NEIGHBORS)}
 
 
+def _open_strokes(
+    motif: str, size: tuple[int, int], density: float, rng: Random,
+) -> tuple[set[_Point], set[_Point]]:
+    width, height = size
+    square = motif == "rosette" and width == height
+    quadrant = rng.choice(_OPEN_QUADRANTS[motif])
+    ku, kv = (width + 1) // 2, (height + 1) // 2
+    marks = {
+        (u, v): quadrant[round(2 * v / (kv - 1))][round(3 * u / (ku - 1))]
+        for u in range(ku) for v in range(kv)
+    }
+
+    def orbit(u: int, v: int) -> set[_Point]:
+        return {
+            (x, y) for p, q in (((u, v), (v, u)) if square else ((u, v),))
+            for x in (p, width - 1 - p) for y in (q, height - 1 - q)
+        }
+
+    primary = set().union(*(orbit(*p) for p, mark in marks.items() if mark == "#"))
+    points = primary.copy()
+    candidates = {p for p, mark in marks.items() if mark == "+"}
+    additions = []
+    while candidates:
+        adjacent = sorted(p for p in candidates if any(
+            (p[0] + du, p[1] + dv) in points for du, dv in _NEIGHBORS
+        ))
+        if not adjacent:
+            break
+        p = rng.choice(adjacent)
+        candidates.remove(p)
+        cells = orbit(*p) - points
+        if cells and len(points | cells) <= round(width * height * 0.80):
+            additions.append(cells)
+            points.update(cells)
+    return primary, primary.union(*additions[:round(len(additions) * density)])
+
+
 def _ornament_strokes(
     motif: str, symmetry: str, size: tuple[int, int], density: float, rng: Random,
 ) -> tuple[set[_Point], set[_Point]]:
     width, height = size
+    if symmetry == "dihedral" and motif in _OPEN_QUADRANTS and width >= 7 and height >= 5:
+        return _open_strokes(motif, size, density, rng)
     ku, kv = width, height
     side = min(size)
     square = motif == "rosette" and symmetry == "dihedral" and (width - height) % 2 == 0
@@ -152,20 +211,22 @@ def generate_pattern_ornament(intent: DecorIntent) -> OrnamentSpec:
     symmetry = auto_symmetry if intent.symmetry == "auto" else intent.symmetry
     mode = intent.relief_mode
     if mode == "auto":
-        draw = rng.random() + (intent.density - 0.5) / 4
+        draw = rng.random()
         if draw < 1 / 3 and intent.depth is None:
             mode = "flat_inlay"
         else:
             mode = "bas_relief" if draw < 2 / 3 else "carved"
-    depth = 0 if mode == "flat_inlay" else intent.depth or rng.randint(1, 2)
+    depth = {"flat_inlay": 0, "carved": 1}.get(mode)
+    if depth is None:
+        depth = intent.depth or rng.randint(1, 2)
     primary, points = _ornament_strokes(motif, symmetry, intent.size, intent.density,
                                       deterministic_rng(f"pattern.stroke.{motif}", intent.seed))
-    step_row = min(v for _, v in primary or points)
+    width, height = intent.size
     cells: list[OrnamentCell] = []
     anchors = []
     for u, v in sorted(points):
         main = (u, v) in primary
-        half: Literal["bottom", "top"] = "bottom" if v <= (intent.size[1] - 1) / 2 else "top"
+        half: Literal["bottom", "top"] = "bottom" if 2 * v <= height - 1 else "top"
         if mode == "flat_inlay":
             cells.append(OrnamentCell(u, v, 0, "full", "accent", is_primary=main))
             anchors.append((u, v, -1))
@@ -176,15 +237,13 @@ def generate_pattern_ornament(intent: DecorIntent) -> OrnamentSpec:
             cells.append(OrnamentCell(u, v, reach, "stairs", "secondary", "back", half, is_primary=main))
             anchors.append((u, v, 0))
         else:
-            cells.append(OrnamentCell(u, v, -depth, "full", "wall", is_backing=True, is_primary=main))
-            if (v - step_row) % 2 == 0:
-                if depth == 2:
-                    cells.append(OrnamentCell(u, v, -1, "full", "wall", is_primary=main))
-                cells.append(OrnamentCell(u, v, 0, "stairs", "secondary", "back", half, is_primary=main))
+            if symmetry in ("dihedral", "mirror") and 2 * u != width - 1 and 0 < v < height - 1 and v % 2 == 0:
+                facing = "left" if 2 * u < width - 1 else "right"
             else:
-                cells.extend(OrnamentCell(u, v, w, "air", "wall", is_primary=main)
-                             for w in range(1 - depth, 1))
-            anchors.append((u, v, -depth))
+                facing = "back"
+            cells.append(OrnamentCell(u, v, -1, "full", "secondary", is_backing=True, is_primary=main))
+            cells.append(OrnamentCell(u, v, 0, "stairs", "secondary", facing, half, is_primary=main))
+            anchors.append((u, v, -1))
 
     u, v, w = zip(*((cell.du, cell.dv, cell.dw) for cell in cells))
     return OrnamentSpec(

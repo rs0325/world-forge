@@ -54,12 +54,33 @@ def _report(intent, material=_STONE):
 
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_seed_diversity(family):
-    signatures = [
-        _report(DecorIntent(family, seed=seed)).shape_signature
-        for seed in range(16)
-    ]
-    report = compute_ornament_diversity(signatures)
-    assert report.unique_shape_count >= 6
+    reports = [_report(DecorIntent(family, seed=seed)) for seed in range(16)]
+    assert all(not report.strict_constraint_violations for report in reports)
+    signatures = [report.shape_signature for report in reports]
+    assert compute_ornament_diversity(signatures).unique_shape_count >= 6
+
+
+@pytest.mark.parametrize(("family", "motif"), [
+    *(("profile", m) for m in ("overhang", "plinth", "cyma", "torus_band")),
+    *(("relief", m) for m in ("recessed", "raised", "coffered", "fluted", "boss_niche")),
+    *(("sculpt", m) for m in ("corbel", "bracket", "crest", "blind_arch", "rosette")),
+    *(("pattern", m) for m in ("rosette", "lattice")),
+])
+@pytest.mark.parametrize("symmetry", ("auto", "mirror"))
+def test_architectural_motifs_are_symmetric_after_placement(family, motif, symmetry):
+    for seed in (0, 2, 3, 4, 5):
+        report = _report(DecorIntent(family, motif, seed=seed, symmetry=symmetry, density=0.85))
+        assert report.mirror_symmetry_error == 0.0, (family, motif, symmetry, seed)
+        assert not report.strict_constraint_violations
+        assert not report.unsupported_cells
+        assert report.auto_double_slab_count == report.non_explicit_connected_count == 0
+        assert report.pinhole_count == report.end_grain_exposed_count == 0
+        if family == "relief" and motif != "fluted":
+            shape = report.shape_signature
+            height_px = 16 * 5
+            assert shape.columns == tuple(sorted(
+                (u, height_px - 1 - v, solid, cut) for u, v, solid, cut in shape.columns
+            ))
 
 
 @pytest.mark.parametrize(("family", "motif", "options"), [
