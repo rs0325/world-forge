@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import hypot
+from math import hypot, pi, sin
 
 from worldforge.ir.ornament import (
     DecorIntent,
@@ -144,6 +144,123 @@ def _section(
     return base, OrnamentCell(u, v, 2, "stairs", "trim", "back", half, is_primary=False)
 
 
+def _architectural_sculpt(intent: DecorIntent, width: int, height: int) -> list[OrnamentCell]:
+    motif = intent.motif
+    rng = deterministic_rng(f"sculpt.{motif}.section", intent.seed)
+    curve = rng.choice(("semicircular", "pointed", "segmental"))
+    power = rng.uniform(1.25, 2.75)
+    sagitta = rng.uniform(0.35, 0.8)
+    spring = height // 2 - 1
+    crown = ()
+    if motif == "blind_arch":
+        arch = sample_curve_profile_2d(width - 2, height - 1 - spring, curve, power=power, sagitta=sagitta)
+        crown = tuple(
+            height - 1 if abs(2 * u - width + 1) <= 1 else spring + arch[min(max(u - 1, 0), width - 3)]
+            for u in range(width)
+        )
+    rotational = intent.symmetry == "rotational"
+    cells = []
+    details: dict[tuple[int, int], list[OrnamentCell]] = {}
+    for v in range(height):
+        row = max(v, height - 1 - v) if rotational and motif != "rosette" else v
+        t = row / (height - 1)
+        y = (2 * row - height + 1) / (height - 1)
+        for u in range(width):
+            edge = min(u, width - 1 - u)
+            x = (2 * u - width + 1) / (width - 1)
+            center = abs(2 * u - width + 1) <= 1
+            role = "trim"
+            bevel = False
+            ledge = False
+            upper = row > (height - 1) / 2
+            if motif == "blind_arch":
+                pilaster = edge <= 1 and row <= spring + 1
+                inner = max(spring + 1, min(crown[max(u - 1, 0)], crown[u], crown[min(u + 1, width - 1)]) - 1)
+                if not pilaster and not inner <= row <= crown[u]:
+                    continue
+                if center and row >= height - 2:
+                    role = "accent"
+                ledge = (pilaster and row in (0, spring + 1) and edge == 0) or (center and row == height - 1)
+                bevel = row == inner and not pilaster and role == "trim"
+                upper = True
+            elif motif in ("corbel", "bracket"):
+                if motif == "corbel":
+                    span = (0.9 + sagitta) * t ** power
+                else:
+                    span = max(0.0, t - 0.18) * (1.1 + sagitta) + 0.14 * (1 - t)
+                limit = min((width - 1) / 2, (width - 1) * span / 2 + 0.55)
+                if row < height - 1 and not center and abs(u - (width - 1) / 2) > limit:
+                    continue
+                ledge = row == height - 1
+                bevel = not ledge and (not center or row == 0)
+                upper = True
+            elif motif == "crest":
+                middle = (width - 1) // 2
+                secondary_peak = min(1 + int(sagitta > 0.6), middle - 3)
+                shoulder = secondary_peak + 1
+                valley = max(1, round(height * 0.18))
+                pinnacle = valley + round((height - 1 - valley) * max(0, edge - shoulder) / (middle - shoulder))
+                wing = valley + max(0, 1 + int(power > 1.75) - abs(edge - secondary_peak))
+                ridge = max(pinnacle, wing)
+                if row > ridge:
+                    continue
+                role = "accent" if center and row >= height - 2 else "trim"
+                bevel = row == ridge and role == "trim"
+                upper = False
+            elif motif == "rosette":
+                major, minor = sorted((abs(x), abs(y)), reverse=True)
+                radius = major + (0.30 + sagitta / 4) * minor
+                hub = major <= 0.28
+                rim = 0.94 - sagitta / 5 <= radius <= 1.18 - sagitta / 7
+                petal = radius < 0.78 and (
+                    minor <= 0.14 or major - minor <= (0.14 + power / 36)
+                )
+                if not (hub or rim or petal):
+                    continue
+                role = "accent" if hub else "trim"
+                ledge = hub and center and y == 0
+                bevel = not hub and (rim or radius > 0.5)
+            else:
+                offset = 0.12 + sagitta / 4
+                curl = hypot((x + 0.56) * 1.1, (y - offset) * 0.8)
+                hub = curl <= 0.19
+                rim = x < 0 and 0.25 <= curl <= 0.45 + sagitta / 10
+                spine = offset - (0.33 + sagitta / 2) * sin(pi * (x + 0.55))
+                wing = x >= -0.55 and abs(y - spine) <= 0.19 + 0.12 * (1 - x)
+                if not (hub or rim or wing):
+                    continue
+                role = "accent" if hub else "trim"
+                ledge = hub
+                bevel = not hub and abs(y - spine) > 0.15
+                upper = y < spine
+
+            uu = width - 1 - u if intent.symmetry == "asymmetric_right" else u
+            if rotational:
+                upper = (v > (height - 1) / 2) == upper if motif != "rosette" else v > (height - 1) / 2
+                bevel = bevel and 2 * v != height - 1
+            half = "top" if upper else "bottom"
+            shape = "stairs" if bevel else "full"
+            cells.append(OrnamentCell(uu, v, 1, shape, role, "back" if bevel else None, half if bevel else None))
+            if intent.depth == 1:
+                continue
+            if ledge:
+                cells.append(OrnamentCell(uu, v, 2, "full", role))
+                continue
+            if motif in ("corbel", "bracket") and row == 0:
+                continue
+            key_u = u if motif == "scroll" else edge
+            key_v = min(v, height - 1 - v) if rotational else v
+            detail = (OrnamentCell(uu, v, 2, "full", role, is_primary=False)
+                      if rotational and 2 * v == height - 1
+                      else OrnamentCell(uu, v, 2, "stairs", role, "back", half, is_primary=False))
+            details.setdefault((key_u, key_v), []).append(detail)
+    order = sorted(details)
+    rng.shuffle(order)
+    for key in order[:round(len(order) * intent.density)]:
+        cells.extend(details[key])
+    return cells
+
+
 def generate_sculpt_ornament(intent: DecorIntent) -> OrnamentSpec:
     """正規化済みの要求から支持面を削らない立体彫刻を生成する。
 
@@ -172,6 +289,22 @@ def generate_sculpt_ornament(intent: DecorIntent) -> OrnamentSpec:
     if width < 3 or height < 3:
         raise ValueError("sculpt の幅と高さには各3マス以上が必要です")
     intent = replace(intent, motif=motif, symmetry=symmetry, size=size)
+    architectural = width >= 5 and height >= 5 and (
+        motif in ("corbel", "bracket")
+        or (width >= 9 and (motif == "crest" or height >= 7))
+    )
+    cells = (_architectural_sculpt(intent, width, height) if architectural
+             else _compact_sculpt(intent, width, height))
+    u, v, w = zip(*((cell.du, cell.dv, cell.dw) for cell in cells))
+    anchors = tuple(sorted((cell.du, cell.dv, 0) for cell in cells if cell.dw == 1))
+    return OrnamentSpec(
+        intent, size, ((min(u), max(u)), (min(v), max(v)), (1, max(w))),
+        0, 1, anchors, tuple(cells),
+    )
+
+
+def _compact_sculpt(intent: DecorIntent, width: int, height: int) -> list[OrnamentCell]:
+    motif, symmetry = intent.motif, intent.symmetry
     field = _field(intent, width, height)
     cells = []
     detail_groups: dict[tuple[int, int], list[OrnamentCell]] = {}
@@ -195,12 +328,7 @@ def generate_sculpt_ornament(intent: DecorIntent) -> OrnamentSpec:
     )
     for key in detail[:round(len(detail) * intent.density)]:
         cells.extend(detail_groups[key])
-    u, v, w = zip(*((cell.du, cell.dv, cell.dw) for cell in cells))
-    anchors = tuple(sorted((cell.du, cell.dv, 0) for cell in cells if cell.dw == 1))
-    return OrnamentSpec(
-        intent, size, ((min(u), max(u)), (min(v), max(v)), (1, max(w))),
-        0, 1, anchors, tuple(cells),
-    )
+    return cells
 
 
 register_ornament_generator("sculpt", generate_sculpt_ornament)

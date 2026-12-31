@@ -200,6 +200,94 @@ def test_recessed_high_density_bevels_both_edges_of_the_backed_panel():
     assert place_ornament(_wall(high), _FRAME, high).failure is None
 
 
+@pytest.mark.parametrize(("family", "motif", "size"), [
+    *(("profile", motif, (15, 3)) for motif in _PROFILE),
+    *(("relief", motif, (11, 9)) for motif in _RELIEF),
+    ("relief", "coffered", (13, 9)),
+])
+def test_architectural_profiles_and_reliefs(family, motif, size):
+    idx = default_block_index()
+    width, height = size
+    shapes = set()
+    for seed in range(16):
+        symmetry = "auto" if seed % 2 else "mirror"
+        previous = set()
+        primary = None
+        for density in (0.25, 0.55, 0.85):
+            spec = synthesize_ornament(DecorIntent(family, motif, seed=seed, density=density,
+                                                  size=size, symmetry=symmetry))
+            contour = {c for c in spec.cells if c.is_primary}
+            if primary is None:
+                primary = contour
+            assert contour == primary
+            details = {c for c in spec.cells if not c.is_primary and c.shape != "air"}
+            assert previous < details
+            previous = details
+
+            volume = _wall(spec)
+            result = place_ornament(volume, _FRAME, spec, index=idx)
+            assert result.failure is None
+            for cell in spec.cells:
+                if cell.is_backing:
+                    shape = idx.visual_shape(volume.get(_FRAME.to_world(cell.du, cell.dv, cell.dw)))
+                    assert all(shape.face_pixel_count(face) == 256 for face in FACE_INDEX)
+            if density == 0.55 or seed == 0:
+                report = evaluate_standalone_ornament(_wall(spec), volume, idx, frame=_FRAME, sealed_support=True)
+                assert not report.strict_constraint_violations
+                assert not report.unsupported_cells
+                assert report.pinhole_count == report.mirror_symmetry_error == 0
+                assert report.auto_double_slab_count == report.non_explicit_connected_count == 0
+                if density == 0.55:
+                    shapes.add(hash(report.shape_signature.columns))
+                del report
+
+            if family == "profile":
+                rows = {"overhang": (height - 1,), "cyma": (height - 1,),
+                        "plinth": (0,), "torus_band": tuple(range(1, height - 1))}[motif]
+                assert {(c.du, c.dv) for c in contour if c.dw == 2} == {(u, v) for u in range(width) for v in rows}
+            elif motif == "recessed":
+                assert {(c.du, c.dv) for c in contour if c.dw == -2 and c.is_backing and c.role == "secondary"} == {
+                    (u, v) for u in range(2, width - 2) for v in range(2, height - 2)
+                }
+                assert any(c.dw == 0 and c.shape == "stairs" for c in contour)
+                if density == 0.85:
+                    assert any(c.dw == -1 and c.role == "accent" for c in details)
+            elif motif == "raised":
+                groove = {(c.du, c.dv) for c in contour if c.dw == -1 and c.is_backing}
+                assert groove == {(u, v) for u in range(1, width - 1) for v in range(1, height - 1)
+                                  if min(u, v, width - 1 - u, height - 1 - v) == 1}
+                assert any(c.dw == 2 and c.role == "accent" for c in contour)
+            elif motif == "fluted":
+                assert all(not volume.get(pos).id.endswith("_wall") for pos in result.placed_cells)
+                grooves = {c.du for c in contour if c.is_backing}
+                assert len(grooves) in (4, 5)
+                assert {(c.du, c.dv, c.dw) for c in contour if c.is_backing} == {
+                    (u, v, -1) for u in grooves for v in range(1, height - 1)
+                }
+                if density == 0.85:
+                    assert {(c.du, c.dv, c.half) for c in details if c.dw == 0 and c.shape == "stairs"} == {
+                        (u, v, half) for u in grooves for v, half in ((1, "top"), (height - 2, "bottom"))
+                    }
+            elif motif == "coffered":
+                floors = {(c.du, c.dv) for c in contour if c.is_backing}
+                middle = height // 2
+                upper = {u for u, v in floors if v == middle + 1}
+                assert not any(v == middle for _, v in floors)
+                assert all((u, v) in floors for u in upper for v in (1, 2, 3, 5, 6, 7))
+                starts = sorted(u for u in upper if u - 1 not in upper)
+                ends = sorted(u + 1 for u in upper if u + 1 not in upper)
+                runs = [end - start for start, end in zip(starts, ends, strict=True)]
+                assert len(runs) in ((3,) if width == 13 else (2, 3))
+                assert all(run in (2, 3) for run in runs)
+                assert all(start - end == 1 for end, start in zip(ends[:-1], starts[1:], strict=True))
+            else:
+                boss = {(c.du, c.dv) for c in contour if c.dw == 1 and c.role == "accent"}
+                assert {u for u, _ in boss} == set(range(width // 2 - 1, width // 2 + 2))
+                assert len({v for _, v in boss}) in (3, 5)
+            del volume
+    assert len(shapes) >= 6
+
+
 @pytest.mark.parametrize(("pixels", "accepted"), ((15, False), (16, True)))
 def test_single_contact_uses_raw_pixel_threshold(monkeypatch, pixels, accepted):
     spec = _single_cell()
