@@ -6,8 +6,11 @@ from dataclasses import replace
 
 import pytest
 
-from worldforge.blockdata.index import BlockIndex, default_block_index
+from worldforge.blockdata.index import BlockIndex, default_block_index, is_functional_block
+from worldforge.bridge.diff import is_block_entity
 from worldforge.contracts.types import FACE_INDEX
+from worldforge.ir.auto_state import AutoStateLinker
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.ornament import (
     DecorIntent,
     OrnamentCell,
@@ -26,6 +29,7 @@ from worldforge.model.block import BlockState
 from worldforge.model.transform import Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume, CellAttributes
+from worldforge.verify import evaluate_standalone_ornament
 
 _PROFILE = ("overhang", "plinth", "cyma", "torus_band")
 _RELIEF = ("recessed", "raised", "coffered", "fluted", "boss_niche")
@@ -255,13 +259,127 @@ def test_wood_end_grain_is_replaced_and_waxed_copper_keeps_oxidation_stage():
     pos, = result.placed_cells
     assert volume.get(pos) == BlockState.of("oak_wood", axis="x")
     volume = _wall(spec)
-    result = place_ornament(volume, _FRAME, spec, roles={"trim": "weathered_cut_copper"})
+    result = place_ornament(
+        volume, _FRAME, spec, roles={"trim": "weathered_cut_copper"},
+        constraints=PlacementConstraints(use_degrading_blocks=True),
+    )
     assert result.failure is None
     pos, = result.placed_cells
     assert volume.get(pos).id == "minecraft:waxed_weathered_cut_copper"
 
 
-def test_terracotta_gets_shaped_trim_without_overriding_explicit_roles():
+@pytest.mark.parametrize("material", (
+    "sand", "bedrock", "iron_trapdoor[facing=south,open=true]",
+    "iron_trapdoor[facing=south,open=true,powered=true]",
+))
+def test_caller_constraints_cannot_disable_strict_placement(material):
+    spec = _single_cell()
+    volume = _wall(spec)
+    before = dict(volume)
+    result = place_ornament(volume, _FRAME, spec, roles={"trim": material}, constraints=PlacementConstraints())
+
+    assert result.failure.code == "constraints"
+    assert not result.placed_cells
+    assert dict(volume) == before
+
+
+@pytest.mark.parametrize(("stair_id", "constraints", "reserved", "failure"), (
+    ("oak_stairs", PlacementConstraints(), False, None),
+    ("oak_stairs", PlacementConstraints(denied_blocks=frozenset({"minecraft:oak_stairs"})), False, "constraints"),
+    ("oak_stairs", PlacementConstraints(denied_tags=frozenset({"minecraft:wooden_stairs"})), False, "constraints"),
+    ("cut_copper_stairs", PlacementConstraints(use_degrading_blocks=True), False, "constraints"),
+    ("oak_stairs", PlacementConstraints(), True, "clearance"),
+))
+def test_existing_stair_relinked_atomically(stair_id, constraints, reserved, failure):
+    spec = replace(_single_cell(), cells=(OrnamentCell(0, 0, 1, "stairs", "trim", "right"),))
+    volume = _wall(spec)
+    adjacent = Vec3(0, 0, 2)
+    stair = BlockState.of(stair_id, facing="north", half="bottom", shape="straight")
+    attrs = CellAttributes(role="wall", reserved=reserved)
+    volume.set(adjacent, stair, attrs, source_id="test.stair")
+    placed = Vec3(0, 0, 1)
+    before = (dict(volume), volume.palette, volume.source_id_table)
+    result = place_ornament(volume, _FRAME, spec, roles={"trim": "andesite"}, constraints=constraints)
+
+    assert volume.attributes(adjacent) == attrs
+    assert volume.source_id_at(adjacent) == "test.stair"
+    if failure:
+        assert result.failure.code == failure
+        assert not result.placed_cells
+        assert (dict(volume), volume.palette, volume.source_id_table) == before
+    else:
+        assert result.failure is None
+        expected = BlockVolume()
+        for pos, state in before[0].items():
+            expected.set(pos, state)
+        expected.set(placed, BlockState.of("andesite_stairs", facing="east", half="bottom", shape="straight"))
+        AutoStateLinker().apply(expected)
+        assert expected.get(adjacent).get("shape") == "outer_right"
+        assert dict(volume) == dict(expected)
+
+
+@pytest.mark.parametrize("material", ("stone_brick_slab", "glass"))
+def test_flat_inlay_cannot_open_opaque_wall(material):
+    spec = synthesize_ornament(DecorIntent("pattern", "flat_inlay", seed=2))
+    volume = _wall(spec, thickness=1)
+    before = (dict(volume), volume.palette, volume.source_id_table)
+    result = place_ornament(volume, _FRAME, spec, roles={"accent": material})
+
+    assert result.failure.code == "backing"
+    assert not result.placed_cells and not result.carved_cells
+    assert (dict(volume), volume.palette, volume.source_id_table) == before
+
+
+@pytest.mark.parametrize(("cover", "expected"), (
+    ("stone", "oak_log"), ("glass", "oak_wood"), ("oak_leaves[persistent=true]", "oak_wood"),
+))
+def test_wood_end_grain_visibility_through_glass(cover, expected):
+    spec = _single_cell()
+    volume = _wall(spec)
+    volume.set(Vec3(-1, 0, 1), _STONE)
+    volume.set(Vec3(1, 0, 1), BlockState.parse(cover))
+    result = place_ornament(volume, _FRAME, spec, roles={"trim": "oak_log[axis=x]"})
+
+    assert result.failure is None
+    assert volume.get(Vec3(0, 0, 1)) == BlockState.of(expected, axis="x")
+
+
+@pytest.mark.parametrize("wall", ("stone_bricks", "deepslate_bricks", "waxed_cut_copper"))
+def test_default_flat_inlay_prefers_worked_materials_with_visible_contrast(wall):
+    spec = synthesize_ornament(DecorIntent("pattern", "flat_inlay", seed=2))
+    spec = replace(spec, cells=(replace(spec.cells[0], role="secondary"), *spec.cells[1:]))
+    base = BlockState.of(wall)
+    baseline, decorated = _wall(spec, base), _wall(spec, base)
+    result = place_ornament(decorated, _FRAME, spec)
+
+    assert result.failure is None
+    for pos in result.placed_cells:
+        path = decorated.get(pos).id.partition(":")[2]
+        if wall == "waxed_cut_copper":
+            assert path.startswith("waxed_") and path.endswith("_cut_copper")
+        else:
+            assert not path.startswith(("cracked_", "mossy_"))
+            assert path.startswith(("chiseled_", "polished_", "cut_", "smooth_")) or path.endswith(("_tiles", "_bricks"))
+    report = evaluate_standalone_ornament(baseline, decorated, default_block_index(), sealed_support=True)
+    assert report.depth_change_ratio == 0
+    assert not report.strict_constraint_violations
+    assert "insufficient_inlay_contrast" not in report.quality_violations
+
+
+def test_oak_inlay_prefers_wood_without_block_entity():
+    spec = synthesize_ornament(DecorIntent("pattern", "flat_inlay", seed=2))
+    idx = default_block_index()
+    accent = resolve_ornament_palette(spec, base="oak_planks", index=idx)["accent", "full"]
+    assert idx.get(accent.id).material == "wood"
+    assert not is_block_entity(accent)
+    assert not is_functional_block(accent.id)
+    assert compute_mixing_compatibility("oak_planks", accent, idx, face="south").compatible
+
+    explicit = resolve_ornament_palette(spec, base="oak_planks", roles={"accent": "chiseled_bookshelf"}, index=idx)
+    assert explicit["accent", "full"] == BlockState.of("chiseled_bookshelf")
+
+
+def test_terracotta_gets_masonry_trim_and_accent_without_overriding_explicit_roles():
     spec = replace(_single_cell(), cells=(
         OrnamentCell(0, 0, 1, "stairs", "trim"),
         OrnamentCell(1, 0, 1, "slab_bottom", "accent"),
@@ -274,8 +392,7 @@ def test_terracotta_gets_shaped_trim_without_overriding_explicit_roles():
     implicit = resolve_ornament_palette(spec, base="terracotta")
     idx = default_block_index()
     for key in (("trim", "stairs"), ("accent", "slab_bottom")):
-        record = idx.get(implicit[key].id)
-        assert compute_mixing_compatibility("terracotta", record.family_variants["full"], idx).compatible
+        assert idx.get(implicit[key].id).material in {"stone", "brick"}
     volume = _wall(spec, BlockState.of("terracotta"))
     result = place_ornament(volume, _FRAME, spec, roles={"accent": "sandstone"})
     assert result.failure is None

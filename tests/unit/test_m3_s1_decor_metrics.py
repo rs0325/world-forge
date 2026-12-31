@@ -115,7 +115,7 @@ def test_scattered_color_noise(index):
     assert "coverage_out_of_range" not in report.violations
 
 
-@pytest.mark.parametrize("pixels", [15, 16])
+@pytest.mark.parametrize("pixels", [0, 15, 16])
 def test_support_boundary_does_not_use_fence_exception(pixels):
     wall_pos, fence_pos, tip_pos = Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(2, 0, 0)
     wall, fence, tip = (
@@ -139,9 +139,13 @@ def test_support_boundary_does_not_use_fence_exception(pixels):
         def visual_shape(self, state):
             return shapes[state]
 
-    assert is_valid_structural_contact(fence, shapes[fence], "west", wall, shapes[wall]) == (True, pixels)
-    unsupported = strict_face_contact_support(volume, (tip_pos, fence_pos), (wall_pos,), ContactIndex())
-    assert unsupported == ((fence_pos, tip_pos) if pixels == 15 else ())
+    if pixels:
+        assert is_valid_structural_contact(fence, shapes[fence], "west", wall, shapes[wall]) == (True, pixels)
+    placed = (tip_pos, fence_pos)
+    expected = (fence_pos, tip_pos) if pixels < 16 else ()
+    assert strict_face_contact_support(volume, placed, (wall_pos,), ContactIndex()) == expected
+    assert strict_face_contact_support(volume, placed, (wall_pos, fence_pos), ContactIndex()) == expected
+    assert strict_face_contact_support(volume, placed, placed, ContactIndex()) == (fence_pos, tip_pos)
 
 
 def test_horizontal_steps_fail_vertical_intent(index):
