@@ -64,12 +64,9 @@ def test_profile_motifs_and_rhythms(motif, rhythm):
     assert result.failure is None
     assert set(result.placed_cells) == {_FRAME.to_world(c.du, c.dv, c.dw) for c in spec.cells}
     assert dict(spec.metadata)["period"] in (2, 3, 4)
-    if rhythm == "spaced":
-        assert sum(c.dv == 0 and c.dw == 1 for c in spec.cells) == 7
-        assert 0 < sum(c.dv == 1 and c.dw == 1 for c in spec.cells) < 7
-    elif rhythm == "dentil":
-        sections = {tuple((c.dv, c.dw, c.shape) for c in spec.cells if c.du == u) for u in range(7)}
-        assert len(sections) > 1
+    assert {(c.du, c.dv) for c in spec.cells if c.dw == 1} == {(u, v) for u in range(7) for v in range(2)}
+    assert {replace(c, du=6 - c.du) for c in spec.cells} == set(spec.cells)
+    assert 0 < len({c.du for c in spec.cells if not c.is_primary}) < 7
 
 
 @pytest.mark.parametrize("motif", _RELIEF)
@@ -89,28 +86,21 @@ def test_relief_motifs_and_opaque_backing(motif):
     assert bool(result.carved_cells) == (motif != "raised")
 
 
-def test_strict_fluting_has_distinct_vertical_and_horizontal_grooves():
-    axes = set()
+def test_strict_fluting_has_continuous_vertical_ribs_and_backed_grooves():
     for seed in range(16):
         spec = synthesize_ornament(DecorIntent("relief", "fluted", depth=1, seed=seed))
-        axis = dict(spec.metadata)["groove_axis"]
-        if axis in axes:
-            continue
+        assert dict(spec.metadata)["groove_axis"] == "vertical"
         volume = _wall(spec)
         result = place_ornament(volume, _FRAME, spec)
         assert result.failure is None
         assert all(not volume.get(pos).id.endswith("_wall") for pos in result.placed_cells)
-        if axis == "vertical":
-            assert result.carved_cells
-            for u in {p.x for p in result.carved_cells}:
-                assert {pos.y for pos in result.carved_cells if pos.x == u} == {1, 2, 3}
-        else:
-            stairs = [c for c in spec.cells if c.shape == "stairs"]
-            assert stairs and all(c.dw == 0 and c.half in {"top", "bottom"} for c in stairs)
-            for v in {c.dv for c in stairs}:
-                assert {c.du for c in stairs if c.dv == v} == {1, 2, 3, 4, 5}
-        axes.add(axis)
-    assert axes == {"vertical", "horizontal"}
+        assert set(result.carved_cells) == {Vec3(u, v, 0) for u in (1, 3, 5) for v in (1, 2, 3)}
+        assert {(c.du, c.dv) for c in spec.cells if c.is_backing and c.role == "secondary"} == {
+            (u, v) for u in (1, 3, 5) for v in (1, 2, 3)
+        }
+        assert {(c.du, c.dv) for c in spec.cells if c.dw == 0 and c.shape == "full"} >= {
+            (u, v) for u in (0, 2, 4, 6) for v in range(5)
+        }
 
 
 @pytest.mark.parametrize("kwargs", (
@@ -168,19 +158,30 @@ def test_seed_diversity_ignores_translation_mirroring_and_material(family, motif
     assert len(shapes) >= 6
 
 
-@pytest.mark.parametrize("motif", _RELIEF)
-def test_increasing_density_preserves_primary_contour(motif):
+@pytest.mark.parametrize(("family", "motif"), [("profile", m) for m in _PROFILE] + [("relief", m) for m in _RELIEF])
+def test_increasing_density_preserves_primary_contour(family, motif):
     previous = set()
     primary = None
     for density in (0.25, 0.55, 0.85):
-        spec = synthesize_ornament(DecorIntent("relief", motif, seed=2, density=density))
+        spec = synthesize_ornament(DecorIntent(family, motif, seed=2, density=density))
         contour = {c for c in spec.cells if c.is_primary}
         if primary is None:
             primary = contour
         assert contour == primary
-        details = {c for c in spec.cells if not c.is_primary}
+        details = {c for c in spec.cells if not c.is_primary and c.shape != "air"}
         assert previous < details
         previous = details
+
+
+def test_recessed_high_density_bevels_both_edges_of_the_backed_panel():
+    intent = DecorIntent("relief", "recessed", depth=1)
+    low = synthesize_ornament(replace(intent, density=0.25))
+    high = synthesize_ornament(replace(intent, density=0.85))
+    assert not any(c.dw == 0 and c.shape == "stairs" for c in low.cells)
+    assert {(c.du, c.dv, c.half) for c in high.cells if c.dw == 0 and c.shape == "stairs"} == {
+        (u, v, half) for u in range(1, 6) for v, half in ((1, "top"), (3, "bottom"))
+    }
+    assert place_ornament(_wall(high), _FRAME, high).failure is None
 
 
 @pytest.mark.parametrize(("pixels", "accepted"), ((15, False), (16, True)))

@@ -26,11 +26,21 @@ def _field(
     phase = rng.random()
     motif = intent.motif
     profile = rng.choice(("linear", "convex", "concave", "segmental"))
+    rotational = intent.symmetry == "rotational"
+    keystone_spring = max(height - 2, height // 2 + 1) if rotational else height - 2
     arch = ()
     if motif == "blind_arch":
-        arch = sample_curve_profile_2d(
+        curve = sample_curve_profile_2d(
             width, height - 2, rng.choice(("semicircular", "pointed", "segmental")),
             sagitta=0.25 + 0.65 * phase,
+        )
+        arch = tuple(
+            height - 1 if abs(2 * u - width + 1) < 2
+            else min(height - 1, max(
+                keystone_spring if abs(2 * u - width + 1) < 4 else 1,
+                1 + round(curve[min(u, width - 1 - u)] + bias * 3),
+            ))
+            for u in range(width)
         )
     ray_u, ray_v = rng.uniform(0.50, 1.05), rng.uniform(0.50, 1.05)
 
@@ -47,18 +57,35 @@ def _field(
             foot = 1.60 - (0.26 + phase * 1.03) * abs(x) - 2.2 * t
             return max(arm, brace, foot)
         if motif == "crest":
-            peak = eval_curve_profile(abs(x), profile, power=power)
-            if phase >= 0.5:
-                side_peak = eval_curve_profile(abs(abs(x) - 0.67) * 2, "pointed")
-                peak = max(peak, (0.58 + phase * 0.25) * side_peak)
-            return 0.99 + 0.9 * (peak - t) - 0.36 * abs(x) * t + bias
+            edge = min(u, width - 1 - u)
+            valley = round((height - 3) * (0.12 + 0.48 * phase))
+            if abs(2 * u - width + 1) < 2:
+                summit = height - 1
+            elif edge == max(0, (width - 5) // 4):
+                summit = min(height - 2, valley + 1 + (power > 2.2))
+            else:
+                summit = valley
+            if v > summit:
+                return 0.0
+            if v == summit:
+                return 0.74 + phase * 0.54 + bias / 2
+            return 1.40 + bias - abs(x) * (0.15 + phase / 4)
         if motif == "blind_arch":
-            crown = 1 + arch[u]
-            if phase > 0.67 and abs(x) < 0.6:
-                crown = min(height - 1, crown + (abs(x) < 0.2))
-            rim = 1.63 - (0.52 + bias) * abs(v - crown)
-            pier = 1.53 - (1.7 + phase) * (1 - abs(x) - 1 / width) if v <= crown else 0
-            return max(rim, pier)
+            crown = arch[u]
+            spring = min(arch[max(0, u - 1)], arch[min(width - 1, u + 1)], crown)
+            center = abs(2 * u - width + 1) < 2
+            edge = min(u, width - 1 - u)
+            if center:
+                spring = max(spring, keystone_spring)
+            if rotational and edge == 0 and v > crown:
+                return 1.10 + bias
+            if not center and edge == 1 and v == 0 and power > 1.7:
+                return 0.75 + phase * 0.26
+            if v > crown or (edge > 0 and v < max(1, spring)):
+                return 0.0
+            if v == crown:
+                return 0.96 + phase * 0.29 + bias + (0.40 if center else 0.0)
+            return 1.16 + phase / 3 + bias - 0.08 * v
         if motif == "rosette":
             radius = (1 - phase) * (abs(x) + abs(y)) + phase * max(abs(x), abs(y))
             petal = eval_curve_profile(radius, profile, power=power)
@@ -76,7 +103,7 @@ def _field(
 
     # 回転指定では上下にも同じ輪郭を展開する。
     return tuple(
-        tuple(reach(u, max(v, height - 1 - v) if intent.symmetry == "rotational" else v)
+        tuple(reach(u, max(v, height - 1 - v) if rotational else v)
               for u in range(width))
         for v in range(height)
     )
@@ -96,7 +123,7 @@ def _section(
         upper = 2 * v > height - 1
         half = "top" if slope_v > 0 or (slope_v == 0 and upper) else "bottom"
     facing = "back"
-    if intent.motif == "rosette" and abs(slope_u) > abs(slope_v) + 0.18:
+    if intent.motif in ("rosette", "crest", "blind_arch") and abs(slope_u) > abs(slope_v) + 0.18:
         facing = "right" if slope_u > 0 else "left"
     if intent.symmetry == "asymmetric_right":
         u = width - 1 - u

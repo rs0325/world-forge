@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from worldforge.ir.ornament import (
     DecorIntent,
     OrnamentCell,
@@ -9,14 +11,14 @@ from worldforge.ir.ornament import (
     deterministic_rng,
     register_ornament_generator,
 )
-from worldforge.ir.primitives import eval_curve_profile
 
-_CURVES = {
-    "overhang": "concave",
-    "plinth": "convex",
-    "cyma": "segmental",
-    "torus_band": "semicircular",
-}
+
+def _bevel(
+    u: int, v: int, w: int, half: Literal["top", "bottom"],
+    *, slab: bool = False, primary: bool = True, facing: Literal["front", "back"] = "back",
+) -> OrnamentCell:
+    shape = ("slab_top" if half == "top" else "slab_bottom") if slab else "stairs"
+    return OrnamentCell(u, v, w, shape, "trim", None if slab else facing, half, is_primary=primary)
 
 
 def _spec(
@@ -36,7 +38,7 @@ def _spec(
 
 
 def _sweep_index(u: int, width: int, symmetry: str) -> int:
-    if symmetry == "mirror":
+    if symmetry in ("auto", "mirror"):
         return min(u, width - 1 - u)
     if symmetry == "asymmetric_right":
         return width - 1 - u
@@ -44,72 +46,54 @@ def _sweep_index(u: int, width: int, symmetry: str) -> int:
 
 
 def generate_profile(intent: DecorIntent) -> OrnamentSpec:
-    """曲線断面を掃引し、主輪郭を保ったまま密度に応じて細部を加える。"""
+    """全幅のモールディングを通し、歯飾りと面取りを対称な単位で加える。"""
     assert intent.size is not None
     width, height = intent.size
     rng = deterministic_rng(f"profile.{intent.motif}", intent.seed)
-    power = rng.uniform(1.1, 3.4)
-    sagitta = rng.uniform(0.25, 0.85)
     rhythm = rng.choice(("continuous", "dentil", "spaced")) if intent.rhythm == "auto" else intent.rhythm
     period = rng.randint(2, 4)
     phase = rng.randrange(period)
-    depth = intent.depth if intent.depth is not None else rng.randint(1, 2)
-    bias = rng.uniform(-0.25, 0.55)
+    depth = intent.depth or 2
+    slab = rng.choice((False, True))
+    motif = intent.motif
     cells: list[OrnamentCell] = []
     details: dict[int, list[OrnamentCell]] = {}
     for v in range(height):
-        reach = []
-        for sample in (0.25, 0.75):
-            t = (v + sample) / height
-            if intent.motif == "overhang":
-                t = 1 - t
-            elif intent.motif == "torus_band":
-                t = abs(2 * t - 1)
-            elif intent.motif == "cyma":
-                t = 2 * t if t < 0.5 else 2 - 2 * t
-            curve = eval_curve_profile(t, _CURVES[intent.motif], power=power, sagitta=sagitta)
-            reach.append(min(depth, max(0.0, depth * curve + bias)))
-        if max(reach) < 0.5:
-            reach[reach.index(max(reach))] = 0.5
+        lower = 2 * v < height - 1
+        upper = 2 * v > height - 1
+        half: Literal["bottom", "top"] = "top" if lower else "bottom"
+        solid = (
+            (motif == "overhang" and not lower)
+            or (motif == "plinth" and not upper)
+            or (motif in ("cyma", "torus_band") and not (lower or upper))
+        )
         for u in range(width):
             sweep = _sweep_index(u, width, intent.symmetry)
             if intent.symmetry == "rotational" and v >= height / 2:
                 sweep = width - 1 - u
             elif intent.symmetry == "glide":
                 sweep += v
-            tooth = (sweep + phase) % period < (2 if rhythm == "dentil" and period == 4 else 1)
-            if rhythm == "spaced" and v > 0 and not tooth:
+            facing = "front" if motif == "cyma" and upper else "back"
+            cells.append(OrnamentCell(u, v, 1, "full", "trim") if solid else _bevel(u, v, 1, half, facing=facing))
+            if depth == 1:
                 continue
-            lower, upper = reach
-            if rhythm == "dentil" and v == 0:
-                if tooth:
-                    lower, upper = max(lower, 0.75), max(upper, 0.75)
-                else:
-                    lower, upper = 0.5, 0.0
-            for w in range(1, depth + 1):
-                front = w - 0.5
-                bottom_fills = lower >= front
-                top_fills = upper >= front
-                if not (bottom_fills or top_fills):
-                    continue
+            ledge = (motif == "overhang" and v == height - 1) or (motif == "plinth" and v == 0)
+            if ledge:
+                cells.append(_bevel(u, v, 2, "bottom" if motif == "overhang" else "top", slab=True))
+            elif motif != "torus_band" or v in (0, height - 1):
                 detail = (
-                    (rhythm == "dentil" and height > 1 and v == 0 and not tooth)
-                    or (rhythm == "spaced" and v > 0)
-                    or (rhythm == "continuous" and w > 1)
+                    OrnamentCell(u, v, 2, "full", "trim", is_primary=False)
+                    if motif == "torus_band" and not (lower or upper)
+                    else _bevel(u, v, 2, half, slab=slab, primary=False)
                 )
-                target = details.setdefault(sweep, []) if detail else cells
-                if bottom_fills and top_fills:
-                    target.append(OrnamentCell(u, v, w, "full", "trim", is_primary=not detail))
-                else:
-                    half = "bottom" if bottom_fills else "top"
-                    # ハーフは高さ方向の片側を占め、奥行きは常に1マス。
-                    if min(lower, upper) >= w - 0.75:
-                        target.append(OrnamentCell(u, v, w, "stairs", "trim", "back", half, is_primary=not detail))
-                    else:
-                        shape = "slab_bottom" if bottom_fills else "slab_top"
-                        target.append(OrnamentCell(u, v, w, shape, "trim", half=half, is_primary=not detail))
+                details.setdefault(sweep, []).append(detail)
     count = int(len(details) * intent.density + 0.5)
-    for sweep in sorted(details)[:count]:
+    tooth_width = 2 if rhythm == "dentil" and period == 4 else 1
+    order = sorted(details, key=lambda u: (
+        (u + phase) % period // tooth_width if rhythm != "continuous" else 0,
+        abs(width - 1 - 2 * u) if rhythm != "spaced" else u,
+    ))
+    for sweep in order[:count]:
         cells.extend(details[sweep])
     return _spec(intent, cells, 1, (("rhythm", rhythm), ("period", period)))
 
@@ -122,18 +106,21 @@ def generate_relief(intent: DecorIntent) -> OrnamentSpec:
     rng = deterministic_rng(f"relief.{motif}", intent.seed)
     depth = intent.depth or rng.randint(1, 2)
     period = rng.randint(2, 4)
-    phase = rng.randrange(period)
-    axis = rng.choice(("vertical", "horizontal"))
     carved = intent.relief_mode == "carved" or (
         intent.relief_mode == "auto" and motif in ("recessed", "coffered", "fluted", "boss_niche")
     )
-    inset = rng.choice((0, 1))
-    boss_width = rng.randint(0, max(0, (width - 4) // 2))
-    boss_height = rng.randint(0, max(0, (height - 3) // 2))
+    wide = rng.choice((False, True))
+    crossbar = rng.choice((False, True))
+    boss_width = int(wide and width >= 7)
+    boss_height = int(crossbar and height >= (5 if motif == "raised" else 7))
+    if motif == "raised" and width >= 5:
+        boss_width += 1
+    high_density = intent.density >= 2 / 3
     cells: list[OrnamentCell] = []
-    detail: list[OrnamentCell] = []
+    details: dict[tuple[int, int], list[OrnamentCell]] = {}
     has_carving = False
     for v in range(height):
+        row = 2 * v - height + 1
         for u in range(width):
             edge_u = min(u, width - 1 - u)
             edge_v = min(v, height - 1 - v)
@@ -143,52 +130,49 @@ def generate_relief(intent: DecorIntent) -> OrnamentSpec:
                 sweep = width - 1 - u
             elif intent.symmetry == "glide":
                 sweep += v
-            boss = abs(2 * u - width + 1) <= 2 * boss_width + 1 and abs(2 * v - height + 1) <= 2 * boss_height + 1
-            band = (sweep + phase) % period == 0
-            flute_position = v if axis == "horizontal" else sweep
-            flute = (flute_position + phase) % period
+            center_u = abs(2 * u - width + 1)
+            boss = center_u <= 2 * boss_width + 1 and abs(row) <= 2 * boss_height + 1
+            sideways = 2 * sweep - width + 1
+            mullion = abs(sideways) < 2 if not wide or width < 7 else 2 <= abs(sideways) <= 3
+            transom = crossbar and abs(row) < 2
+            groove = min(sweep, width - 1 - sweep) % 2 == 1
             panel = {
-                "recessed": edge_u > inset or edge_v > 1,
-                "raised": not boss and (band or edge_v > inset),
-                "coffered": not band and (v + phase) % period != 0,
-                "fluted": flute != 0,
+                "recessed": True,
+                "raised": not boss if carved else boss,
+                "coffered": not (mullion or transom),
+                "fluted": groove,
                 "boss_niche": not boss,
             }[motif]
             if not rim and panel and carved:
                 has_carving = True
-                cells.append(OrnamentCell(u, v, -depth, "full", "wall", is_backing=True))
-                for w in range(-depth + 1, 1):
-                    if motif == "fluted" and axis == "horizontal" and w == 0:
-                        half = "bottom" if (flute_position // period + flute) % 2 else "top"
-                        cells.append(OrnamentCell(u, v, w, "stairs", "secondary", "back", half))
-                    else:
-                        cells.append(OrnamentCell(u, v, w, "air", "wall"))
+                pocket_depth = 1 if motif == "recessed" and min(edge_u, edge_v) == 1 else depth
+                cells.append(OrnamentCell(u, v, -pocket_depth, "full", "secondary", is_backing=True))
+                cells.extend(OrnamentCell(u, v, w, "air", "wall") for w in range(1 - pocket_depth, 0))
+                shoulder = motif == "recessed" and edge_v == 1 and row != 0
+                if shoulder and high_density:
+                    cells.append(_bevel(u, v, 0, "top" if row < 0 else "bottom", primary=False))
+                else:
+                    cells.append(OrnamentCell(u, v, 0, "air", "wall", is_primary=not shoulder))
                 continue
-            if carved:
-                role = "trim" if rim else "secondary"
-                cells.append(OrnamentCell(u, v, 0, "full", role))
-                if not rim and motif == "boss_niche" and boss:
-                    cells.append(OrnamentCell(u, v, 1, "full", "accent"))
-                elif rim or band:
-                    detail.append(OrnamentCell(u, v, 1, "slab_bottom", "accent", is_primary=False))
-            elif rim or not panel or motif == "fluted":
-                if motif == "fluted" and not rim and not panel:
-                    facing = "back" if axis == "horizontal" else ("left" if flute_position % 2 else "right")
-                    half = "top" if axis == "horizontal" and flute_position % 2 else "bottom"
-                    cells.append(OrnamentCell(u, v, 1, "stairs", "secondary", facing, half))
-                elif not panel or rim:
-                    span = depth if not rim and boss else 1
-                    for w in range(1, span + 1):
-                        cells.append(OrnamentCell(u, v, w, "full", "trim" if rim else "secondary"))
-                    detail.append(OrnamentCell(u, v, span + 1, "slab_top", "accent", is_primary=False))
-            else:
-                detail.append(OrnamentCell(u, v, 1, "slab_bottom", "accent", is_primary=False))
-    rng.shuffle(detail)
-    # 同じモチーフとシードの密度を上げると、主輪郭を保ったまま飾りが追加される。
-    if not carved and intent.depth is not None:
-        detail = [cell for cell in detail if cell.dw <= depth]
-    cells.extend(detail[:round(len(detail) * intent.density)])
-    metadata = (("groove_axis", axis), ("period", period)) if motif == "fluted" else (("period", period),)
+            role = "secondary" if not rim and (panel or motif == "raised") else "trim"
+            cells.append(OrnamentCell(u, v, 0, "full", role))
+            raised = not rim and boss and motif in ("raised", "boss_niche")
+            if raised:
+                cells.append(OrnamentCell(u, v, 1, "full", "accent"))
+                if motif == "raised" and depth == 2 and high_density and width >= 5 and center_u <= 2 and abs(row) < 2:
+                    cells.append(OrnamentCell(u, v, 2, "full", "trim", is_primary=False))
+                continue
+            if edge_v == 0 or (rim and wide) or (not panel and not carved):
+                if row == 0:
+                    continue
+                half = "bottom" if row > 0 else "top"
+                details.setdefault((edge_u, edge_v), []).append(
+                    _bevel(u, v, 1, half, slab=wide, primary=False,
+                           facing="front" if motif == "raised" and period == 4 else "back"))
+    order = sorted(details, key=lambda p: (p[1], abs(p[0] - (period - 2)), p[0]))
+    for key in order[:round(len(order) * intent.density)]:
+        cells.extend(details[key])
+    metadata = (("groove_axis", "vertical"), ("period", 2)) if motif == "fluted" else (("period", period),)
     return _spec(intent, cells, depth + 1 if has_carving else 1, metadata)
 
 

@@ -55,11 +55,16 @@ def _measure(
     if mode == "flat_inlay":
         assert all(c.dw == 0 and c.role in ("accent", "secondary") for c in spec.cells)
     if mode == "carved":
+        assert not result.carved_cells
+        assert spec.required_host_thickness == 2
         backs = {(c.du, c.dv): c for c in spec.cells if c.is_backing}
         assert backs.keys() == {(c.du, c.dv) for c in spec.cells if c.dw == 0}
+        assert all(c.dw == 0 and c.shape == "stairs" and c.role in {"trim", "secondary"}
+                   for c in spec.cells if not c.is_backing)
         for cell in backs.values():
-            assert cell.dw in (-1, -2)
+            assert (cell.dw, cell.shape, cell.role) == (-1, "full", "secondary")
             state = decorated.get(_FRAME.to_world(cell.du, cell.dv, cell.dw))
+            assert state.id != base.id
             record = index.get(state.id)
             assert not record.translucent and not record.has_cutout
             shape = index.visual_shape(state)
@@ -96,16 +101,27 @@ def test_pattern_seed_and_density_sweep(motif, mode):
         intent = DecorIntent("pattern", motif, relief_mode=mode, seed=seed)
         masks = []
         primary = []
+        density_signatures = []
         for density in _DENSITIES:
             spec = synthesize_ornament(replace(intent, density=density))
             report = _measure(spec)
             _assert_quality(report, mode)
             masks.append({(c.du, c.dv) for c in spec.cells})
             primary.append({c for c in spec.cells if c.is_primary})
+            density_signatures.append(report.shape_signature)
+            if motif in ("rosette", "lattice"):
+                points = masks[-1]
+                width, height = spec.nominal_size
+                assert {(width - 1 - u, v) for u, v in points} == points
+                assert {(u, height - 1 - v) for u, v in points} == points
+                assert any((u, v) not in points for u in range(1, width - 1) for v in range(1, height - 1))
+                assert report.mirror_symmetry_error == 0.0
             if density == 0.55:
                 signatures.append(report.shape_signature)
         assert primary[0] == primary[1] == primary[2], (motif, mode, seed)
         assert masks[0] <= masks[1] <= masks[2] and masks[0] < masks[2], (motif, mode, seed)
+        if mode == "bas_relief":
+            assert len(set(density_signatures)) == len(_DENSITIES), (motif, seed)
     assert compute_ornament_diversity(signatures).unique_shape_count >= 6
 
 
@@ -168,6 +184,13 @@ def test_pattern_auto_and_normalized_flat_inlay_alias():
     assert motifs == set(PATTERN_MOTIFS)
     assert modes == set(_MODES)
 
+
+@pytest.mark.parametrize("motif", PATTERN_MOTIFS)
+def test_pattern_auto_mode_is_independent_of_density(motif):
+    for seed in range(16):
+        intent = DecorIntent("pattern", motif, seed=seed)
+        assert len({dict(synthesize_ornament(replace(intent, density=d)).metadata)["relief_mode"]
+                    for d in _DENSITIES}) == 1
 
 
 def test_pattern_rotations_and_glide():
