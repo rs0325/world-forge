@@ -91,6 +91,61 @@ def test_sculpt_seed_and_density_sweep(motif):
     assert compute_ornament_diversity(signatures).unique_shape_count >= 6
 
 
+@pytest.mark.parametrize(("motif", "size"), (
+    ("blind_arch", (11, 9)), ("corbel", (5, 5)), ("bracket", (5, 5)),
+    ("crest", (11, 7)), ("rosette", (9, 9)), ("scroll", (11, 7)),
+))
+def test_architectural_sculpt_profiles(motif, size):
+    width, height = size
+    signatures = set()
+    for seed in range(16):
+        intent = DecorIntent("sculpt", motif, seed=seed, size=size)
+        primary = None
+        previous = set()
+        for density in _DENSITIES:
+            spec = synthesize_ornament(replace(intent, density=density))
+            assert all(c.dw >= 1 for c in spec.cells)
+            contour = {c for c in spec.cells if c.is_primary}
+            if primary is None:
+                primary = contour
+            assert contour == primary
+            detail = set(spec.cells) - contour
+            assert previous < detail
+            previous = detail
+            report = _measure(spec)
+            assert report.pinhole_count == report.end_grain_exposed_count == 0
+            if density == 0.55:
+                shape = report.shape_signature
+                mirrored = tuple(sorted((shape.width_px - 1 - u, v, solid, cut)
+                                        for u, v, solid, cut in shape.columns))
+                signatures.add(hash(min(shape.columns, mirrored)))
+                del shape, mirrored
+            del report
+
+            if motif == "blind_arch":
+                assert not any(2 <= c.du < width - 2 and c.dv < height // 2 for c in spec.cells)
+                assert any(c.dv == height - 1 and c.role == "accent" for c in spec.cells)
+            elif motif in ("corbel", "bracket"):
+                cap = {c.du for c in contour if c.dv == height - 1 and c.dw == 2 and c.shape == "full"}
+                assert cap == set(range(width))
+                assert max(c.dw for c in spec.cells if c.dv == 0) == 1
+            elif motif == "crest":
+                assert {c.du for c in contour if c.dv == 0 and c.shape == "full"} == set(range(width))
+                assert {c.du for c in contour if c.dv == height - 1} == {width // 2}
+            elif motif == "rosette":
+                assert any(c.du == width // 2 and c.dv == height // 2 and c.dw == 2 and c.role == "accent"
+                           for c in contour)
+    assert len(signatures) >= 6
+
+
+def test_architectural_crest_supported_by_parapet_cap():
+    spec = synthesize_ornament(DecorIntent("sculpt", "crest", seed=4, size=(11, 7), density=0.85))
+    volume = BlockVolume()
+    for u in range(11):
+        volume.set(_FRAME.to_world(u, 0, 0), BlockState.of("stone_bricks"))
+    assert place_ornament(volume, _FRAME, spec).failure is None
+
+
 def test_auto_registration_and_selection():
     assert get_ornament_generator("sculpt") is generate_sculpt_ornament
     for seed in range(16):
@@ -141,8 +196,9 @@ def test_invalid_sculpt_intent(motif, symmetry):
 
 
 @pytest.mark.parametrize("seed", range(16))
-def test_scroll_handedness_after_linking(seed):
-    intent = DecorIntent("sculpt", "scroll", density=0.85, seed=seed)
+@pytest.mark.parametrize("size", (None, (11, 7)))
+def test_scroll_handedness_after_linking(seed, size):
+    intent = DecorIntent("sculpt", "scroll", density=0.85, seed=seed, size=size)
     left = _measure(synthesize_ornament(intent)).shape_signature
     right = _measure(synthesize_ornament(replace(intent, symmetry="asymmetric_right"))).shape_signature
     assert right.columns == tuple(sorted((left.width_px - 1 - u, v, solid, cut)
@@ -163,9 +219,10 @@ def test_sculpt_explicit_symmetry(motif, symmetry):
 @pytest.mark.parametrize("material", (
     "stone_bricks", "stripped_oak_log", "deepslate_bricks", "waxed_weathered_cut_copper", "sandstone", "terracotta",
 ))
-def test_sculpt_material_harmony(material):
+@pytest.mark.parametrize("size", (None, (11, 7)))
+def test_sculpt_material_harmony(material, size):
     idx = default_block_index()
-    spec = synthesize_ornament(DecorIntent("sculpt", "crest", seed=4))
+    spec = synthesize_ornament(DecorIntent("sculpt", "crest", seed=4, size=size))
     report = _measure(spec, material)
     assert report.end_grain_exposed_count == report.non_waxed_copper_count == 0
     if material == "terracotta":
@@ -185,5 +242,5 @@ def test_sculpt_material_harmony(material):
         if record.shape != "full":
             shaped.add(full)
     assert shaped
-    if material == "sandstone":
+    if material == "sandstone" and size is None:
         assert shaped == {"minecraft:sandstone"}
