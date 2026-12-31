@@ -15,10 +15,15 @@ from typing import Any
 
 import numpy as np
 
+from worldforge.blockdata.geometry import contact_pixels
 from worldforge.blockdata.index import BlockIndex, default_block_index
-from worldforge.contracts.types import BlockPhysicalShape
+from worldforge.contracts.types import OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.micro_ops import (
     ProfileElement,
+    _is_full_opaque,
+    _linked_states,
+    _prepare_states,
+    _write_cell,
     profile_sweep,
     relief_recess,
     surface_pattern,
@@ -73,41 +78,6 @@ COMPOUND_PROMOTION_DENSITY: float = 0.65
 PLAIN_WALL_BAY_DENSITY: float = 0.35
 
 _AIR_IDS: frozenset[str] = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
-_NON_HOST_WALL_SUFFIXES: tuple[str, ...] = (
-    "_pane",
-    "_door",
-    "_trapdoor",
-    "_stairs",
-    "_slab",
-    "_fence",
-    "_wall",
-    "_leaves",
-    "_carpet",
-    "_sign",
-)
-_NON_HOST_WALL_NAMES: frozenset[str] = frozenset(
-    {
-        "air",
-        "cave_air",
-        "void_air",
-        "water",
-        "lava",
-        "iron_bars",
-        "glass",
-        "tinted_glass",
-        "lantern",
-        "soul_lantern",
-        "torch",
-        "wall_torch",
-        "vine",
-        "short_grass",
-        "fern",
-        "campfire",
-        "soul_campfire",
-        "snow",
-    }
-)
-
 _DEFAULT_BUILDING_PROFILE_DATA: dict[str, Any] = {
     "shaderPreset": "timber_cottage",
     "shaderMix": [0.0, 0.20, 0.55, 0.85, 1.0],
@@ -367,14 +337,12 @@ def _is_empty_cell(volume: BlockVolume, pos: Vec3) -> bool:
     return st is None or st.id in _AIR_IDS
 
 
-def _is_full_wall_support(state: BlockState | None) -> bool:
-    """自動装飾の壁面アンカーとして安全なフルブロック支持か判定する。"""
-    if state is None:
-        return False
-    name = state.id.partition(":")[2]
-    if name in _NON_HOST_WALL_NAMES:
-        return False
-    return not name.endswith(_NON_HOST_WALL_SUFFIXES)
+def _is_full_wall_support(state: BlockState | None, index: BlockIndex | None = None) -> bool:
+    """6 面が不透過かつ全面支持できる壁面アンカーを判定する。"""
+    return _is_full_opaque(state, index if index is not None else default_block_index())
+
+
+_UnitCell = tuple[BlockState, str | None] | tuple[BlockState, str | None, CellAttributes]
 
 
 class _UnitProbeVolume:
@@ -382,7 +350,7 @@ class _UnitProbeVolume:
 
     def __init__(self, base: BlockVolume) -> None:
         self._base = base
-        self.pending: dict[Vec3, tuple[BlockState, str | None]] = {}
+        self.pending: dict[Vec3, _UnitCell] = {}
 
     def get(self, pos: Vec3) -> BlockState | None:
         hit = self.pending.get(pos)
@@ -396,6 +364,12 @@ class _UnitProbeVolume:
             return hit[1]
         return self._base.source_id_at(pos)
 
+    def attributes(self, pos: Vec3) -> CellAttributes:
+        hit = self.pending.get(pos)
+        if hit is not None and len(hit) == 3:
+            return hit[2]
+        return self._base.attributes(pos)
+
     def bounds(self) -> AABB | None:
         return self._base.bounds()
 
@@ -407,7 +381,7 @@ class _UnitProbeVolume:
         *,
         source_id: str | None = None,
     ) -> None:
-        self.pending[pos] = (state, source_id)
+        self.pending[pos] = (state, source_id, attrs if attrs is not None else self.attributes(pos))
 
 
 def _collect_protected_clearances(
@@ -453,90 +427,97 @@ def _collect_concave_pocket_xz(
 
 def _constrain_unit(
     volume: BlockVolume,
-    pending: dict[Vec3, tuple[BlockState, str | None]],
+    pending: dict[Vec3, _UnitCell],
     constraints: PlacementConstraints,
 ) -> bool:
     """ユニットの仮配置に対して各候補を検証し、銅の錆止めをそろえる。"""
-    index = default_block_index()
-    proposed = {pos: constraints.copper_variant(state, index) for pos, (state, _) in pending.items()}
-    for pos, state in proposed.items():
-        neighbors = {
-            face: neighbor for face, delta in DIRECTIONS.items()
-            if (neighbor := proposed.get(pos + delta) or volume.get(pos + delta)) is not None
-        }
-        if not constraints.allows_candidate(state, index, neighbors=neighbors):
-            return False
-    pending.update((pos, (state, pending[pos][1])) for pos, state in proposed.items())
+    proposed = _prepare_states(
+        volume, {pos: entry[0] for pos, entry in pending.items()}, constraints, None, set(),
+    )
+    if not proposed:
+        return False
+    _update_unit_states(pending, proposed)
     return True
+
+
+def _update_unit_states(pending: dict[Vec3, _UnitCell], states: Mapping[Vec3, BlockState]) -> None:
+    for pos, state in states.items():
+        entry = pending[pos]
+        pending[pos] = (state, entry[1], entry[2]) if len(entry) == 3 else (state, entry[1])
 
 
 def _can_commit_unit(
     volume: BlockVolume,
-    pending: dict[Vec3, tuple[BlockState, str | None]],
+    pending: dict[Vec3, _UnitCell],
     protected: Sequence[AABB],
     *,
     allow_overwrite: frozenset[Vec3] = frozenset(),
     forbidden_xz: frozenset[tuple[int, int]] = frozenset(),
     constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
 ) -> bool:
-    """ユニット全セルが一括配置可能（空き・非クリアランス・非入隅・支持/生存則満足）か検証する。"""
+    """予約と衝突せず、すべての装飾セルが面接触で既存の壁に繋がることを確認する。"""
+    from worldforge.verify.contact import has_canonical_support
+
     if not pending:
         return False
-
-    has_anchor_to_base = False
-    for pos, (state, _) in pending.items():
-        if forbidden_xz and (pos.x, pos.z) in forbidden_xz:
-            return False
-        if _pos_in_clearances(pos, protected):
-            return False
-        if pos not in allow_overwrite and not _is_empty_cell(volume, pos):
-            return False
-
-        name = state.id.partition(":")[2]
-        # 吊下げランタンは直上がユニット内または既存ボリュームの支持であること
-        if name in ("lantern", "soul_lantern") and state.get("hanging") == "true":
-            above_pos = pos + Vec3(0, 1, 0)
-            above_st = pending[above_pos][0] if above_pos in pending else volume.get(above_pos)
-            if above_st is None or above_st.id in _AIR_IDS:
-                return False
-            above_name = above_st.id.partition(":")[2]
-            if not (
-                _is_full_wall_support(above_st)
-                or above_name.endswith(("_fence", "_wall"))
-                or above_name in ("chain", "iron_bars")
-            ):
-                return False
-
-        # ユニット全体として既存ボリュームのフルブロック支持に面接触しているか確認
-        for delta in DIRECTIONS.values():
-            nbr_pos = pos + delta
-            if nbr_pos in pending:
-                continue
-            nbr_st = volume.get(nbr_pos)
-            if _is_full_wall_support(nbr_st):
-                # 下向きにのみ接触するハーフ下付き等は注意だが、フルブロックとの6近傍接触は
-                # 階段・ハーフ・フェンス・塀・土・トラップドアいずれも有効支持になる
-                has_anchor_to_base = True
-                break
-
-    if not has_anchor_to_base:
-        return False
-
-    # 各セルがユニット内セルまたは既存フルブロックと 6 近傍連結していること（孤立セル禁止）
     for pos in pending:
-        connected = False
-        for delta in DIRECTIONS.values():
-            nbr_pos = pos + delta
-            if nbr_pos in pending:
-                connected = True
-                break
-            if _is_full_wall_support(volume.get(nbr_pos)):
-                connected = True
-                break
-        if not connected:
+        if (
+            (pos.x, pos.z) in forbidden_xz or _pos_in_clearances(pos, protected)
+            or volume.attributes(pos).reserved
+            or (pos not in allow_overwrite and not _is_empty_cell(volume, pos))
+        ):
             return False
 
-    return constraints is None or _constrain_unit(volume, pending, constraints)
+    index = index if index is not None else default_block_index()
+    states = {pos: entry[0] for pos, entry in pending.items()}
+    if constraints is not None:
+        linked = _prepare_states(volume, states, constraints, index, set())
+        if not linked:
+            return False
+    else:
+        locked = {pos for pos, state in states.items() if state.id.endswith("_stairs")}
+        linked = _linked_states(volume, states, locked)
+
+    edges: dict[Vec3, list[Vec3]] = {pos: [] for pos in linked}
+    grounded: set[Vec3] = set()
+    for pos, state in linked.items():
+        if state.id in _AIR_IDS or index.get(state.id) is None:
+            return False
+        shape = index.visual_shape(state)
+        for face, delta in DIRECTIONS.items():
+            neighbor_pos = pos + delta
+            neighbor = linked.get(neighbor_pos)
+            in_unit = neighbor is not None
+            if neighbor is None:
+                neighbor = volume.get(neighbor_pos)
+                if not _is_full_wall_support(neighbor, index):
+                    continue
+            assert neighbor is not None
+            if index.get(neighbor.id) is None:
+                continue
+            pixels = contact_pixels(shape, face, index.visual_shape(neighbor))
+            if (
+                pixels < 16 and not has_canonical_support(state, face, pixels)
+                and not has_canonical_support(neighbor, OPPOSITE_FACE[face], pixels)
+            ):
+                continue
+            if in_unit:
+                edges[pos].append(neighbor_pos)
+            else:
+                grounded.add(pos)
+
+    queue = list(grounded)
+    for pos in queue:
+        for neighbor in edges[pos]:
+            if neighbor not in grounded:
+                grounded.add(neighbor)
+                queue.append(neighbor)
+    if len(grounded) != len(pending):
+        return False
+    if constraints is not None:
+        _update_unit_states(pending, linked)
+    return True
 
 
 def _update_locked_stairs(
@@ -555,14 +536,15 @@ def _update_locked_stairs(
 
 def _commit_unit(
     volume: BlockVolume,
-    pending: Mapping[Vec3, tuple[BlockState, str | None]],
+    pending: Mapping[Vec3, _UnitCell],
     source_id: str,
     *,
     locked_stairs_out: set[Vec3] | None = None,
     locked_positions: Collection[Vec3] = (),
 ) -> int:
-    for pos, (state, _) in pending.items():
-        volume.set(pos, state, source_id=source_id)
+    for pos, entry in pending.items():
+        attrs = entry[2] if len(entry) == 3 else None
+        _write_cell(volume, pos, entry[0], "trim", None, source_id, attrs)
     _update_locked_stairs(locked_stairs_out, pending.keys(), locked_positions)
     return len(pending)
 
@@ -1212,7 +1194,7 @@ def _apply_plain_wall_bay_allocations(
         for face in sorted(plain_faces):
             for span in _split_straight_spans(face, straight_by_face[face]):
                 for group in _symmetric_bay_groups(len(span), bay_spacing):
-                    group_pending: dict[Vec3, tuple[BlockState, str | None]] = {}
+                    group_pending: dict[Vec3, _UnitCell] = {}
                     group_locked: set[Vec3] = set()
                     group_cols: list[tuple[int, int]] = []
                     group_ok = True
@@ -2027,7 +2009,7 @@ def apply_building_decorations(
                         source_id=sid,
                     )
                     # 開口・縁取り非干渉の無地外壁セルのみ抽出して安全に適用
-                    filtered_pending: dict[Vec3, tuple[BlockState, str | None]] = {}
+                    filtered_pending: dict[Vec3, _UnitCell] = {}
                     for pos, entry in probe.pending.items():
                         out_pos = pos + out_delta
                         if (

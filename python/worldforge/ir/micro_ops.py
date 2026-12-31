@@ -13,9 +13,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
+from functools import lru_cache
 
+from worldforge.blockdata.index import BlockIndex, default_block_index
+from worldforge.contracts.types import OPPOSITE_FACE
+from worldforge.ir.auto_state import AutoStateLinker, _auto_kind
+from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.parts import _derive_variant_id, resolve_role_block
 from worldforge.ir.primitives import (
     _cross,
@@ -26,9 +31,11 @@ from worldforge.ir.primitives import (
 from worldforge.ir.schema import ClearanceReservation, LocalFrame
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
-from worldforge.model.transform import HORIZONTAL, Transform
+from worldforge.model.transform import DIRECTIONS, HORIZONTAL, Transform
 from worldforge.model.vec import AABB, Vec3
-from worldforge.storage.volume import Volume
+from worldforge.storage.volume import BlockVolume, CellAttributes, Volume
+
+_AIR_IDS = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 
 _DEFAULT_ROLES: dict[str, str] = {
     "wall": "minecraft:stone_bricks",
@@ -180,6 +187,129 @@ def _extract_clearance_boxes(
 
 def _in_clearances(pos: Vec3, clearance_boxes: tuple[AABB, ...]) -> bool:
     return any(box.contains(pos) for box in clearance_boxes)
+
+
+def _is_protected(volume: Volume, pos: Vec3, clearance_boxes: tuple[AABB, ...]) -> bool:
+    return _in_clearances(pos, clearance_boxes) or bool(volume.attributes(pos).reserved)
+
+
+@lru_cache(maxsize=512)
+def _is_full_opaque(state: BlockState | None, index: BlockIndex) -> bool:
+    if state is None or state.id in _AIR_IDS:
+        return False
+    record = index.get(state.id)
+    return (
+        record is not None and not record.translucent and not record.has_cutout
+        and all(index.physical_shape(state).sturdy_faces)
+        and all(int(word) == 0xFFFFFFFFFFFFFFFF for word in index.visual_shape(state).vis_face16.flat)
+    )
+
+
+def _linked_states(
+    volume: Volume, states: Mapping[Vec3, BlockState], locked: Collection[Vec3] = (),
+) -> dict[Vec3, BlockState]:
+    if all(pos in locked or _auto_kind(state) is None for pos, state in states.items()):
+        return dict(states)
+    # 周辺の階段・チェストの状態解決にも必要な 2 セル分だけを一時コピーする。
+    near = set(states)
+    for _ in range(2):
+        near.update({p + delta for p in near for delta in DIRECTIONS.values()})
+    probe = BlockVolume()
+    for pos in near:
+        state = states.get(pos) or volume.get(pos)
+        if state is not None:
+            probe.set(pos, state)
+    AutoStateLinker().apply(probe, locked_positions=locked, target_positions=states.keys())
+    return {pos: probe.get(pos) or state for pos, state in states.items()}
+
+
+def _allowed_states(
+    volume: Volume,
+    states: Mapping[Vec3, BlockState],
+    constraints: PlacementConstraints,
+    index: BlockIndex,
+    explicit_shapes: set[Vec3] | None = None,
+) -> bool:
+    for pos, state in states.items():
+        if state.id in _AIR_IDS:
+            continue
+        record = index.get(state.id)
+        if record is None:
+            return False
+        explicit = explicit_shapes is not None and pos in explicit_shapes
+        if not explicit and record.shape == "slab" and (
+            state.get("type") or record.default_properties.get("type")
+        ) == "double":
+            return False
+        neighbors = {
+            face: neighbor for face, delta in DIRECTIONS.items()
+            if (neighbor := states.get(pos + delta) or volume.get(pos + delta)) is not None
+        }
+        if not constraints.allows_candidate(state, index, neighbors=neighbors):
+            return False
+        if record.shape == "trapdoor" and record.has_cutout and not explicit:
+            from worldforge.ir.shape_solver import _trapdoor_backing_face
+
+            face = _trapdoor_backing_face(state.with_defaults(record.default_properties))
+            backing = neighbors.get(face)
+            backing_record = index.get(backing.id) if backing is not None else None
+            if (
+                backing is None or backing_record is None
+                or backing_record.translucent or backing_record.has_cutout
+                or index.visual_shape(backing).face_pixel_count(OPPOSITE_FACE[face]) != 256
+            ):
+                return False
+    return True
+
+
+def _prepare_states(
+    volume: Volume,
+    states: dict[Vec3, BlockState],
+    constraints: PlacementConstraints | None,
+    index: BlockIndex | None,
+    locked: set[Vec3],
+    explicit_shapes: set[Vec3] | None = None,
+) -> dict[Vec3, BlockState]:
+    if constraints is None or not states:
+        return states
+    index = index if index is not None else default_block_index()
+    proposed = {pos: constraints.copper_variant(state, index) for pos, state in states.items()}
+    natural_stairs = constraints.survival_state_only or constraints.normal_placement_only
+    fixed = () if natural_stairs else locked
+    linked = _linked_states(volume, proposed, fixed)
+    if not _allowed_states(volume, linked, constraints, index, explicit_shapes):
+        return {}
+    if any(
+        state.id in constraints.denied_blocks or constraints.denied_tags & index.block_tags_for(state.id)
+        for state in states.values()
+    ):
+        return {}
+    if natural_stairs:
+        locked.clear()
+    return linked
+
+
+def _write_cell(
+    volume: Volume,
+    pos: Vec3,
+    state: BlockState,
+    role: str,
+    face: str | None,
+    source_id: str,
+    attrs: CellAttributes | None = None,
+) -> None:
+    previous = volume.attributes(pos)
+    incoming = previous if attrs is None else attrs
+    wood_axis_auto = state.id.endswith("_wood") and state.get("axis") is None
+    if wood_axis_auto:
+        old = volume.get(pos)
+        if old is not None and old.id.endswith("_wood") and (axis := old.get("axis")) is not None:
+            state = state.with_property("axis", axis)
+    merged = replace(
+        incoming, role=incoming.role or previous.role or role, face=incoming.face or previous.face or face,
+        axis_auto=incoming.axis_auto or previous.axis_auto or wood_axis_auto,
+    )
+    volume.set(pos, state, merged, source_id=source_id)
 
 
 def _effective_roles(roles: Mapping[str, str] | None) -> dict[str, str]:
@@ -335,6 +465,18 @@ class _ClearanceGuardedVolume:
         self._inner.set(pos, state, *args, **kwargs)  # type: ignore[arg-type]
 
 
+class _ReliefPlan:
+    def __init__(self, volume: Volume) -> None:
+        self.volume = volume
+        self.states: dict[Vec3, BlockState] = {}
+
+    def get(self, pos: Vec3) -> BlockState | None:
+        return self.states.get(pos) or self.volume.get(pos)
+
+    def set(self, pos: Vec3, state: BlockState, *, source_id: str) -> None:
+        self.states[pos] = state
+
+
 def relief_recess(
     volume: Volume,
     frame: LocalFrame,
@@ -354,16 +496,18 @@ def relief_recess(
     stepped: bool = True,
     auto_backing: bool = True,
     clearances: Sequence[ClearanceReservation | AABB] = (),
+    constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
     source_id: str = "micro_op.relief_recess",
 ) -> MicroOpResult:
     """張り出し・多段彫込み・0.5 マス陰影溝を一本化して生成する。
 
     段階 1 の ``primitives.generate_depth_relief``（非フルブロック背面を含む自動気密裏打ち）を
-    共用し、予約クリアランス AABB と重なる座標は削孔・裏打ち・配置のすべてで事前除外する。
+    共用する。裏打ちが必要な彫込みは予約と衝突すると棄却し、陰影溝は裏打ちと表面を対で確定する。
     ``mode="shadow_groove"`` では:
-    - ``groove_axis="vertical"``: 全段で外向き法線面が連続開口する埋め込み塀フルーティングを形成。
-    - ``groove_axis="horizontal"``: 背合わせ階段（または塀）による連続水平 0.5 マス陰影溝を形成し、
-      配置した階段座標を ``locked_stair_positions`` として返却する。
+    - ``groove_axis="vertical"``: 既定では埋め込み塀を使う。配置制約付きの自動選択では階段を使う。
+    - ``groove_axis="horizontal"``: 背合わせ階段（または塀）による連続水平 0.5 マス陰影溝を形成する。
+    配置制約で通常配置またはサバイバル状態を要求する場合、階段は隣接セルに応じて更新できる状態にする。
     """
     if width < 1:
         raise WorldForgeError(f"width は 1 以上が必要です: {width}")
@@ -380,146 +524,96 @@ def relief_recess(
     back_state = _to_block_state(backing_block) if backing_block is not None else base_state
     relief_origin = _relief_origin_for_frame(frame, u0, v0, w0, width)
 
-    guarded: _ClearanceGuardedVolume | None = (
-        _ClearanceGuardedVolume(volume, clearance_boxes) if clearance_boxes else None
-    )
-    target_vol: Volume = guarded if guarded is not None else volume  # type: ignore[assignment]
+    index = index if index is not None else default_block_index()
+    plan = _ReliefPlan(volume)
+    locked: set[Vec3] = set()
+    roles: dict[Vec3, str] = {}
+    skipped: list[Vec3] = []
 
-    if mode in ("relief", "stepped_recess"):
+    if mode != "shadow_groove":
         eff_depth = -abs(depth) if mode == "stepped_recess" else depth
-        if eff_depth == 0:
-            raise WorldForgeError("depth は 0 以外が必要です")
-        eff_stepped = True if mode == "stepped_recess" else stepped
-
-        prim_res = generate_depth_relief(
-            target_vol,
+        result = generate_depth_relief(
+            plan,  # type: ignore[arg-type]
             origin=relief_origin,
             width=width,
             height=height,
             depth=eff_depth,
             normal=normal,
             block=base_state,
-            stepped=eff_stepped,
+            stepped=mode == "stepped_recess" or stepped,
             auto_backing=auto_backing,
             backing_block=back_state,
             source_id=source_id,
         )
-        placed = tuple(
-            p for p in prim_res.placed_cells if not _in_clearances(p, clearance_boxes)
-        )
-        carved = tuple(
-            p for p in prim_res.carved_cells if not _in_clearances(p, clearance_boxes)
-        )
-        return MicroOpResult(
-            source_id=source_id,
-            placed_cells=placed,
-            carved_cells=carved,
-            locked_stair_positions=frozenset(),
-            skipped_clearance_cells=tuple(guarded.skipped) if guarded is not None else (),
-        )
+        skipped = [pos for pos in plan.states if _is_protected(volume, pos, clearance_boxes)]
+        if skipped and eff_depth < 0:
+            return MicroOpResult(source_id, (), skipped_clearance_cells=tuple(skipped))
+        for pos in skipped:
+            del plan.states[pos]
+        if auto_backing and eff_depth < 0:
+            roles.update(dict.fromkeys(result.placed_cells, "backing"))
+    else:
+        if groove_style not in _VALID_GROOVE_STYLES:
+            raise WorldForgeError(f"未対応の groove_style です: {groove_style!r}")
+        if groove_axis not in _VALID_GROOVE_AXES:
+            raise WorldForgeError(f"未対応の groove_axis です: {groove_axis!r}")
 
-    # mode == "shadow_groove": 0.5 マス陰影溝（縦連通フルーティング / 水平背合わせ階段・塀）
-    if groove_style not in _VALID_GROOVE_STYLES:
-        raise WorldForgeError(
-            f"groove_style は {sorted(_VALID_GROOVE_STYLES)} のいずれかが必要です: {groove_style!r}"
-        )
-    if groove_axis not in _VALID_GROOVE_AXES:
-        raise WorldForgeError(
-            f"groove_axis は {sorted(_VALID_GROOVE_AXES)} のいずれかが必要です: {groove_axis!r}"
-        )
-
-    # 1. 段階 1 generate_depth_relief を共用して 1 マス彫込み＋自動気密裏打ちを確保（クリアランス事前遮断）
-    backing_res = generate_depth_relief(
-        target_vol,
-        origin=relief_origin,
-        width=width,
-        height=height,
-        depth=-1,
-        normal=normal,
-        block=base_state,
-        stepped=False,
-        auto_backing=auto_backing,
-        backing_block=back_state,
-        source_id=source_id,
-    )
-
-    placed_cells: list[Vec3] = [
-        p for p in backing_res.placed_cells if not _in_clearances(p, clearance_boxes)
-    ]
-    carved_cells: tuple[Vec3, ...] = tuple(
-        p for p in backing_res.carved_cells if not _in_clearances(p, clearance_boxes)
-    )
-    skipped_cells: list[Vec3] = list(guarded.skipped) if guarded is not None else []
-    skipped_seen: set[Vec3] = set(skipped_cells)
-    locked_stairs: set[Vec3] = set()
-
-    # 縦溝は階段の half=bottom/top による段差閉塞を避けるため常に鉛直連続な塀フルーティングを用いる
-    effective_style = (
-        "wall"
-        if groove_axis == "vertical" or groove_style == "wall"
-        else "stairs"
-    )
-
-    if effective_style == "wall":
-        wall_state = (
-            _to_block_state(groove_block)
-            if groove_block is not None and not _to_block_state(groove_block).id.endswith("_stairs")
-            else BlockState.of(
-                _derive_variant_id(base_state.id, "wall", "minecraft:stone_brick_wall")
+        use_wall = groove_axis == "vertical" or groove_style == "wall"
+        groove_state = _to_block_state(groove_block) if groove_block is not None else None
+        if use_wall and (groove_state is None or groove_state.id.endswith("_stairs")):
+            wall_id = _derive_variant_id(base_state.id, "wall", "minecraft:stone_brick_wall")
+            if constraints is not None and groove_style != "wall":
+                # 制約付きの自動選択では、接続部品の代わりに階段の陰影を使う。
+                use_wall = False
+                groove_state = None
+            else:
+                groove_state = BlockState.of(wall_id)
+        if groove_state is None:
+            groove_state = BlockState.of(
+                _derive_variant_id(base_state.id, "stairs", "minecraft:stone_brick_stairs")
             )
-        )
         for dv in range(height):
+            surface = groove_state
+            if not use_wall:
+                half = "bottom" if height == 1 or dv < height // 2 else "top"
+                surface = frame.transform_state(
+                    groove_state.with_property("facing", "north").with_property("half", half)
+                    .with_property("shape", "straight")
+                )
             for du in range(width):
                 pos = frame.to_world(u0 + du, v0 + dv, w0)
-                if _in_clearances(pos, clearance_boxes):
-                    if pos not in skipped_seen:
-                        skipped_seen.add(pos)
-                        skipped_cells.append(pos)
+                if _is_protected(volume, pos, clearance_boxes):
+                    skipped.append(pos)
                     continue
-                volume.set(pos, wall_state, source_id=source_id)
-                placed_cells.append(pos)
-        return MicroOpResult(
-            source_id=source_id,
-            placed_cells=tuple(placed_cells),
-            carved_cells=carved_cells,
-            locked_stair_positions=frozenset(),
-            skipped_clearance_cells=tuple(skipped_cells),
-        )
+                back = pos - frame.w_axis
+                if (
+                    auto_backing and not _is_full_opaque(surface, index)
+                    and not _is_full_opaque(volume.get(back), index)
+                ):
+                    if _is_protected(volume, back, clearance_boxes):
+                        skipped.append(back)
+                        continue
+                    plan.states[back] = back_state
+                    roles[back] = "backing"
+                plan.states[pos] = surface
+                if surface.id.endswith("_stairs"):
+                    locked.add(pos)
 
-    # horizontal + stairs: 背合わせ階段による連続水平 0.5 マス陰影溝
-    stair_base = (
-        _to_block_state(groove_block)
-        if groove_block is not None
-        else BlockState.of(
-            _derive_variant_id(base_state.id, "stairs", "minecraft:stone_brick_stairs")
-        )
-    )
-    for dv in range(height):
-        half = "bottom" if (height == 1 or dv < height // 2) else "top"
-        canonical = (
-            stair_base.with_property("facing", "north")
-            .with_property("half", half)
-            .with_property("shape", "straight")
-        )
-        world_state = frame.transform_state(canonical)
-        for du in range(width):
-            pos = frame.to_world(u0 + du, v0 + dv, w0)
-            if _in_clearances(pos, clearance_boxes):
-                if pos not in skipped_seen:
-                    skipped_seen.add(pos)
-                    skipped_cells.append(pos)
-                continue
-            volume.set(pos, world_state, source_id=source_id)
-            placed_cells.append(pos)
-            if world_state.id.endswith("_stairs"):
-                locked_stairs.add(pos)
-
+    explicit_ids = {base_state.id, back_state.id}
+    if groove_block is not None:
+        explicit_ids.add(_to_block_state(groove_block).id)
+    explicit_shapes = {pos for pos, state in plan.states.items() if state.id in explicit_ids}
+    states = _prepare_states(volume, plan.states, constraints, index, locked, explicit_shapes)
+    if any(pos in states and not _is_full_opaque(states[pos], index) for pos in roles):
+        states = {}
+    for pos, state in states.items():
+        _write_cell(volume, pos, state, roles.get(pos, "wall"), normal, source_id)
     return MicroOpResult(
         source_id=source_id,
-        placed_cells=tuple(placed_cells),
-        carved_cells=carved_cells,
-        locked_stair_positions=frozenset(locked_stairs),
-        skipped_clearance_cells=tuple(skipped_cells),
+        placed_cells=tuple(pos for pos, state in states.items() if state.id not in _AIR_IDS),
+        carved_cells=tuple(pos for pos, state in states.items() if state.id in _AIR_IDS),
+        locked_stair_positions=frozenset(locked & states.keys()),
+        skipped_clearance_cells=tuple(dict.fromkeys(skipped)),
     )
 
 
@@ -612,6 +706,8 @@ def profile_sweep(
     roles: Mapping[str, str] | None = None,
     clearances: Sequence[ClearanceReservation | AABB] = (),
     lock_stairs: bool = True,
+    constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
     source_id: str = "micro_op.profile_sweep",
 ) -> MicroOpResult:
     """断面リストを線分・矩形開口枠・柱周囲閉ループに沿ってスイープする。
@@ -622,6 +718,7 @@ def profile_sweep(
     - ``path_kind="column_loop"``: 柱コア ``width × depth`` の周囲水平閉ループ（半径 ``r = dw``、
       高さ ``v0 + dv``）へ断面を掃引し、4 角のマイター階段（``outer_*`` / ``inner_*``）を
       ``Transform.apply_state`` 経由で 4 方位・左右鏡映に対し決定論的に解決。
+    通常配置またはサバイバル状態を要求する場合は、実際の近傍で階段の形を解決する。
     """
     if path_kind not in _VALID_SWEEP_PATHS:
         raise WorldForgeError(
@@ -637,16 +734,26 @@ def profile_sweep(
     clearance_boxes = _extract_clearance_boxes(clearances)
 
     placed_map: dict[Vec3, BlockState] = {}
+    cell_roles: dict[Vec3, str] = {}
+    explicit_shapes: set[Vec3] = set()
     locked_stairs: set[Vec3] = set()
     skipped: list[Vec3] = []
 
-    def _put_local(u: int, v: int, w: int, canonical_state: BlockState, is_stair: bool) -> None:
+    def _put_local(u: int, v: int, w: int, canonical_state: BlockState, is_stair: bool, elem: ProfileElement) -> None:
         pos = frame.to_world(u, v, w)
-        if _in_clearances(pos, clearance_boxes):
+        if _is_protected(volume, pos, clearance_boxes):
             skipped.append(pos)
             return
         world_state = frame.transform_state(canonical_state)
         placed_map[pos] = world_state
+        cell_roles[pos] = elem.role
+        if (
+            isinstance(elem.block_shape, BlockState) or elem.block_shape == "slab_double"
+            or _resolve_base_block(eff_roles, elem.role).id == canonical_state.id
+        ):
+            explicit_shapes.add(pos)
+        else:
+            explicit_shapes.discard(pos)
         if is_stair and lock_stairs:
             locked_stairs.add(pos)
         elif pos in locked_stairs and not is_stair:
@@ -659,7 +766,7 @@ def profile_sweep(
                 eff_roles, elem.role, elem.block_shape, facing=facing, stair_shape="straight"
             )
             for du in range(width):
-                _put_local(u0 + du, v0 + elem.dv, w0 + elem.dw, canonical, is_stair)
+                _put_local(u0 + du, v0 + elem.dv, w0 + elem.dw, canonical, is_stair, elem)
 
     elif path_kind == "rect_frame":
         for elem in elems:
@@ -684,7 +791,7 @@ def profile_sweep(
                 st_b, is_sb = _resolve_shaped_block(
                     eff_roles, elem.role, bot_shape, facing=bot_facing, stair_shape="straight"
                 )
-                _put_local(u, v_bot, w_pos, st_b, is_sb)
+                _put_local(u, v_bot, w_pos, st_b, is_sb, elem)
 
                 # 上辺 (鴨居)
                 top_shape = elem.block_shape
@@ -693,7 +800,7 @@ def profile_sweep(
                 st_t, is_st = _resolve_shaped_block(
                     eff_roles, elem.role, top_shape, facing=bot_facing, stair_shape="straight"
                 )
-                _put_local(u, v_top, w_pos, st_t, is_st)
+                _put_local(u, v_top, w_pos, st_t, is_st, elem)
 
             # 左右辺（縦枠）
             for v in range(v_bot + 1, v_top):
@@ -704,12 +811,12 @@ def profile_sweep(
                 st_l, is_sl = _resolve_shaped_block(
                     eff_roles, elem.role, side_shape, facing=left_facing, stair_shape="straight"
                 )
-                _put_local(u_left, v, w_pos, st_l, is_sl)
+                _put_local(u_left, v, w_pos, st_l, is_sl, elem)
 
                 st_r, is_sr = _resolve_shaped_block(
                     eff_roles, elem.role, side_shape, facing=right_facing, stair_shape="straight"
                 )
-                _put_local(u_right, v, w_pos, st_r, is_sr)
+                _put_local(u_right, v, w_pos, st_r, is_sr, elem)
 
             # 4 角（マイター階段またはコーナーブロック）
             corner_specs = (
@@ -734,7 +841,7 @@ def profile_sweep(
                     st_c, is_sc = _resolve_shaped_block(
                         eff_roles, elem.role, elem.block_shape, facing="north", stair_shape="straight"
                     )
-                _put_local(cu, cv, w_pos, st_c, is_sc)
+                _put_local(cu, cv, w_pos, st_c, is_sc, elem)
 
     else:
         # path_kind == "column_loop"
@@ -762,7 +869,7 @@ def profile_sweep(
                 )
                 for u in range(u_min, u_max + 1):
                     for w in range(w_min, w_max + 1):
-                        _put_local(u, v_pos, w, st0, is_s0)
+                        _put_local(u, v_pos, w, st0, is_s0, elem)
                 continue
 
             ru_min, ru_max = u_min - r, u_max + r
@@ -774,26 +881,26 @@ def profile_sweep(
                 st_f, is_sf = _resolve_shaped_block(
                     eff_roles, elem.role, elem.block_shape, facing=f_front, stair_shape="straight"
                 )
-                _put_local(u, v_pos, rw_max, st_f, is_sf)
+                _put_local(u, v_pos, rw_max, st_f, is_sf, elem)
 
                 f_back = _COLUMN_EDGE_FACING[("back", mode_key)]
                 st_b, is_sb = _resolve_shaped_block(
                     eff_roles, elem.role, elem.block_shape, facing=f_back, stair_shape="straight"
                 )
-                _put_local(u, v_pos, rw_min, st_b, is_sb)
+                _put_local(u, v_pos, rw_min, st_b, is_sb, elem)
 
             for w in range(rw_min + 1, rw_max):
                 f_right = _COLUMN_EDGE_FACING[("right", mode_key)]
                 st_r, is_sr = _resolve_shaped_block(
                     eff_roles, elem.role, elem.block_shape, facing=f_right, stair_shape="straight"
                 )
-                _put_local(ru_max, v_pos, w, st_r, is_sr)
+                _put_local(ru_max, v_pos, w, st_r, is_sr, elem)
 
                 f_left = _COLUMN_EDGE_FACING[("left", mode_key)]
                 st_l, is_sl = _resolve_shaped_block(
                     eff_roles, elem.role, elem.block_shape, facing=f_left, stair_shape="straight"
                 )
-                _put_local(ru_min, v_pos, w, st_l, is_sl)
+                _put_local(ru_min, v_pos, w, st_l, is_sl, elem)
 
             # 4 角（決定論的マイター階段解決 + Transform.apply_state）
             corners = (
@@ -807,17 +914,19 @@ def profile_sweep(
                 st_c, is_sc = _resolve_shaped_block(
                     eff_roles, elem.role, elem.block_shape, facing=c_facing, stair_shape=c_shape
                 )
-                _put_local(cu, v_pos, cw, st_c, is_sc)
+                _put_local(cu, v_pos, cw, st_c, is_sc, elem)
 
-    ordered = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    states = _prepare_states(volume, placed_map, constraints, index, locked_stairs, explicit_shapes)
+    ordered = tuple(sorted(states, key=lambda p: (p.y, p.z, p.x)))
+    face = _vec_to_direction(frame.w_axis)
     for pos in ordered:
-        volume.set(pos, placed_map[pos], source_id=source_id)
+        _write_cell(volume, pos, states[pos], cell_roles[pos], face, source_id)
 
     return MicroOpResult(
         source_id=source_id,
         placed_cells=ordered,
         carved_cells=(),
-        locked_stair_positions=frozenset(locked_stairs),
+        locked_stair_positions=frozenset(locked_stairs & states.keys()),
         skipped_clearance_cells=tuple(skipped),
     )
 
@@ -837,12 +946,15 @@ def stair_sculpt(
     w0: int = 0,
     roles: Mapping[str, str] | None = None,
     clearances: Sequence[ClearanceReservation | AABB] = (),
+    constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
     source_id: str = "micro_op.stair_sculpt",
 ) -> MicroOpResult:
     """局所相対格子 ``(du, dv, dw)`` 上で階段・スラブ・トラップドア・フェンスを組み合わせ彫刻する。
 
     配置した**彫刻対象階段座標のみ**を ``locked_stair_positions`` として返却し、
     フェンス・壁・スラブ・トラップドアの自動接続や後段処理は妨害しない。
+    通常配置またはサバイバル状態を要求する場合は、彫刻階段も自動接続の対象にする。
     ``CellAttributes.reserved`` は一切使用しない。
     """
     if not cells:
@@ -852,6 +964,8 @@ def stair_sculpt(
     clearance_boxes = _extract_clearance_boxes(clearances)
 
     placed_map: dict[Vec3, BlockState] = {}
+    cell_roles: dict[Vec3, str] = {}
+    explicit_shapes: set[Vec3] = set()
     locked_stairs: set[Vec3] = set()
     skipped: list[Vec3] = []
 
@@ -862,7 +976,7 @@ def stair_sculpt(
             )
 
         pos = frame.to_world(u0 + cell.du, v0 + cell.dv, w0 + cell.dw)
-        if _in_clearances(pos, clearance_boxes):
+        if _is_protected(volume, pos, clearance_boxes):
             skipped.append(pos)
             continue
 
@@ -933,21 +1047,31 @@ def stair_sculpt(
 
         world_state = frame.transform_state(canonical)
         placed_map[pos] = world_state
+        cell_roles[pos] = cell.role
+        if (
+            (cell.kind == "slab" and cell.slab_type == "double")
+            or (canonical.id == base.id and (cell.block is not None or cell.role in eff_roles))
+        ):
+            explicit_shapes.add(pos)
+        else:
+            explicit_shapes.discard(pos)
 
         if cell.kind == "stairs" and cell.lock_stair and world_state.id.endswith("_stairs"):
             locked_stairs.add(pos)
         else:
             locked_stairs.discard(pos)
 
-    ordered = tuple(sorted(placed_map.keys(), key=lambda p: (p.y, p.z, p.x)))
+    states = _prepare_states(volume, placed_map, constraints, index, locked_stairs, explicit_shapes)
+    ordered = tuple(sorted(states, key=lambda p: (p.y, p.z, p.x)))
+    face = _vec_to_direction(frame.w_axis)
     for pos in ordered:
-        volume.set(pos, placed_map[pos], source_id=source_id)
+        _write_cell(volume, pos, states[pos], cell_roles[pos], face, source_id)
 
     return MicroOpResult(
         source_id=source_id,
         placed_cells=ordered,
         carved_cells=(),
-        locked_stair_positions=frozenset(locked_stairs),
+        locked_stair_positions=frozenset(locked_stairs & states.keys()),
         skipped_clearance_cells=tuple(skipped),
     )
 
@@ -967,6 +1091,7 @@ def _eval_surface_stencil(
     period_u: int,
     period_v: int,
     inlay_mask: Sequence[str] | None,
+    complete: bool,
 ) -> int:
     """2D 周期ステンシルを評価し、0=無配置, 1=primary_role, 2=secondary_role を返す。"""
     if pattern == "band":
@@ -991,7 +1116,7 @@ def _eval_surface_stencil(
         half = max(2, period_u // 2)
         wave = abs((du % (half * 2)) - half)
         pv = max(2, period_v)
-        rem = (dv - wave) % pv
+        rem = dv - wave if complete else (dv - wave) % pv
         if rem == 0:
             return 1
         if pv >= 4 and rem == pv // 2:
@@ -1054,14 +1179,19 @@ def surface_pattern(
     secondary_role: str = "secondary",
     inlay_mask: Sequence[str] | None = None,
     relief_w: int = 0,
+    align: str | None = None,
     clearances: Sequence[ClearanceReservation | AABB] = (),
+    constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
     source_id: str = "micro_op.surface_pattern",
 ) -> MicroOpResult:
     """壁面 ``(u, v)`` 領域へ 2D 周期幾何学模様を展開する。
 
     対応パターン: ``band``, ``diamond_lattice``, ``chevron``, ``blind_arcade``,
     ``fret``, ``inlay``（カスタム 2D マスクまたは装飾ロール象嵌）。
-    渡された ``clearances`` の AABB と交差するセルは自動回避し、クリアランス侵害ゼロを保証する。
+    ``align="center"`` は完全な反復を中央に寄せ、``"start"`` は左下から揃える。
+    揃え方または配置制約を指定すると、予約や壁面の欠けと重なる反復は単位ごと除外する。
+    両方を省略すると従来の端まで展開する位相を使用する。
     """
     if width < 1:
         raise WorldForgeError(f"width は 1 以上が必要です: {width}")
@@ -1087,36 +1217,67 @@ def surface_pattern(
     secondary_state = _resolve_base_block(eff_roles, secondary_role, "minecraft:polished_andesite")
     clearance_boxes = _extract_clearance_boxes(clearances)
 
-    placed_cells: list[Vec3] = []
+    if align not in (None, "center", "start"):
+        raise WorldForgeError(f"未対応の align です: {align!r}")
+
+    tile_u, tile_v = width, height
+    complete = align is not None or constraints is not None
+    if complete:
+        if pattern == "inlay":
+            mask = inlay_mask or _DEFAULT_INLAY_MASK
+            tile_u, tile_v = len(mask[0]), len(mask)
+        elif pattern == "blind_arcade":
+            tile_u = max(3, period_u) + 1
+        elif pattern == "diamond_lattice":
+            tile_u = tile_v = 2 * max(2, period_u // 2) + 1
+        elif pattern == "chevron":
+            half = max(2, period_u // 2)
+            secondary_offset = period_v // 2 if period_v >= 4 else 0
+            tile_u, tile_v = 2 * half + 1, max(period_v, half + 1 + secondary_offset)
+        elif pattern == "fret":
+            tile_u, tile_v = max(4, period_u), max(3, period_v)
+        else:
+            tile_u, tile_v = max(2, period_u), max(2, period_v)
+
+    offset_u = width % tile_u // 2 if align == "center" else 0
+    offset_v = height % tile_v // 2 if align == "center" else 0
+    primary_state, secondary_state = map(frame.transform_state, (primary_state, secondary_state))
+    pattern_states: dict[Vec3, BlockState] = {}
+    pattern_roles: dict[Vec3, str] = {}
     skipped_cells: list[Vec3] = []
 
-    for dv in range(height):
-        for du in range(width):
-            mark = _eval_surface_stencil(
-                du,
-                dv,
-                width,
-                height,
-                pattern=pattern,
-                period_u=period_u,
-                period_v=period_v,
-                inlay_mask=inlay_mask,
-            )
-            if mark == 0:
-                continue
-            pos = frame.to_world(u0 + du, v0 + dv, w0 + relief_w)
-            if _in_clearances(pos, clearance_boxes):
-                skipped_cells.append(pos)
-                continue
-            state = primary_state if mark == 1 else secondary_state
-            world_state = frame.transform_state(state)
-            volume.set(pos, world_state, source_id=source_id)
-            placed_cells.append(pos)
+    for v in range(offset_v, height - tile_v + 1, tile_v):
+        for u in range(offset_u, width - tile_u + 1, tile_u):
+            tile: dict[Vec3, BlockState] = {}
+            tile_roles: dict[Vec3, str] = {}
+            blocked = False
+            for dv in range(tile_v):
+                for du in range(tile_u):
+                    pos = frame.to_world(u0 + u + du, v0 + v + dv, w0 + relief_w)
+                    mark = _eval_surface_stencil(
+                        du, dv, tile_u, tile_v, pattern=pattern, period_u=period_u,
+                        period_v=period_v, inlay_mask=inlay_mask, complete=complete,
+                    )
+                    if (complete or mark) and _is_protected(volume, pos, clearance_boxes):
+                        skipped_cells.append(pos)
+                        blocked = True
+                        continue
+                    if complete:
+                        host = volume.get(pos - frame.w_axis * relief_w)
+                        blocked |= host is None or host.id in _AIR_IDS
+                    if mark:
+                        tile[pos] = primary_state if mark == 1 else secondary_state
+                        tile_roles[pos] = primary_role if mark == 1 else secondary_role
+            if not complete or not blocked:
+                pattern_states.update(tile)
+                pattern_roles.update(tile_roles)
 
+    states = _prepare_states(volume, pattern_states, constraints, index, set(), set(pattern_states))
+    face = _vec_to_direction(frame.w_axis)
+    for pos, state in states.items():
+        _write_cell(volume, pos, state, pattern_roles[pos], face, source_id)
     return MicroOpResult(
         source_id=source_id,
-        placed_cells=tuple(placed_cells),
-        carved_cells=(),
-        locked_stair_positions=frozenset(),
+        placed_cells=tuple(states),
         skipped_clearance_cells=tuple(skipped_cells),
     )
