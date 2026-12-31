@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -18,8 +19,11 @@ from worldforge.ir.micro_ops import MicroOpResult, _extract_clearance_boxes, _in
 from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation, find_six_sided_sibling
 from worldforge.ir.palette_resolver import (
     ResolvedDecorPalette,
+    VisualProfile,
     compute_mixing_compatibility,
     is_non_architectural_palette_candidate,
+    oriented_directionality_diff,
+    resolve_visual_profile,
     validate_layer_group_mixing,
 )
 from worldforge.ir.primitives import _vec_to_direction
@@ -124,8 +128,9 @@ def normalize_intent(intent: DecorIntent) -> DecorIntent:
         raise ValueError(f"不明な装飾系統です: {intent.family!r}")
     if not isinstance(intent.motif, str) or not intent.motif.strip():
         raise ValueError("motif には空でない名前が必要です")
-    motifs = _MOTIFS.get(intent.family)
-    if motifs is not None and intent.motif not in ("auto", *motifs):
+    motifs = _MOTIFS[intent.family]
+    inlay_alias = intent.family == "pattern" and intent.motif == "flat_inlay"
+    if not inlay_alias and intent.motif not in ("auto", *motifs):
         raise ValueError(f"{intent.family} で使えないモチーフです: {intent.motif!r}")
     if type(intent.density) not in (int, float) or not 0 <= intent.density <= 1:
         raise ValueError("density は 0 以上 1 以下が必要です")
@@ -140,21 +145,19 @@ def normalize_intent(intent: DecorIntent) -> DecorIntent:
     if intent.relief_mode not in ("auto", "flat_inlay", "bas_relief", "carved"):
         raise ValueError(f"不明な彫り方です: {intent.relief_mode!r}")
     mode = intent.relief_mode
-    if intent.family == "pattern" and intent.motif == "flat_inlay" and mode == "auto":
+    if inlay_alias and mode == "auto":
         mode = "flat_inlay"
     if mode == "flat_inlay":
         if intent.family != "pattern" or intent.depth not in (None, 0):
             raise ValueError("flat_inlay は pattern の深さ 0 専用です")
-        if intent.motif == "auto":
-            intent = replace(intent, motif="flat_inlay")
     elif intent.depth == 0:
         raise ValueError("深さ 0 には pattern の flat_inlay が必要です")
     if intent.family in ("profile", "sculpt") and mode != "auto":
         raise ValueError(f"{intent.family} には relief_mode を指定できません")
-    if intent.family == "pattern" and intent.motif == "flat_inlay" and mode != "flat_inlay":
+    if inlay_alias and mode != "flat_inlay":
         raise ValueError("flat_inlay モチーフには flat_inlay の彫り方が必要です")
     motif = intent.motif
-    if motif == "auto" and motifs is not None:
+    if motif == "auto" or inlay_alias:
         choices = motifs
         if intent.family == "relief" and mode == "bas_relief":
             choices = ("raised", "coffered", "boss_niche")
@@ -164,10 +167,10 @@ def normalize_intent(intent: DecorIntent) -> DecorIntent:
     size = intent.size
     if size is None:
         size = _SIZES[intent.family]
-        if intent.family == "sculpt":
+        if intent.family == "sculpt" and intent.motif != "auto":
             if motif in ("corbel", "bracket"):
                 size = (3, 3)
-            elif motif not in ("auto", "capital"):
+            else:
                 size = (5, 5)
     elif not isinstance(size, tuple) or len(size) != 2 or any(type(n) is not int or n < 1 for n in size):
         raise ValueError("size は正の整数の組が必要です")
@@ -214,6 +217,15 @@ def _variant(state: BlockState, shape: str, index: BlockIndex) -> BlockState | N
     return BlockState.of(block_id) if block_id else None
 
 
+def _contrasts(wall: VisualProfile, candidate: VisualProfile) -> bool:
+    return (
+        (wall.target_oklab is not None and candidate.target_oklab is not None
+         and math.dist(wall.target_oklab, candidate.target_oklab) >= 0.06)
+        or abs(wall.pattern_regularity - candidate.pattern_regularity) >= 0.15
+        or oriented_directionality_diff(wall, candidate) >= 0.15
+    )
+
+
 def resolve_ornament_palette(
     spec: OrnamentSpec,
     *,
@@ -241,30 +253,44 @@ def resolve_ornament_palette(
     for role, shapes in sorted(shapes_by_role.items()):
         kinds = {"slab" if shape.startswith("slab_") else shape for shape in shapes}
         material = explicit.get(role, wall)
-        if role != "wall" and role not in explicit and any(_variant(material, kind, idx) is None for kind in kinds):
+        contrasting = role in ("accent", "secondary") and role not in explicit
+        if contrasting or (
+            role != "wall" and role not in explicit and any(_variant(material, kind, idx) is None for kind in kinds)
+        ):
             wall_record = idx.get(wall.id)
             wall_lab = wall_record.face_oklab.get("side") if wall_record else None
+            wall_profile = resolve_visual_profile(wall, idx, face="south") if contrasting else None
             candidates = []
             for rec in idx._records:
                 if rec.shape != "full" or is_non_architectural_palette_candidate(rec):
                     continue
-                base_candidate = BlockState.of(rec.block_id)
+                if contrasting and rec.block_id.endswith(("_log", "_stem")):
+                    continue
+                base_candidate = _STRICT.copper_variant(BlockState.of(rec.block_id), idx)
                 if any(
                     (variant := _variant(base_candidate, kind, idx)) is None
                     or not rules.allows_candidate(_STRICT.copper_variant(variant, idx), idx)
                     for kind in kinds
                 ):
                     continue
-                mix = compute_mixing_compatibility(wall.id, rec.block_id, idx, face="south")
+                mix = compute_mixing_compatibility(wall, base_candidate, idx, face="south")
+                if contrasting:
+                    if not mix.compatible or wall_profile is None:
+                        continue
+                    profile = resolve_visual_profile(base_candidate, idx, face="south")
+                    if profile is None or not _contrasts(wall_profile, profile):
+                        continue
                 lab = rec.face_oklab.get("side")
                 distance = sum((a - b) ** 2 for a, b in zip(wall_lab, lab)) if wall_lab and lab else float("inf")
-                group = validate_layer_group_mixing((*selected, rec.block_id), idx, face="south") if selected else None
+                group = validate_layer_group_mixing((*selected, base_candidate), idx, face="south") if selected else None
                 rank = (group.compatible if group else mix.compatible, mix.compatible, mix.score, -distance)
-                candidates.append((rank, rec.block_id))
+                candidates.append((rank, base_candidate.id))
             if candidates:
                 _, selected_id = max(candidates)
                 selected.append(selected_id)
                 material = BlockState.of(selected_id)
+            elif contrasting:
+                raise ValueError(f"{role} に使える、壁材 {wall.id} と調和する対照色がありません")
         for shape in sorted(shapes):
             kind = "slab" if shape.startswith("slab_") else shape
             base_state = material
@@ -379,6 +405,11 @@ def place_ornament(
     base = next((state for anchor in spec.support_anchors
                  if (state := volume.get(frame.to_world(*anchor))) is not None and state.id not in _AIR_IDS), None)
     try:
+        if isinstance(roles, Mapping) and "wall" in roles:
+            wall = roles["wall"]
+            wall = BlockState.parse(wall) if isinstance(wall, str) else wall
+            if not _opaque(wall, idx) and any(cell.is_backing for cell in cells.values()):
+                return fail("backing", "裏打ちには全6面が不透過のブロックが必要です")
         palette = resolve_ornament_palette(spec, roles=roles, base=base or "minecraft:stone_bricks",
                                            index=idx, constraints=rules)
     except (ValueError, WorldForgeError) as error:
@@ -414,6 +445,37 @@ def place_ornament(
                 probe.set(pos, _orient_wood(state, cell, _neighbors(probe, pos), frame, idx))
             except ValueError as error:
                 return fail("wood_end", str(error), pos)
+
+    protected_ends: dict[Vec3, BlockState] = {}
+    for pos in cells:
+        previous = volume.get(pos)
+        if previous is None or previous.id in _AIR_IDS:
+            continue
+        after = probe.get(pos)
+        for face, delta in DIRECTIONS.items():
+            neighbor_pos = pos + delta
+            if neighbor_pos in cells or neighbor_pos in protected_ends:
+                continue
+            neighbor = probe.get(neighbor_pos)
+            if neighbor is None or not neighbor.id.endswith(("_log", "_stem")):
+                continue
+            axis = neighbor.get("axis") or "y"
+            opposite = OPPOSITE_FACE[face]
+            if opposite not in _AXIS_FACES.get(axis, ()):
+                continue
+            shape = idx.visual_shape(neighbor)
+            if (contact_pixels(shape, opposite, idx.visual_shape(previous)) != shape.face_pixel_count(opposite)
+                    or contact_pixels(shape, opposite, idx.visual_shape(after)) == shape.face_pixel_count(opposite)):
+                continue
+            sibling = find_six_sided_sibling(neighbor.id, idx)
+            if (sibling is None or (bounds is not None and not bounds.contains(neighbor_pos))
+                    or _in_clearances(neighbor_pos, boxes)
+                    or volume.attributes(neighbor_pos).reserved):
+                return fail("wood_end", "彫り込みで露出する既存材の木口を保護できません", neighbor_pos)
+            replacement = BlockState(sibling, neighbor.properties)
+            if not rules.allows_candidate(replacement, idx, neighbors=_neighbors(probe, neighbor_pos)):
+                return fail("wood_end", "既存材の木口を覆える側面材が配置制約に違反しています", neighbor_pos)
+            protected_ends[neighbor_pos] = replacement
 
     placed: dict[Vec3, BlockState] = {}
     carved: list[Vec3] = []
@@ -478,7 +540,12 @@ def place_ornament(
     for pos, cell in cells.items():
         attrs = volume.attributes(pos)
         volume.set(pos, placed.get(pos, _AIR), replace(attrs, role=cell.role, face=face), source_id=source_id)
-    return OrnamentPlacementResult(source_id, tuple(placed), tuple(carved))
+    for pos, state in protected_ends.items():
+        volume.set(pos, state, volume.attributes(pos), source_id=volume.source_id_at(pos))
+    return OrnamentPlacementResult(source_id, (*placed, *protected_ends), tuple(carved))
 
 
+from worldforge.ir import ornament_pattern, ornament_sculpt  # noqa: E402
 from worldforge.ir import ornament_profile as _ornament_profile  # noqa: E402, F401
+
+_MOTIFS.update(sculpt=ornament_sculpt.SCULPT_MOTIFS, pattern=ornament_pattern.PATTERN_MOTIFS)

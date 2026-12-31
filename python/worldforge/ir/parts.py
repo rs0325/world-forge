@@ -17,6 +17,7 @@ from worldforge.ir.schema import (
     basic_shape_args,
     basic_shape_spec,
     load_parts_catalog,
+    validate_basic_decor_props,
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -2282,20 +2283,34 @@ def _expand_basic_decor(
     if part.decor_rotation:
         local = transform_local_frame(local, Transform.rotation(part.decor_rotation, local.origin))
 
-    args = dict(part.props)
-    args.update(
+    placement = dict(
         clearances=(*existing_clearances, *getattr(volume, "geometry_clearances", ()), *part.clearances),
         constraints=getattr(volume, "geometry_constraints", None),
         index=default_block_index(),
         source_id=part.source_id,
     )
     generator = spec["generator"]
-    if generator != "stair_sculpt":
+    args = dict(part.props)
+    if generator != "ornament":
+        args.update(placement)
+    if generator not in ("stair_sculpt", "ornament"):
         width, height = part.size if part.size is not None else spec["defaultSize"]
         args.setdefault("width", width)
         args.setdefault("height", height)
 
-    if generator == "relief_recess":
+    if generator == "ornament":
+        from worldforge.ir.ornament import DecorIntent, place_ornament
+
+        validate_basic_decor_props(part.part_type, part.props, part.source_id)
+        overrides = args.pop("roles", {})
+        roles = {**part.roles, **{key: part.roles.get(value, value) for key, value in overrides.items()}}
+        try:
+            result = place_ornament(volume, local, DecorIntent(size=part.size, **args), roles=roles, **placement)
+        except ValueError as exc:
+            raise WorldForgeError(f"{part.source_id} の装飾を生成できません: {exc}") from exc
+        if result.failure is not None:
+            raise WorldForgeError(f"{part.source_id} の装飾を配置できません: {result.failure.message}")
+    elif generator == "relief_recess":
         args.setdefault("block", resolve_role_block(part.roles, spec["role"], "minecraft:stone_bricks"))
         for key in ("block", "backing_block"):
             if key in args:

@@ -1,6 +1,24 @@
 {
   "catalogVersion": "worldforge.parts.v1",
   "parts": {
+    "decor.ornament": {
+      "shortType": "ornament",
+      "category": "basic_decoration",
+      "generator": "ornament",
+      "propsSchema": "BasicDecorOrnament",
+      "allowedHosts": [
+        "north",
+        "south",
+        "east",
+        "west",
+        "floor",
+        "ceiling"
+      ],
+      "minSize": [1, 1],
+      "role": "wall",
+      "stage": "openings_trims",
+      "structural": false
+    },
     "decor.relief_recess": {
       "shortType": "relief_recess",
       "category": "basic_decoration",

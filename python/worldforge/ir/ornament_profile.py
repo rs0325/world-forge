@@ -44,18 +44,19 @@ def _sweep_index(u: int, width: int, symmetry: str) -> int:
 
 
 def generate_profile(intent: DecorIntent) -> OrnamentSpec:
-    """曲線断面を半段単位に量子化して掃引し、前縁に歯飾りを付ける。"""
+    """曲線断面を掃引し、主輪郭を保ったまま密度に応じて細部を加える。"""
     assert intent.size is not None
     width, height = intent.size
     rng = deterministic_rng(f"profile.{intent.motif}", intent.seed)
     power = rng.uniform(1.1, 3.4)
     sagitta = rng.uniform(0.25, 0.85)
     rhythm = rng.choice(("continuous", "dentil", "spaced")) if intent.rhythm == "auto" else intent.rhythm
-    period = min(4, max(2, rng.randint(2, 4) + round(2 * (0.5 - intent.density))))
+    period = rng.randint(2, 4)
     phase = rng.randrange(period)
     depth = intent.depth if intent.depth is not None else rng.randint(1, 2)
-    bias = rng.uniform(-0.25, 0.55) + 0.5 * (intent.density - 0.5)
-    cells = []
+    bias = rng.uniform(-0.25, 0.55)
+    cells: list[OrnamentCell] = []
+    details: dict[int, list[OrnamentCell]] = {}
     for v in range(height):
         reach = []
         for sample in (0.25, 0.75):
@@ -89,16 +90,27 @@ def generate_profile(intent: DecorIntent) -> OrnamentSpec:
                 front = w - 0.5
                 bottom_fills = lower >= front
                 top_fills = upper >= front
+                if not (bottom_fills or top_fills):
+                    continue
+                detail = (
+                    (rhythm == "dentil" and height > 1 and v == 0 and not tooth)
+                    or (rhythm == "spaced" and v > 0)
+                    or (rhythm == "continuous" and w > 1)
+                )
+                target = details.setdefault(sweep, []) if detail else cells
                 if bottom_fills and top_fills:
-                    cells.append(OrnamentCell(u, v, w, "full", "trim"))
-                elif bottom_fills or top_fills:
+                    target.append(OrnamentCell(u, v, w, "full", "trim", is_primary=not detail))
+                else:
                     half = "bottom" if bottom_fills else "top"
                     # ハーフは高さ方向の片側を占め、奥行きは常に1マス。
                     if min(lower, upper) >= w - 0.75:
-                        cells.append(OrnamentCell(u, v, w, "stairs", "trim", "back", half))
+                        target.append(OrnamentCell(u, v, w, "stairs", "trim", "back", half, is_primary=not detail))
                     else:
                         shape = "slab_bottom" if bottom_fills else "slab_top"
-                        cells.append(OrnamentCell(u, v, w, shape, "trim", half=half))
+                        target.append(OrnamentCell(u, v, w, shape, "trim", half=half, is_primary=not detail))
+    count = int(len(details) * intent.density + 0.5)
+    for sweep in sorted(details)[:count]:
+        cells.extend(details[sweep])
     return _spec(intent, cells, 1, (("rhythm", rhythm), ("period", period)))
 
 
