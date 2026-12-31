@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from worldforge.blockdata.index import default_block_index
+from worldforge.blockdata.index import default_block_index, is_functional_block
 from worldforge.ir.ornament import (
     DecorIntent,
     deterministic_rng,
@@ -15,7 +15,7 @@ from worldforge.ir.ornament import (
     synthesize_ornament,
 )
 from worldforge.ir.ornament_sculpt import SCULPT_MOTIFS, generate_sculpt_ornament
-from worldforge.ir.palette_resolver import compute_mixing_compatibility
+from worldforge.ir.palette_resolver import compute_mixing_compatibility, is_non_architectural_palette_candidate
 from worldforge.ir.schema import LocalFrame
 from worldforge.model.block import BlockState
 from worldforge.model.transform import Transform
@@ -146,15 +146,22 @@ def test_sculpt_material_harmony(material):
     spec = synthesize_ornament(DecorIntent("sculpt", "crest", seed=4))
     report = _measure(spec, material)
     assert report.end_grain_exposed_count == report.non_waxed_copper_count == 0
+    if material == "terracotta":
+        assert report.strict_constraint_violations == report.unsupported_cells == ()
     shaped = set()
     for block_id in {row[3] for row in report.material_signature.cells}:
         record = idx.get(block_id)
         full = record.family_variants.get("full", block_id)
-        assert compute_mixing_compatibility(f"minecraft:{material}", full, idx, face="south").compatible
+        if material == "terracotta":
+            base = idx.get(full)
+            assert record.shape in {"full", "stairs", "slab"}
+            assert base.material in {"stone", "brick"}
+            assert not is_functional_block(full)
+            assert not is_non_architectural_palette_candidate(base)
+        else:
+            assert compute_mixing_compatibility(f"minecraft:{material}", full, idx, face="south").compatible
         if record.shape != "full":
             shaped.add(full)
     assert shaped
     if material == "sandstone":
         assert shaped == {"minecraft:sandstone"}
-    elif material == "terracotta":
-        assert "minecraft:terracotta" not in shaped

@@ -110,14 +110,14 @@ def strict_face_contact_support(
 ) -> tuple[Vec3, ...]:
     """指定セル間の生の対向面積で支持体への到達を調べ、未到達座標を (y, z, x) 順で返す。
 
-    探索は配置セルと支持セルに限定する。空気セルは経路に使わない。
+    配置セルと重複しない支持セルとの接触から探索を始め、非空気の配置セルをたどる。
     """
     placed = set(placed_coords)
-    hosts = set(host_coords)
+    hosts = set(host_coords) - placed
     cache = VisualShapeCache(index.visual_shape)
-    frontier = deque(pos for pos in hosts & placed if not is_air_state(volume.get(pos)))
-    reached = set(frontier)
-    for pos in placed - reached:
+    frontier: deque[Vec3] = deque()
+    reached: set[Vec3] = set()
+    for pos in placed:
         state = volume.get(pos)
         if is_air_state(state):
             continue
