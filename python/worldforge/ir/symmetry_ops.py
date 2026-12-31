@@ -18,8 +18,10 @@ from typing import Any
 from worldforge.ir.schema import (
     ClearanceReservation,
     LocalFrame,
+    basic_decor_spec,
     basic_shape_args,
     basic_shape_spec,
+    validate_basic_decor_props,
     validate_basic_shape_coordinates,
 )
 from worldforge.model.block import BlockState
@@ -139,6 +141,7 @@ class ExpandedPart:
     clearances: tuple[ClearanceReservation, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     geometry_pose: tuple[float, float, float, float] | None = None
+    decor_rotation: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,6 +567,7 @@ def _transform_clearances_continuous(
     u_axis: Vec3,
     frame_origin: Vec3 | None,
     v_axis: Vec3 = Vec3(0, 1, 0),
+    radial_origin: Vec3 | None = None,
 ) -> tuple[ClearanceReservation, ...]:
     """ClearanceReservation の AABB を連続変換ステップ列で変換し、最後に格子化する。"""
     result: list[ClearanceReservation] = []
@@ -580,7 +584,7 @@ def _transform_clearances_continuous(
         )
         moved: list[Vec3] = []
         for pt in corners:
-            cur = pt
+            cur = tuple(a - b for a, b in zip(pt, radial_origin)) if radial_origin is not None else pt
             for step in steps:
                 cur = _apply_point_step(cur, step, u_axis=u_axis, frame_origin=frame_origin, v_axis=v_axis)
             moved.append(Vec3(int(round(cur[0])), int(round(cur[1])), int(round(cur[2]))))
@@ -1067,12 +1071,15 @@ def _resolve_leaf(
         )
 
     shape = basic_shape_spec(part_type)
-    if shape is not None:
+    decor = basic_decor_spec(part_type)
+    if shape is not None or decor is not None:
         validate_basic_shape_coordinates(resolved_node, derived_id)
     size_raw = resolved_node.get("size")
     size: tuple[int, int] | None = None
     if size_raw is not None:
-        if shape and (not isinstance(size_raw, (list, tuple)) or any(type(v) is not int for v in size_raw)):
+        if (shape or decor) and (
+            not isinstance(size_raw, (list, tuple)) or any(type(v) is not int for v in size_raw)
+        ):
             raise WorldForgeError(f"{derived_id} の size は正の整数2要素が必要です")
         if len(size_raw) != 2 or int(size_raw[0]) < 1 or int(size_raw[1]) < 1:
             raise SymmetryValidationError(
@@ -1099,18 +1106,23 @@ def _resolve_leaf(
 
     # ワールド連続座標を内側から外側へ一括合成し、最後に格子化
     has_radial = any(isinstance(s, _RadialStep) for s in steps_inner_to_outer)
-    frame = (context.basic_shape_frame or context.local_frame) if shape is not None else context.local_frame
-    v_axis = frame.v_axis if shape is not None and frame is not None else Vec3(0, 1, 0)
+    uses_local_origin = shape is not None or decor is not None
+    frame = (context.basic_shape_frame or context.local_frame) if uses_local_origin else context.local_frame
+    v_axis = frame.v_axis if uses_local_origin and frame is not None else Vec3(0, 1, 0)
+    raw_pos = resolved_node.get("position")
+    radial_origin = (
+        Vec3(frame.origin.x, 0, frame.origin.z)
+        if has_radial and frame is not None and raw_pos is None else None
+    )
     position: Vec3 | None = None
     q_err = 0.0
-    if shape is not None and frame is not None and resolved_node.get("position") is None:
+    if uses_local_origin and frame is not None and raw_pos is None:
         base_pos = frame.to_world(
             int(resolved_node.get("u") or 0), int(resolved_node.get("v") or 0), w_val,
         )
-        if has_radial:
-            base_pos -= Vec3(frame.origin.x, 0, frame.origin.z)
-    elif resolved_node.get("position") is not None:
-        raw_pos = resolved_node["position"]
+        if radial_origin is not None:
+            base_pos -= radial_origin
+    elif raw_pos is not None:
         base_pos = raw_pos if isinstance(raw_pos, Vec3) else Vec3.from_seq(raw_pos)
     elif has_radial:
         base_pos = Vec3(0, v_val or 0, 0)
@@ -1152,25 +1164,18 @@ def _resolve_leaf(
             transformed_props[dir_key] = _nearest_cardinal_direction(d_ang)
 
     # radial ステップを含み facing 未指定なら最終方位を設定
-    if has_radial and "facing" not in transformed_props and shape is None:
+    if has_radial and "facing" not in transformed_props and not uses_local_origin:
         f_ang = 90.0
         for step in steps_inner_to_outer:
             f_ang, _ = _apply_direction_angle(f_ang, step, u_axis=u_axis)
         transformed_props["facing"] = _nearest_cardinal_direction(f_ang)
 
     geometry_pose = None
-    if shape is not None:
+    decor_rotation = 0
+    if uses_local_origin:
         raw_props = resolved_node.get("props", {})
         if not isinstance(raw_props, Mapping):
             raise WorldForgeError(f"{derived_id} の props はオブジェクトが必要です")
-        args = basic_shape_args(part_type, merged_props, size, host_initial or "", derived_id)
-        role = shape["role"]
-        role_value = merged_roles.get(role, context.part_roles.get(role))
-        shape_props = dict(merged_props)
-        if role_value is not None:
-            material = BlockState.parse(merged_roles.get(role_value, context.part_roles.get(role_value, role_value)))
-            if (material.properties or material.id.endswith("_stairs")) and "block" not in shape_props:
-                shape_props["block"] = str(material)
         # 合成後の東向きを格子へ丸め、鏡映の有無と合わせて方位を確定する。
         east_angle = 0.0
         moved_origin = (0.0, 0.0, 0.0)
@@ -1188,6 +1193,26 @@ def _resolve_leaf(
         if mirrored:
             orientation = Transform.mirror("z", 0).then(orientation)
         final_tf = Transform(orientation.rows, Vec3(*(round(value) for value in moved_origin)))
+        if host_initial in _CARDINAL_HOST_ANGLE:
+            host = orientation.apply_direction(host_initial)
+
+    if decor is not None:
+        validate_basic_decor_props(part_type, merged_props, derived_id)
+        # 装飾の局所データは保持し、生成時にフレームを介して位置と状態を変換する。
+        transformed_props = merged_props
+        if frame is not None and frame.v_axis.y == 0:
+            v_dir = next(name for name, axis in DIRECTIONS.items() if axis == frame.v_axis)
+            moved_v = final_tf.apply_direction(v_dir)
+            decor_rotation = (_CARDINAL_HOST_ANGLE[moved_v] - _CARDINAL_HOST_ANGLE[v_dir]) % 360
+    elif shape is not None:
+        args = basic_shape_args(part_type, merged_props, size, host_initial or "", derived_id)
+        role = shape["role"]
+        role_value = merged_roles.get(role, context.part_roles.get(role))
+        shape_props = dict(merged_props)
+        if role_value is not None:
+            material = BlockState.parse(merged_roles.get(role_value, context.part_roles.get(role_value, role_value)))
+            if (material.properties or material.id.endswith("_stairs")) and "block" not in shape_props:
+                shape_props["block"] = str(material)
         if shape["generator"] == "geometry":
             transformed_props = dict(merged_props)
             offset = zero
@@ -1199,8 +1224,6 @@ def _resolve_leaf(
             )
             if "block" in shape_props and "block" not in merged_props:
                 merged_roles[role] = transformed_props.pop("block")
-        if host_initial in _CARDINAL_HOST_ANGLE:
-            host = final_tf.apply_direction(host_initial)
         if position is not None:
             position += offset
 
@@ -1214,6 +1237,7 @@ def _resolve_leaf(
         u_axis=u_axis,
         frame_origin=frame_origin,
         v_axis=v_axis,
+        radial_origin=radial_origin if decor is not None else None,
     )
 
     for extra_key in ("decoration", "tags"):
@@ -1256,6 +1280,7 @@ def _resolve_leaf(
         clearances=transformed_clearances,
         metadata=slot_meta,
         geometry_pose=geometry_pose,
+        decor_rotation=decor_rotation,
     )
     out_parts.append(expanded)
     out_clearances.extend(transformed_clearances)

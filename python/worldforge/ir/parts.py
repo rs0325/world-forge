@@ -13,12 +13,14 @@ from worldforge.ir.schema import (
     CompileNotice,
     LocalFrame,
     NormalizedPart,
+    basic_decor_spec,
     basic_shape_args,
     basic_shape_spec,
     load_parts_catalog,
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
+from worldforge.model.transform import Transform
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume, CellAttributes
 
@@ -2235,6 +2237,78 @@ def _expand_geometry(
     return openings, result.locked_stair_positions
 
 
+def _expand_basic_decor(
+    volume: BlockVolume,
+    part: NormalizedPart,
+    frame: LocalFrame,
+    spec: Mapping[str, Any],
+    existing_clearances: Sequence[ClearanceReservation],
+    locked_stairs_out: set[Vec3] | None,
+) -> None:
+    from worldforge.ir.micro_ops import (
+        ProfileElement,
+        SculptCell,
+        profile_sweep,
+        relief_recess,
+        stair_sculpt,
+        surface_pattern,
+    )
+    from worldforge.ir.symmetry_ops import transform_local_frame
+
+    # 展開済みの原点を固定し、局所方向とブロック状態だけをその原点の周りで変換する。
+    local = _make_part_local_frame(frame, part.u or 0, part.v or 0, part.w, 1, mirrored=part.mirrored)
+    if part.decor_rotation:
+        local = transform_local_frame(local, Transform.rotation(part.decor_rotation, local.origin))
+
+    args = dict(part.props)
+    args.update(
+        clearances=(*existing_clearances, *getattr(volume, "geometry_clearances", ()), *part.clearances),
+        constraints=getattr(volume, "geometry_constraints", None),
+        index=default_block_index(),
+        source_id=part.source_id,
+    )
+    generator = spec["generator"]
+    if generator != "stair_sculpt":
+        width, height = part.size if part.size is not None else spec["defaultSize"]
+        args.setdefault("width", width)
+        args.setdefault("height", height)
+
+    if generator == "relief_recess":
+        args.setdefault("block", resolve_role_block(part.roles, spec["role"], "minecraft:stone_bricks"))
+        for key in ("block", "backing_block"):
+            if key in args:
+                state = args[key]
+                args[key] = local.transform_state(BlockState.parse(state) if isinstance(state, str) else state)
+        if args.get("mode") == "shadow_groove" and "groove_block" in args:
+            groove = BlockState.parse(args["groove_block"])
+            if not groove.id.endswith("_stairs") and (
+                args.get("groove_axis", "vertical") == "vertical" or args.get("groove_style") == "wall"
+            ):
+                # 階段で成形する溝は micro_ops 側で向きを確定する。
+                groove = local.transform_state(groove)
+            args["groove_block"] = groove
+        result = relief_recess(volume, local, **args)
+    elif generator == "profile_sweep":
+        profile = []
+        for entry in args.pop("profile"):
+            block_shape = entry.get("block_shape", "full")
+            if ":" in block_shape:
+                block_shape = BlockState.parse(block_shape)
+            profile.append(ProfileElement(**{**entry, "block_shape": block_shape}))
+        result = profile_sweep(volume, local, profile, roles=part.roles, **args)
+    elif generator == "stair_sculpt":
+        cells = [SculptCell(**cell) for cell in args.pop("cells")]
+        result = stair_sculpt(volume, local, cells, roles=part.roles, **args)
+    elif generator == "surface_pattern":
+        result = surface_pattern(volume, local, roles=part.roles, **args)
+    else:
+        raise WorldForgeError(f"未対応の基本装飾ジェネレータです: {generator!r}")
+
+    if locked_stairs_out is not None:
+        locked_stairs_out.difference_update(result.placed_cells, result.carved_cells)
+        locked_stairs_out.update(result.locked_stair_positions)
+
+
 def compile_part(
     volume: BlockVolume,
     part: NormalizedPart,
@@ -2253,6 +2327,10 @@ def compile_part(
 ) -> tuple[list[ClearanceReservation], list[CompileNotice]]:
     """単一建築部品を局所フレーム ``(u, v, w)`` 経由で ``BlockVolume`` へ展開する。"""
     resolved_catalog = catalog if catalog is not None else load_parts_catalog()
+    decor = basic_decor_spec(part.part_type)
+    if decor is not None:
+        _expand_basic_decor(volume, part, frame, decor, existing_clearances, locked_stairs_out)
+        return [], []
     if basic_shape_spec(part.part_type) is not None:
         surface = part.props.get("solver") == "surface"
         tracker = _WriteTrackingVolume(volume) if locked_stairs_out is not None or surface else None

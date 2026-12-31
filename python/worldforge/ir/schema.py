@@ -48,6 +48,7 @@ DEFAULT_CATALOG_PATH = _DATA_PATH / "parts" / "cottage_core.json"
 LARGE_BUILDING_CATALOG_PATH = _DATA_PATH / "parts" / "large_building.json"
 COMPOUND_ROOF_CATALOG_PATH = _DATA_PATH / "parts" / "compound_roof_parts.json"
 BASIC_SHAPES_CATALOG_PATH = _DATA_PATH / "parts" / "basic_shapes.json"
+BASIC_DECORATIONS_CATALOG_PATH = _DATA_PATH / "parts" / "basic_decorations.json"
 
 
 @lru_cache(maxsize=8)
@@ -66,7 +67,10 @@ def _load_merged_default_catalog() -> dict[str, Any]:
         "styles": dict(base.get("styles", {})),
         "parts": dict(base.get("parts", {})),
     }
-    for extra_path in (LARGE_BUILDING_CATALOG_PATH, COMPOUND_ROOF_CATALOG_PATH, BASIC_SHAPES_CATALOG_PATH):
+    for extra_path in (
+        LARGE_BUILDING_CATALOG_PATH, COMPOUND_ROOF_CATALOG_PATH,
+        BASIC_SHAPES_CATALOG_PATH, BASIC_DECORATIONS_CATALOG_PATH,
+    ):
         resolved_extra = extra_path.resolve()
         if resolved_extra.exists():
             extra = _load_catalog_cached(str(resolved_extra))
@@ -81,7 +85,7 @@ def load_parts_catalog(path: Path | str | None = None) -> dict[str, Any]:
     """実行可能パラメトリック建築部品カタログを読み込む。
 
     ``path`` 省略時は ``cottage_core.json``・``large_building.json``・
-    ``compound_roof_parts.json``・``basic_shapes.json`` を統合ロードする。
+    ``compound_roof_parts.json``・``basic_shapes.json``・``basic_decorations.json`` を統合ロードする。
     """
     if path is None:
         return _load_merged_default_catalog()
@@ -94,6 +98,13 @@ def basic_shape_spec(part_type: str) -> Mapping[str, Any] | None:
     if not part_type.startswith("shape."):
         return None
     return _load_catalog_cached(str(BASIC_SHAPES_CATALOG_PATH))["parts"].get(part_type)
+
+
+def basic_decor_spec(part_type: str) -> Mapping[str, Any] | None:
+    """基本装飾のカタログ定義を返す。"""
+    if not part_type.startswith("decor."):
+        return None
+    return _load_catalog_cached(str(BASIC_DECORATIONS_CATALOG_PATH))["parts"].get(part_type)
 
 
 def validate_basic_shape_coordinates(fields: Mapping[str, Any], source_id: str) -> None:
@@ -127,8 +138,8 @@ _SHAPE_VALIDATOR = validators.extend(
 )
 
 
-@lru_cache(maxsize=9)
-def _shape_props_validator(name: str) -> Draft202012Validator:
+@lru_cache(maxsize=None)
+def _part_props_validator(name: str) -> Draft202012Validator:
     path = (
         _PACKAGED_DATA / "authoring_ir.schema.json" if _PACKAGED_DATA.is_dir()
         else _DATA_PATH / "schemas" / "authoring_ir.schema.json"
@@ -160,7 +171,7 @@ def basic_shape_args(
     def fail(field: str, reason: str) -> NoReturn:
         raise WorldForgeError(f"{source_id} ({part_type}) の {field}: {reason}")
 
-    error = next(_shape_props_validator(spec["propsSchema"]).iter_errors(props), None)
+    error = next(_part_props_validator(spec["propsSchema"]).iter_errors(props), None)
     if error is not None:
         if part_type == "shape.geometry":
             error = _geometry_validation_error(error)
@@ -246,6 +257,19 @@ def basic_shape_args(
         except WorldForgeError as exc:
             fail(field, str(exc))
     return args
+
+
+def validate_basic_decor_props(part_type: str, props: Any, source_id: str) -> None:
+    """上書き適用後の基本装飾の入力を検証する。"""
+    spec = basic_decor_spec(part_type)
+    assert spec is not None
+    error = next(_part_props_validator(spec["propsSchema"]).iter_errors(props), None)
+    if error is not None:
+        field = ".".join(("props", *map(str, error.absolute_path)))
+        raise WorldForgeError(f"{source_id} ({part_type}) の {field}: {error.message}")
+    mask = props.get("inlay_mask")
+    if mask is not None and any(len(row) != len(mask[0]) for row in mask):
+        raise WorldForgeError(f"{source_id} の props.inlay_mask の全行は同一幅が必要です")
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +373,7 @@ class NormalizedPart:
     mirrored: bool = False
     explicit_instance: bool = False
     geometry_pose: tuple[float, float, float, float] | None = None
+    decor_rotation: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -376,13 +401,25 @@ class NormalizedPart:
             result["explicitInstance"] = True
         if self.geometry_pose is not None:
             result["geometryPose"] = list(self.geometry_pose)
+        if self.decor_rotation:
+            result["decorRotation"] = self.decor_rotation
         return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NormalizedPart:
-        if basic_shape_spec(str(data["type"])) is not None:
+        part_type = str(data["type"])
+        decor = basic_decor_spec(part_type)
+        if basic_shape_spec(part_type) is not None or decor is not None:
             validate_basic_shape_coordinates(data, str(data["sourceId"]))
         size_raw = data.get("size")
+        if decor is not None and size_raw is not None and (
+            not isinstance(size_raw, (list, tuple))
+            or len(size_raw) != 2
+            or any(type(value) is not int or value < 1 for value in size_raw)
+        ):
+            raise WorldForgeError(f"{data['sourceId']} の size は正の整数2要素が必要です")
+        if decor is not None:
+            validate_basic_decor_props(part_type, data.get("props", {}), str(data["sourceId"]))
         size = (int(size_raw[0]), int(size_raw[1])) if size_raw is not None else None
         raw_min_d = data.get("minDensity", data.get("min_density"))
         raw_clearances = data.get("clearances", ())
@@ -390,7 +427,7 @@ class NormalizedPart:
             source_id=str(data["sourceId"]),
             id=data.get("id"),
             host=str(data["host"]),
-            part_type=str(data["type"]),
+            part_type=part_type,
             u=int(data["u"]) if data.get("u") is not None else None,
             v=int(data["v"]) if data.get("v") is not None else None,
             w=int(data.get("w", 0)),
@@ -406,6 +443,7 @@ class NormalizedPart:
                 data.get("explicitInstance", data.get("explicit_instance", False))
             ),
             geometry_pose=tuple(data["geometryPose"]) if "geometryPose" in data else None,
+            decor_rotation=data.get("decorRotation", 0),
         )
 
 
