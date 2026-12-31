@@ -1,0 +1,179 @@
+"""曲線と距離場から、壁面に取り付ける立体彫刻を生成する。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from math import hypot
+
+from worldforge.ir.ornament import (
+    DecorIntent,
+    OrnamentCell,
+    OrnamentSpec,
+    deterministic_rng,
+    register_ornament_generator,
+)
+from worldforge.ir.primitives import eval_curve_profile, sample_curve_profile_2d
+
+SCULPT_MOTIFS = ("corbel", "bracket", "crest", "blind_arch", "rosette", "scroll")
+
+
+def _field(
+    intent: DecorIntent, width: int, height: int,
+) -> tuple[tuple[float, ...], ...]:
+    rng = deterministic_rng(f"sculpt.{intent.motif}", intent.seed)
+    power = rng.uniform(0.8, 3.0)
+    bias = rng.uniform(-0.12, 0.12)
+    phase = rng.random()
+    motif = intent.motif
+    profile = rng.choice(("linear", "convex", "concave", "segmental"))
+    arch = ()
+    if motif == "blind_arch":
+        arch = sample_curve_profile_2d(
+            width, height - 2, rng.choice(("semicircular", "pointed", "segmental")),
+            sagitta=0.25 + 0.65 * phase,
+        )
+    ray_u, ray_v = rng.uniform(0.50, 1.05), rng.uniform(0.50, 1.05)
+
+    def reach(u: int, v: int) -> float:
+        x = (2 * u + 1 - width) / width
+        y = (2 * v + 1 - height) / height
+        t = (v + 0.5) / height
+        if motif == "corbel":
+            taper = eval_curve_profile(1 - t, profile, power=power)
+            return 1.04 + 0.86 * taper - abs(x) * (0.36 + phase * (1 - t)) + bias
+        if motif == "bracket":
+            arm = 1.72 - (0.45 + phase * 0.78) * abs(x) - 2.2 * (height - 1 - v) / height
+            brace = 1.5 - abs(x) * (1.0 + phase) - (0.42 + bias) * t
+            foot = 1.60 - (0.26 + phase * 1.03) * abs(x) - 2.2 * t
+            return max(arm, brace, foot)
+        if motif == "crest":
+            peak = eval_curve_profile(abs(x), profile, power=power)
+            if phase >= 0.5:
+                side_peak = eval_curve_profile(abs(abs(x) - 0.67) * 2, "pointed")
+                peak = max(peak, (0.58 + phase * 0.25) * side_peak)
+            return 0.99 + 0.9 * (peak - t) - 0.36 * abs(x) * t + bias
+        if motif == "blind_arch":
+            crown = 1 + arch[u]
+            if phase > 0.67 and abs(x) < 0.6:
+                crown = min(height - 1, crown + (abs(x) < 0.2))
+            rim = 1.63 - (0.52 + bias) * abs(v - crown)
+            pier = 1.53 - (1.7 + phase) * (1 - abs(x) - 1 / width) if v <= crown else 0
+            return max(rim, pier)
+        if motif == "rosette":
+            radius = (1 - phase) * (abs(x) + abs(y)) + phase * max(abs(x), abs(y))
+            petal = eval_curve_profile(radius, profile, power=power)
+            boss = eval_curve_profile(max(abs(x), abs(y)), "convex", power=2)
+            flute = eval_curve_profile(min(abs(x), abs(y)) * 3.2, "linear")
+            ray = (ray_u if abs(x) > abs(y) else ray_v) * flute - 0.12 * radius + bias
+            return max(0.32 + 1.46 * petal + bias, 2.4 * boss - 0.88 + bias, ray)
+
+        center_y = 0.23 + bias
+        curl = hypot(x + 0.47, y - center_y)
+        ring = 1.57 - (2.2 + phase) * abs(curl - (0.31 + bias))
+        spine = center_y - 0.58 * (x + 0.47) + (0.25 + bias) * x * x
+        wing = 1.24 - 0.23 * x - (1.6 + phase) * abs(y - spine)
+        return max(ring if x < 0.1 else 0, wing)
+
+    # 回転指定では上下にも同じ輪郭を展開する。
+    return tuple(
+        tuple(reach(u, max(v, height - 1 - v) if intent.symmetry == "rotational" else v)
+              for u in range(width))
+        for v in range(height)
+    )
+
+
+def _section(
+    field: tuple[tuple[float, ...], ...], u: int, v: int, intent: DecorIntent,
+) -> tuple[OrnamentCell, OrnamentCell | None]:
+    height, width = len(field), len(field[0])
+    reach = field[v][u]
+    slope_v = field[min(height - 1, v + 1)][u] - field[max(0, v - 1)][u]
+    slope_u = field[v][min(width - 1, u + 1)] - field[v][max(0, u - 1)]
+    half = "top" if slope_v > 0 else "bottom"
+    centered = intent.symmetry == "rotational" and 2 * v == height - 1
+    if intent.symmetry == "rotational":
+        # 回転軸の両側で、階段やスラブの上下も反転する。
+        upper = 2 * v > height - 1
+        half = "top" if slope_v > 0 or (slope_v == 0 and upper) else "bottom"
+    facing = "back"
+    if intent.motif == "rosette" and abs(slope_u) > abs(slope_v) + 0.18:
+        facing = "right" if slope_u > 0 else "left"
+    if intent.symmetry == "asymmetric_right":
+        u = width - 1 - u
+    solid_threshold = 1.29 if intent.depth == 1 else 0.95
+    if reach >= solid_threshold or centered:
+        base = OrnamentCell(u, v, 1, "full", "trim")
+    elif reach >= 0.80:
+        base = OrnamentCell(u, v, 1, "stairs", "trim", facing, half)
+    else:
+        shape = "slab_top" if half == "top" else "slab_bottom"
+        base = OrnamentCell(u, v, 1, shape, "trim", half=half)
+
+    if intent.depth == 1 or reach < 0.95:
+        return base, None
+    if centered:
+        return base, OrnamentCell(u, v, 2, "full", "trim", is_primary=False)
+    # 階段が隅形状に変わっても、フルブロックの下地とは半面以上で接する。
+    return base, OrnamentCell(u, v, 2, "stairs", "trim", "back", half, is_primary=False)
+
+
+def generate_sculpt_ornament(intent: DecorIntent) -> OrnamentSpec:
+    """正規化済みの要求から支持面を削らない立体彫刻を生成する。
+
+    幅・高さは各3マス以上。未知のモチーフやモチーフに合わない対称性は ValueError とする。
+    """
+    motif = intent.motif
+    size = intent.size
+    if motif == "auto":
+        motif = deterministic_rng("sculpt.motif", intent.seed).choice(SCULPT_MOTIFS)
+    if motif not in SCULPT_MOTIFS:
+        raise ValueError(f"sculpt で使えないモチーフです: {motif!r}")
+    symmetry = intent.symmetry
+    if motif == "scroll":
+        if symmetry == "auto":
+            symmetry = "asymmetric_left"
+        if symmetry not in ("asymmetric_left", "asymmetric_right"):
+            raise ValueError("scroll の対称性には asymmetric_left または asymmetric_right が必要です")
+    else:
+        if symmetry == "auto":
+            symmetry = "rotational" if motif == "rosette" else "mirror"
+        if symmetry not in ("mirror", "rotational"):
+            raise ValueError(f"{motif} の対称性には mirror または rotational が必要です")
+    if size is None:
+        size = (3, 3) if motif in ("corbel", "bracket") else (5, 5)
+    width, height = size
+    if width < 3 or height < 3:
+        raise ValueError("sculpt の幅と高さには各3マス以上が必要です")
+    intent = replace(intent, motif=motif, symmetry=symmetry, size=size)
+    field = _field(intent, width, height)
+    cells = []
+    detail_groups: dict[tuple[int, int], list[OrnamentCell]] = {}
+    for v, row in enumerate(field):
+        for u, reach in enumerate(row):
+            if reach < 0.57:
+                continue
+            base, detail = _section(field, u, v, intent)
+            cells.append(base)
+            if detail is not None:
+                key_u = u if motif == "scroll" else min(u, width - 1 - u)
+                key_v = min(v, height - 1 - v) if symmetry == "rotational" else v
+                detail_groups.setdefault((key_u, key_v), []).append(detail)
+
+    # 回転軸上のフルブロックより先に、その上下の階段を積む。
+    detail = sorted(
+        detail_groups,
+        key=lambda p: (symmetry == "rotational" and 2 * p[1] == height - 1,
+                       motif == "rosette" and 2 * p[0] < width - 2,
+                       -field[p[1]][p[0]], p[1], p[0]),
+    )
+    for key in detail[:round(len(detail) * intent.density)]:
+        cells.extend(detail_groups[key])
+    u, v, w = zip(*((cell.du, cell.dv, cell.dw) for cell in cells))
+    anchors = tuple(sorted((cell.du, cell.dv, 0) for cell in cells if cell.dw == 1))
+    return OrnamentSpec(
+        intent, size, ((min(u), max(u)), (min(v), max(v)), (1, max(w))),
+        0, 1, anchors, tuple(cells),
+    )
+
+
+register_ornament_generator("sculpt", generate_sculpt_ornament)
