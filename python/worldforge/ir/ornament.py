@@ -12,7 +12,6 @@ from typing import Literal
 
 from worldforge.blockdata.geometry import contact_pixels
 from worldforge.blockdata.index import BlockIndex, default_block_index, is_functional_block
-from worldforge.bridge.diff import is_block_entity
 from worldforge.contracts.types import OPPOSITE_FACE, BlockVisualShape
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.constraints import PlacementConstraints
@@ -30,7 +29,6 @@ from worldforge.ir.palette_resolver import (
 from worldforge.ir.primitives import _vec_to_direction
 from worldforge.ir.schema import ClearanceReservation, LocalFrame
 from worldforge.ir.shaders import derive_shape_variant_id
-from worldforge.ir.shape_solver import _trapdoor_backing_face
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
@@ -251,6 +249,8 @@ def resolve_ornament_palette(
 
     木目の向きと木口の保護は、隣接状態が揃う配置時に確定する。
     """
+    from worldforge.bridge.diff import is_block_entity
+
     idx = index if index is not None else default_block_index()
     effective_rules = _effective_rules(constraints)
     raw_roles = {"trim": roles.trim, "accent": roles.accent} if isinstance(roles, ResolvedDecorPalette) else roles or {}
@@ -572,6 +572,8 @@ def place_ornament(
         if (state.id.endswith(_CONNECTORS) or state.id == "minecraft:chain") and cell.role not in explicit_roles:
             return fail("implicit_connector", "接続部品には明示の材質指定が必要です", pos)
         if record.shape == "trapdoor" and record.has_cutout:
+            from worldforge.ir.shape_solver import _trapdoor_backing_face
+
             face = _trapdoor_backing_face(resolved)
             backing = neighbors.get(face)
             backing_record = idx.get(backing.id) if backing is not None else None
