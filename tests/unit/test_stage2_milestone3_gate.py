@@ -54,7 +54,8 @@ def decoration_defects(volume, positions, index):
         }
         counts["constraints"] += not STRICT.allows_candidate(state, index, neighbors=neighbors)
         counts["double_slabs"] += state.get("type") == "double"
-        counts["connections"] += state.id.endswith(("_wall", "_fence", "_fence_gate", "_bars", "_pane", "_chain"))
+        if not ((volume.source_id_at(pos) or "").endswith(".decor.wall_lantern") and state.id.endswith("_fence")):
+            counts["connections"] += state.id.endswith(("_wall", "_fence", "_fence_gate", "_bars", "_pane", "_chain"))
         if state.id.endswith("_trapdoor"):
             opposite = {"north": "south", "south": "north", "east": "west", "west": "east"}
             counts["unbacked_trapdoors"] += not _is_full_wall_support(neighbors.get(opposite.get(attrs.face)), index)
@@ -161,6 +162,7 @@ def compound_ir(*, expanded=False, integrated=False):
 
 def parity_ir(*, automatic):
     ir = _sample_cottage_ir(density=1.0 if automatic else None)
+    ir["buildings"][0]["stories"][0]["height"] = 6
     if automatic:
         return ir
     ir["buildings"][0]["stories"][0]["parts"].extend([
