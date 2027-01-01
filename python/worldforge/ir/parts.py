@@ -2160,7 +2160,7 @@ def _expand_geometry(
     import numpy as np
 
     from worldforge.ir.constraints import PlacementConstraints
-    from worldforge.ir.geometry_field import TransformedField
+    from worldforge.ir.geometry_field import TransformedField, geometry_material_roles
     from worldforge.ir.shape_solver import VoxelShapeSolver
     from worldforge.model.transform import Transform
 
@@ -2204,17 +2204,7 @@ def _expand_geometry(
 
     role_blocks = {}
     if not carve:
-        pending = [(node, default_role)]
-        used_roles: dict[str, None] = {}
-        while pending:
-            child, inherited_role = pending.pop()
-            role = child.get("role", inherited_role)
-            children = (child["child"],) if "child" in child else child.get("children", ())
-            if children:
-                material_children = children[:1] if child["type"] == "difference" else children
-                pending.extend((item, role) for item in reversed(material_children))
-            else:
-                used_roles[role] = None
+        used_roles = geometry_material_roles(node, default_role)
         if "block" not in props and (
             default_role in used_roles or any(role not in part.roles for role in used_roles)
         ) and default_role in part.roles:

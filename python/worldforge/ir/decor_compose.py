@@ -1,4 +1,4 @@
-"""局所座標上の離散装飾を展開し、一括で安全配置する。"""
+"""局所座標上の離散装飾と連続幾何を合成し、一括で安全配置する。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
 
+import numpy as np
+
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.decor_staging import (
     LocalUVW,
     StagingFailure,
+    StagingGeometry,
     StagingResult,
     StagingStep,
     _effective_rules,
@@ -20,6 +23,7 @@ from worldforge.ir.decor_staging import (
     resolve_ornament_palette,
     stage_decor,
 )
+from worldforge.ir.geometry_field import TransformedField, build_geometry_field, geometry_material_roles
 from worldforge.ir.schema import ClearanceReservation, LocalFrame, validate_basic_decor_props
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -237,6 +241,15 @@ def _sculpt(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
 
 
 _OPERATIONS = {"relief_recess": _relief, "profile_sweep": _sweep, "surface_pattern": _pattern, "stair_sculpt": _sculpt}
+_GEOMETRY_VARIANTS = {"stairs": "allow_stairs", "slab": "allow_slabs", "trapdoor": "allow_trapdoors",
+                      "wall": "allow_walls", "fence": "allow_fences"}
+
+
+def _local_geometry(step: Mapping[str, Any], frame: LocalFrame) -> TransformedField:
+    matrix = np.asarray([tuple(axis) for axis in (frame.u_axis, frame.v_axis, frame.w_axis)]).T
+    # 負方向の軸でも、局所セルの中心を対応するワールドセルの中心に合わせる。
+    origin = np.asarray(tuple(frame.to_world(*_offset(step)))) + (1 - matrix.sum(axis=1)) / 2
+    return TransformedField(build_geometry_field(step["geometry"]), matrix, tuple(origin))
 
 
 def build_regular_decor_steps(
@@ -355,10 +368,20 @@ def place_decor_compose(
     inherited = roles or {}
     materials = {**inherited, **{key: inherited.get(value, value) for key, value in props.get("roles", {}).items()}}
     plans = []
+    geometry_plans: dict[str, tuple[TransformedField, tuple[str, ...]]] = {}
     shapes_by_role: dict[str, set[str]] = defaultdict(set)
     role_origins = {}
     for step in steps:
         try:
+            if step["op"] == "local_geometry":
+                used_roles = geometry_material_roles(step["geometry"], step.get("role", "trim"))
+                geometry_plans[step["id"]] = _local_geometry(step, frame), used_roles
+                if step.get("merge_mode") != "carve" and not step.get("carve_only", False):
+                    for role in used_roles:
+                        shapes_by_role[role].add("full")
+                        role_origins.setdefault(role, (step["id"], None))
+                plans.append((step, _Plan(), None))
+                continue
             plan = _OPERATIONS[step["op"]](step, size)
         except WorldForgeError as error:
             return StagingResult(failure=StagingFailure(step["id"], None, "invalid_step", str(error)))
@@ -402,11 +425,24 @@ def place_decor_compose(
             for uvw, cell in plan.cells.items():
                 cells[uvw] = state_for(cell)
             require_backing = step.get("require_backing", True)
+            geometry = None
+            if step_id in geometry_plans:
+                shape, used_roles = geometry_plans[step_id]
+                role = step.get("role", "trim")
+                carve = step.get("merge_mode") == "carve" or step.get("carve_only", False)
+                connectors = frozenset(kind for kind in ("wall", "fence") if step.get(_GEOMETRY_VARIANTS[kind], False))
+                excluded = frozenset(kind for kind, option in _GEOMETRY_VARIANTS.items()
+                                     if not step.get(option, kind not in ("wall", "fence")))
+                role_blocks = {} if carve else {key: frame.transform_state(palette[key, "full"]) for key in used_roles}
+                block = role_blocks.pop(role, None) or next(iter(role_blocks.values()), resolved[_CUT])
+                geometry = StagingGeometry(shape, block, role, role_blocks, carve,
+                                           step.get("preserve_host", not carve), excluded, connectors)
             uvw = None
             staged.append(StagingStep(step_id, cells, merge_mode=step.get("merge_mode", "error"),
                                       required=step.get("required", True), lock_stairs=step.get("lock_stairs", False),
                                       require_backing=require_backing, backing_surfaces=plan.backing_surfaces,
-                                      backing_block=state_for(backing) if backing is not None else None))
+                                      backing_block=state_for(backing) if backing is not None else None,
+                                      geometry=geometry))
         except (ValueError, WorldForgeError) as error:
             return StagingResult(failure=StagingFailure(step_id, uvw, "invalid_step", str(error)))
 

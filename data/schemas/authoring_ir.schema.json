@@ -402,8 +402,33 @@
         {"$ref": "#/$defs/DecorComposeRelief"},
         {"$ref": "#/$defs/DecorComposeSweep"},
         {"$ref": "#/$defs/DecorComposePattern"},
-        {"$ref": "#/$defs/DecorComposeSculpt"}
+        {"$ref": "#/$defs/DecorComposeSculpt"},
+        {"$ref": "#/$defs/DecorComposeLocalGeometry"}
       ]
+    },
+    "DecorComposeLocalGeometry": {
+      "allOf": [
+        {"$ref": "#/$defs/DecorComposeStepCommon"},
+        {
+          "required": ["geometry"],
+          "properties": {
+            "op": {"const": "local_geometry"},
+            "geometry": {
+              "$ref": "#/$defs/GeometryNode",
+              "description": "X/Y/Z を局所 U/V/W として解釈する。各セル (u,v,w) は [u,u+1]×[v,v+1]×[w,w+1] を占める。"
+            },
+            "role": {"type": "string", "minLength": 1, "default": "trim"},
+            "carve_only": {"type": "boolean", "description": "既存材から幾何形状を差し引く。セル全体の切削には merge_mode=carve、部分形状を残す場合は replace を使う。"},
+            "preserve_host": {"type": "boolean", "description": "既存セルを空気に置き換えない。既定では加算時に保持し、切削時に保持しない。"},
+            "allow_stairs": {"type": "boolean", "default": true},
+            "allow_slabs": {"type": "boolean", "default": true},
+            "allow_trapdoors": {"type": "boolean", "default": true},
+            "allow_walls": {"type": "boolean", "default": false},
+            "allow_fences": {"type": "boolean", "default": false}
+          }
+        }
+      ],
+      "unevaluatedProperties": false
     },
     "DecorComposeRelief": {
       "allOf": [
