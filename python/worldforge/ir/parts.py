@@ -2284,9 +2284,36 @@ def _expand_basic_decor(
     if generator == "compose":
         from worldforge.ir.decor_compose import DecorComposeError, place_decor_compose
 
+        diagnostics = getattr(volume, "decor_diagnostics", None)
+
+        def record_metrics(before, after, core, explicit_coords):
+            from worldforge.ir.decor_staging import _local_uvw
+            from worldforge.verify.decor_metrics import evaluate_standalone_ornament, summarize_decor_metrics
+
+            footprint = AABB.of(Vec3(*_local_uvw(local, core.min)), Vec3(*_local_uvw(local, core.max)))
+            context = after.bounds() or core
+            depth = AABB.of(Vec3(*_local_uvw(local, context.min)), Vec3(*_local_uvw(local, context.max)))
+            region = AABB(
+                Vec3(footprint.min.x, footprint.min.y, min(depth.min.z, footprint.min.z)),
+                Vec3(footprint.max.x, footprint.max.y, max(depth.max.z, footprint.max.z)),
+            )
+            metrics = evaluate_standalone_ornament(
+                before, after, placement["index"], frame=local, region=region, explicit_coords=explicit_coords,
+                sealed_support=True, clearances=placement["clearances"], constraints=placement["constraints"],
+                include_signatures=False,
+            )
+            diagnostics.append({
+                "source_id": part.source_id,
+                "bounds": [core.min.to_list(), core.max.to_list()],
+                "u_axis": local.u_axis.to_list(),
+                "w_axis": local.w_axis.to_list(),
+                **summarize_decor_metrics(metrics),
+            })
+
         result = place_decor_compose(
             volume, local, args, size=part.size or tuple(spec["defaultSize"]), roles=part.roles,
-            locked_positions=locked_stairs_out or (), **placement,
+            locked_positions=locked_stairs_out or (), on_staged=record_metrics if diagnostics is not None else None,
+            **placement,
         )
         if result.failure is not None:
             raise DecorComposeError(part.source_id, result.failure)

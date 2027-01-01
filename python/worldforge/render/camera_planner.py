@@ -116,6 +116,49 @@ def _collect_source_ids_in_bounds(
     return tuple(seen)
 
 
+def plan_decor_shots(
+    bounds: AABB,
+    *,
+    u_axis: Vec3,
+    w_axis: Vec3,
+    prefix: str = "decor",
+    section: bool = False,
+    section_bounds: AABB | None = None,
+) -> tuple[ShotSpec, ...]:
+    """装飾の局所正面と斜め45度を撮る。section では横半分を切って奥行きを見せる。"""
+    horizontal = u_axis if not u_axis.y else Vec3(w_axis.z, 0, -w_axis.x)
+    front = tuple(w_axis)
+    if w_axis.y:
+        front = (0, w_axis.y, 0.01)
+    diagonal = tuple(w_axis + horizontal + (Vec3(0, 1, 0) if not w_axis.y else Vec3(0, 0, 0)))
+    if not w_axis.y:
+        diagonal = (diagonal[0], 0.32, diagonal[2])
+    overlays = OverlayRequest(show_violation_badges=False, show_source_labels=False)
+    shots = [
+        ShotSpec(f"{prefix}_front", "elevation", camera=_camera_from_direction(bounds, front), overlays=overlays),
+        ShotSpec(f"{prefix}_oblique", "orbit", camera=_camera_from_direction(bounds, diagonal), overlays=overlays),
+    ]
+    if section:
+        axis = next(i for i, component in enumerate(horizontal) if component)
+        if section_bounds is None:
+            behind = w_axis * 2
+            section_bounds = AABB(Vec3.min(bounds.min, bounds.min - behind), Vec3.max(bounds.max, bounds.max - behind))
+        lo, hi = list(section_bounds.min), list(section_bounds.max)
+        mid = (lo[axis] + hi[axis]) // 2
+        if horizontal[axis] > 0:
+            hi[axis] = mid
+        else:
+            lo[axis] = mid
+        clip = AABB(Vec3.from_seq(lo), Vec3.from_seq(hi))
+        direction = tuple(side + forward * 0.72 for side, forward in zip(horizontal, w_axis, strict=True))
+        shots.append(ShotSpec(
+            f"{prefix}_section", "section",
+            camera=_camera_from_direction(clip, direction, distance_scale=1.32, clip_box=clip),
+            clip_box=clip, overlays=overlays,
+        ))
+    return tuple(shots)
+
+
 def _build_violation_shot(item: ViolationItem, *, preset: ShotPreset = "vanilla") -> ShotSpec:
     camera = item.suggested_camera or _camera_from_direction(
         item.bounds,

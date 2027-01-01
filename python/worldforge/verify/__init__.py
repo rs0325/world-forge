@@ -35,6 +35,13 @@ from worldforge.verify.contact import (
     is_air_state,
     is_valid_structural_contact,
 )
+from worldforge.verify.decor_benchmarks import (
+    DecorBenchmark,
+    check_decor_edit,
+    compare_decor_variants,
+    decor_benchmarks,
+    evaluate_decor_benchmark,
+)
 from worldforge.verify.decor_metrics import (
     DecorExpectation,
     OrnamentDiversityReport,
@@ -81,6 +88,7 @@ __all__ = [
     "ConnectivityAnalysis",
     "ContactAnalysis",
     "DecorExpectation",
+    "DecorBenchmark",
     "DEFAULT_CANTILEVER_LIMIT",
     "DEFAULT_CONTACT_PIXEL_THRESHOLD",
     "DEFAULT_EAVE_CANTILEVER_LIMIT",
@@ -108,6 +116,9 @@ __all__ = [
     "analyze_contacts",
     "analyze_traversal",
     "compute_ornament_diversity",
+    "check_decor_edit",
+    "compare_decor_variants",
+    "decor_benchmarks",
     "detect_building_overlap_and_setback",
     "detect_cantilever_and_column_violations",
     "detect_clearance_intrusions",
@@ -120,6 +131,7 @@ __all__ = [
     "detect_ungrounded_components",
     "detect_vanilla_survival_violations",
     "evaluate_shape_fidelity",
+    "evaluate_decor_benchmark",
     "evaluate_standalone_ornament",
     "evaluate_texturing_quality",
     "extract_non_air_cells",

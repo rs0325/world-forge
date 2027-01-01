@@ -110,11 +110,12 @@ class OrnamentMetricsReport:
     pinhole_count: int
     strict_constraint_violations: tuple[str, ...]
     quality_violations: tuple[str, ...]
-    shape_signature: OrnamentShapeSignature
-    material_signature: OrnamentMaterialSignature
+    shape_signature: OrnamentShapeSignature | None
+    material_signature: OrnamentMaterialSignature | None
     task_violations: tuple[str, ...] = ()
     depth_level_count: int = 0
     centroid_offset: float = 0.0
+    task_evaluated: bool = False
 
     @property
     def safety_violations(self) -> tuple[str, ...]:
@@ -126,13 +127,36 @@ class OrnamentMetricsReport:
         return not self.safety_violations
 
     @property
-    def task_passed(self) -> bool:
-        return not self.task_violations
+    def task_passed(self) -> bool | None:
+        return not self.task_violations if self.task_evaluated else None
 
     @property
     def violations(self) -> tuple[str, ...]:
         """品質・厳格配置の全判定理由を返す。"""
         return self.quality_violations + self.strict_constraint_violations
+
+
+def summarize_decor_metrics(report: OrnamentMetricsReport) -> dict:
+    """画像を扱う呼び出し元に、形状データを除いた JSON 用の測定値を返す。"""
+    return {
+        "safety_passed": report.safety_passed,
+        "safety_violations": list(report.safety_violations),
+        "task_passed": report.task_passed,
+        "task_violations": list(report.task_violations),
+        "quality_violations": list(report.quality_violations),
+        "coverage_ratio": report.coverage_ratio,
+        "depth_level_count": report.depth_level_count,
+        "depth_change_ratio": report.depth_change_ratio,
+        "depth_stddev_px": report.depth_stddev_px,
+        "stepped_shadow_edge_ratio": report.stepped_shadow_edge_ratio,
+        "mirror_symmetry_error": report.mirror_symmetry_error,
+        "centroid_offset": report.centroid_offset,
+        "isolated_cell_ratio": report.isolated_cell_ratio,
+        "flat_inlay_contrast_oklab": report.flat_inlay_contrast_oklab,
+        "flat_inlay_regularity_diff": report.flat_inlay_regularity_diff,
+        "flat_inlay_directionality_diff": report.flat_inlay_directionality_diff,
+        "pinhole_count": report.pinhole_count,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,13 +210,11 @@ def _depth(field: _Projection, key: _Pixel) -> float:
     return column[1] if column is not None else 0.0
 
 
-def _shape_columns(before: _Projection, after: _Projection) -> tuple[_ShapeColumn, ...]:
-    columns = []
-    for u, v in sorted(before.keys() | after.keys()):
+def _shape_columns(before: _Projection, after: _Projection) -> Iterable[_ShapeColumn]:
+    for u, v in before.keys() | after.keys():
         old = before[(u, v)][0] if (u, v) in before else 0
         new = after[(u, v)][0] if (u, v) in after else 0
-        columns.append((u, v, new, old & ~new))
-    return tuple(columns)
+        yield u, v, new, old & ~new
 
 
 def _jaccard(
@@ -214,6 +236,8 @@ def compute_ornament_diversity(
         candidate.shape_signature if isinstance(candidate, OrnamentMetricsReport) else candidate
         for candidate in candidates
     ]
+    if any(signature is None for signature in signatures):
+        raise ValueError("多様性の計測には形状署名が必要です")
     direct = [{(u, v): (new, cut) for u, v, new, cut in sig.columns} for sig in signatures]
     mirrored = [
         {(sig.width_px - 1 - u, v): (new, cut) for u, v, new, cut in sig.columns}
@@ -388,6 +412,7 @@ def evaluate_standalone_ornament(
     clearances: Sequence[ClearanceReservation | AABB] = (),
     constraints: PlacementConstraints | None = None,
     placement_failed: bool = False,
+    include_signatures: bool = True,
 ) -> OrnamentMetricsReport:
     """基準壁と装飾後を比較する。未指定のフレームは +X/+Y/+Z を (u, v, w) とする。
 
@@ -397,6 +422,7 @@ def evaluate_standalone_ornament(
     explicit_coords は明示配置したワールド座標。central_focus は孤立判定から除く局所 (u, v)。
     sealed_support は基準壁が密閉すべき面の場合に指定する。
     clearances はワールド座標。placement_failed は配置が失敗を返したときに指定する。
+    include_signatures が False のときは比較用署名を生成せず、各署名を None とする。
     expectation を省略したとき、従来の品質診断は quality_violations と violations から取得できる。
     """
     axes = _AXES if frame is None else (frame.u_axis, frame.v_axis, frame.w_axis)
@@ -481,17 +507,19 @@ def evaluate_standalone_ornament(
         and (0, 0, 0, 16, 16, 16) in shapes.get(placed[pos]).vis_boxes16
         for pos in protrusions
     )
-    columns = _shape_columns(changed_before, changed_after)
+    shape_pixels = {(u, v): (new, removed) for u, v, new, removed in _shape_columns(changed_before, changed_after)}
     mirror_error = _jaccard(
-        {(u, v): (new, removed) for u, v, new, removed in columns},
-        {(width_px - 1 - u, v): (new, removed) for u, v, new, removed in columns},
+        shape_pixels,
+        {(width_px - 1 - u, v): value for (u, v), value in shape_pixels.items()},
     )
-    change_bounds = AABB.from_points(local[pos] for pos in changed)
+    signature = material = None
+    change_bounds = AABB.from_points(local[pos] for pos in changed) if include_signatures else None
     if change_bounds is not None:
         du, dv, dw = (change_bounds.min - origin) * 16
         sig_width = (change_bounds.max.x - change_bounds.min.x + 1) * 16
         signature = OrnamentShapeSignature(sig_width, tuple(
-            (u - du, v - dv, new >> dw, removed >> dw) for u, v, new, removed in columns
+            (u - du, v - dv, new >> dw, removed >> dw)
+            for (u, v), (new, removed) in sorted(shape_pixels.items())
         ))
         material = OrnamentMaterialSignature(tuple(
             (*tuple(local[pos] - change_bounds.min),
@@ -499,7 +527,7 @@ def evaluate_standalone_ornament(
              decorated_volume.attributes(pos).role if pos in placed else None)
             for pos in sorted(changed, key=lambda point: tuple(local[point]))
         ))
-    else:
+    elif include_signatures:
         signature = OrnamentShapeSignature(0, ())
         material = OrnamentMaterialSignature(())
 
@@ -627,4 +655,5 @@ def evaluate_standalone_ornament(
         task_violations=task,
         depth_level_count=depth_levels,
         centroid_offset=centroid,
+        task_evaluated=expectation is not None,
     )

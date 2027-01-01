@@ -117,6 +117,8 @@ def record_l1_delivery(
     revision: int,
     rendered_hashes: Mapping[str, str],
     delivered_shot_ids: Sequence[str],
+    *,
+    synthetic: bool = False,
 ) -> InspectionState:
     """StateStore の単一 ``InspectionState`` へロック内で L1 送出済みショットを差分マージ記録する。"""
     if not delivered_shot_ids:
@@ -128,6 +130,7 @@ def record_l1_delivery(
         rendered_shots=rendered_hashes,
         delivered_shots=delivered_shot_ids,
         l1_emitted=True,
+        synthetic=synthetic,
     )
 
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -17,12 +19,13 @@ try:
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ModuleNotFoundError:
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 
 from worldforge.blockdata.physical import get_default_physical_shape_registry
 from worldforge.contracts.types import BlockPhysicalShape, ShotSpec as ContractShotSpec, ViolationReport
 from worldforge.ir.compiler import compile_authoring_ir, patch_part
 from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.decor_compose import DecorComposeError
 from worldforge.ir.grading import deserialize_grading_context
 from worldforge.ir.schema import STAGE_INDEX, STAGES, CompileResult, NormalizedIR, load_parts_catalog
 from worldforge.mcp.image_contract import (
@@ -34,11 +37,12 @@ from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
 from worldforge.render.camera_planner import (
     MAX_STAGE_SHOTS,
+    plan_decor_shots,
     plan_inspection_shots,
     required_stage_shot_ids,
 )
 from worldforge.render.headless import render_shots, shot_from_contract
-from worldforge.render.scene import export_scene
+from worldforge.render.scene import MINECRAFT_VERSION, export_scene
 from worldforge.storage.litematic import export_litematic
 from worldforge.storage.schem import export_schem
 from worldforge.storage.state_store import BuildState, InspectionState, RevisionConflict, StateStore
@@ -46,6 +50,33 @@ from worldforge.storage.volume import BlockVolume
 from worldforge.verify.engine import VerificationEngine
 
 ExportFormat = Literal["schem", "litematic"]
+
+
+def _tool_payload(payload: dict[str, Any], *, failed: bool = False) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+        structuredContent=payload,
+        isError=failed,
+    )
+
+
+def _decor_failure(
+    error: DecorComposeError,
+    *,
+    build_id: str | None,
+    revision: int | None = None,
+    diagnostics: Sequence[dict[str, Any]] = (),
+) -> CallToolResult:
+    failure = {"source_id": error.source_id, **asdict(error.failure)}
+    if failure["local_uvw"] is not None:
+        failure["local_uvw"] = list(failure["local_uvw"])
+    return _tool_payload({"summary": {
+        "buildId": build_id, "revision": revision,
+        "decor_diagnostics": [*diagnostics, {
+            "source_id": error.source_id, "safety_passed": False,
+            "safety_violations": [error.failure.code], "task_passed": None, "failure": failure,
+        }],
+    }}, failed=True)
 
 
 def _aabb_to_list(box: AABB | None) -> list[list[int]] | None:
@@ -104,6 +135,7 @@ class WorldForgeService:
     def _compile_saved(
         self, current: BuildState, *, ir: NormalizedIR | None = None, target_stage: str | None = None,
         physical_shapes: Mapping[str, BlockPhysicalShape] | None = None,
+        decor_diagnostics: list[dict[str, Any]] | None = None,
     ) -> CompileResult:
         constraints, discover_constraints = self._saved_constraints(current)
         return compile_authoring_ir(
@@ -113,6 +145,7 @@ class WorldForgeService:
             catalog=self._catalog,
             constraints=constraints,
             discover_constraints=discover_constraints,
+            decor_diagnostics=decor_diagnostics,
             project_root=self.project_root,
         )
 
@@ -349,13 +382,21 @@ class WorldForgeService:
         max_shots: int = MAX_STAGE_SHOTS,
         width: int = 640,
         height: int = 480,
+        decor_source_id: str | None = None,
+        decor_section: bool = False,
     ) -> CallToolResult:
         """カメラ計画→実撮影（既撮影再利用）→L1 記録を行い、CallToolResult を返す。"""
         current = self.state_store.load(build_id)
         if current is None:
             raise WorldForgeError(f"ビルドが見つかりません: {build_id!r}")
 
-        compile_result = self._compile_saved(current)
+        decor_diagnostics: list[dict[str, Any]] = []
+        try:
+            compile_result = self._compile_saved(current, decor_diagnostics=decor_diagnostics)
+        except DecorComposeError as error:
+            return _decor_failure(
+                error, build_id=build_id, revision=current.revision, diagnostics=decor_diagnostics,
+            )
         volume = compile_result.volume
 
         report_raw = current.metadata.get("lastReport")
@@ -399,6 +440,52 @@ class WorldForgeService:
         catalog_specs: dict[str, ContractShotSpec] = {
             spec.shot_id: spec for spec in (*all_roi_specs, *all_stage_specs)
         }
+        resolved_assets = Path(assets).resolve() if assets is not None else self._assets_dir
+        render_conditions = {
+            "synthetic": synthetic,
+            "renderer_mode": "synthetic_checkerboard" if synthetic else "dedicated_viewer_vanilla_assets",
+            "asset_version": MINECRAFT_VERSION,
+            "asset_source": sha256(str(resolved_assets).encode()).hexdigest() if resolved_assets and not synthetic else None,
+            "width": width,
+            "height": height,
+        }
+        cache_key = sha256(json.dumps(render_conditions, sort_keys=True).encode()).hexdigest()[:24]
+        render_dir = self._render_dir(build_id, current.revision) / cache_key
+
+        def cached_legend(spec: ContractShotSpec) -> dict[str, Any] | None:
+            if spec.shot_id not in already_rendered:
+                return None
+            png_path = render_dir / f"{spec.shot_id}.png"
+            try:
+                if png_path.stat().st_size == 0:
+                    return None
+                json_path = render_dir / f"{spec.shot_id}.json"
+                legend = json.loads(json_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            conditions = {**render_conditions, "preset": spec.preset}
+            if (isinstance(legend, dict) and legend.get("pendingChunkCount") == 0
+                    and all(key in legend and legend[key] == value for key, value in conditions.items())):
+                return legend
+            return None
+
+        decor_bounds: dict[str, AABB] = {}
+        if decor_source_id is not None:
+            decor = next((item for item in decor_diagnostics if item["source_id"] == decor_source_id), None)
+            if decor is None:
+                raise WorldForgeError(f"撮影対象の装飾が見つかりません: {decor_source_id!r}")
+            bounds = _aabb_from_list(decor["bounds"])
+            assert bounds is not None
+            prefix = "decor_" + sha256(decor_source_id.encode()).hexdigest()[:16]
+            shots = plan_decor_shots(
+                bounds, u_axis=Vec3.from_seq(decor["u_axis"]), w_axis=Vec3.from_seq(decor["w_axis"]),
+                prefix=prefix, section=decor_section,
+            )
+            for spec in shots:
+                catalog_specs[spec.shot_id] = spec
+                decor_bounds[spec.shot_id] = bounds
+            if shot_ids is None:
+                shot_ids = [spec.shot_id for spec in shots]
 
         if shot_ids is not None:
             selected_specs: list[ContractShotSpec] = []
@@ -413,7 +500,8 @@ class WorldForgeService:
                 report,
                 changed_bounds=changed_bounds,
                 stage_lock=stage_lock,
-                delivered_shot_ids=already_delivered,
+                delivered_shot_ids={sid for sid in already_delivered if sid in catalog_specs
+                                    and cached_legend(catalog_specs[sid]) is not None},
                 max_shots=max_shots,
                 stage=current.stage,
             )
@@ -422,23 +510,15 @@ class WorldForgeService:
                 fallback = all_stage_specs if stage_lock else all_roi_specs
                 target_specs = tuple(fallback[:max_shots])
 
-        render_dir = self._render_dir(build_id, current.revision)
         violation_by_id = {v.violation_id: v for v in report.violations}
 
         to_render: list[ContractShotSpec] = []
-        reused_ids: set[str] = set()
+        reused_legends: dict[str, dict[str, Any]] = {}
         for spec in target_specs:
-            png_path = render_dir / f"{spec.shot_id}.png"
-            json_path = render_dir / f"{spec.shot_id}.json"
-            if (
-                spec.shot_id in already_rendered
-                and png_path.is_file()
-                and png_path.stat().st_size > 0
-                and json_path.is_file()
-            ):
-                reused_ids.add(spec.shot_id)
-            else:
+            if (legend := cached_legend(spec)) is None:
                 to_render.append(spec)
+            else:
+                reused_legends[spec.shot_id] = legend
 
         newly_rendered_legends: dict[str, dict[str, Any]] = {}
         if to_render:
@@ -450,7 +530,7 @@ class WorldForgeService:
 
             headless_shots = []
             for spec in to_render:
-                frame_bounds: AABB | None = None
+                frame_bounds = (spec.clip_box or decor_bounds[spec.shot_id]) if spec.shot_id in decor_bounds else None
                 if spec.kind == "violation_closeup" and spec.overlays and spec.overlays.violation_ids:
                     v_item = violation_by_id.get(spec.overlays.violation_ids[0])
                     if v_item is not None:
@@ -463,17 +543,12 @@ class WorldForgeService:
                         frame_bounds.max + Vec3(1, 1, 1),
                     )
                     frame_bounds = expanded if _has_visible_cell(expanded) else None
-                headless_shots.append(
-                    shot_from_contract(
-                        spec,
-                        report,
-                        revision=current.revision,
-                        bounds=frame_bounds,
-                    )
-                )
+                shot = shot_from_contract(spec, report, revision=current.revision, bounds=frame_bounds)
+                if spec.shot_id in decor_bounds and spec.camera is not None:
+                    shot = replace(shot, camera=(spec.camera.position, spec.camera.target))
+                headless_shots.append(shot)
 
             scene_bytes = export_scene(volume)
-            resolved_assets = Path(assets).resolve() if assets is not None else self._assets_dir
             legends = render_shots(
                 scene_bytes,
                 headless_shots,
@@ -489,6 +564,10 @@ class WorldForgeService:
                         f"描画未完了のショットがあります: {spec.shot_id} "
                         f"(pendingChunkCount={legend.get('pendingChunkCount')})"
                     )
+                legend = {**legend, **render_conditions, "preset": spec.preset}
+                (render_dir / f"{spec.shot_id}.json").write_text(
+                    json.dumps(legend, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                )
                 newly_rendered_legends[spec.shot_id] = legend
 
         artifacts: list[RenderedShotArtifact] = []
@@ -498,7 +577,7 @@ class WorldForgeService:
                 legend_data = newly_rendered_legends[spec.shot_id]
                 reused = False
             else:
-                legend_data = json.loads((render_dir / f"{spec.shot_id}.json").read_text(encoding="utf-8"))
+                legend_data = reused_legends[spec.shot_id]
                 reused = True
             if int(legend_data.get("pendingChunkCount", -1)) != 0:
                 raise WorldForgeError(
@@ -522,7 +601,8 @@ class WorldForgeService:
             "passed": report.passed,
             "errorCount": report.error_count,
             "warningCount": report.warning_count,
-            "reusedShots": sorted(reused_ids),
+            "decor_diagnostics": decor_diagnostics,
+            "reusedShots": sorted(reused_legends),
             "renderedShots": [spec.shot_id for spec in to_render],
         }
         content_blocks, rendered_hashes, delivered_ids = build_l1_inspection_content(
@@ -535,6 +615,7 @@ class WorldForgeService:
             current.revision,
             rendered_hashes,
             delivered_ids,
+            synthetic=synthetic,
         )
         return CallToolResult(content=content_blocks, isError=False)
 
@@ -599,14 +680,14 @@ class WorldForgeService:
         if (
             current.inspection.revision != current.revision
             or not current.inspection.l1_emitted
-            or not current.inspection.delivered_shots
+            or not current.inspection.vanilla_delivered_shots
         ):
             raise WorldForgeError(
                 f"ステージ遷移を拒否しました: revision={current.revision} の L1 視覚検査ショットが未配信です"
             )
 
         required_shots = required_stage_shot_ids(current.stage)
-        delivered_set = set(current.inspection.delivered_shots)
+        delivered_set = set(current.inspection.vanilla_delivered_shots)
         missing_shots = [sid for sid in required_shots if sid not in delivered_set]
         if missing_shots:
             raise WorldForgeError(
@@ -662,7 +743,7 @@ class WorldForgeService:
             "revision": next_revision,
             "stageLocked": is_finalizing,
             "finalized": is_finalizing,
-            "deliveredShotsForPreviousRevision": list(current.inspection.delivered_shots),
+            "deliveredShotsForPreviousRevision": list(current.inspection.vanilla_delivered_shots),
             "report": next_report.to_dict(),
         }
 
@@ -747,16 +828,20 @@ def create_mcp_server(
         expected_revision: int | None = None,
         constraints: dict[str, Any] | None = None,
         constraints_path: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         """Authoring IR をコンパイル・検証し、ビルド状態を永続化する。"""
-        return resolved_service.compose_scene(
-            authoring_ir,
-            build_id=build_id,
-            target_stage=target_stage,
-            expected_revision=expected_revision,
-            constraints=constraints,
-            constraints_path=constraints_path,
-        )
+        try:
+            result = resolved_service.compose_scene(
+                authoring_ir,
+                build_id=build_id,
+                target_stage=target_stage,
+                expected_revision=expected_revision,
+                constraints=constraints,
+                constraints_path=constraints_path,
+            )
+        except DecorComposeError as error:
+            return _decor_failure(error, build_id=build_id, revision=expected_revision)
+        return _tool_payload(result)
 
     @server.tool(name="patch_scene_part")
     def patch_scene_part(
@@ -764,14 +849,13 @@ def create_mcp_server(
         expected_revision: int,
         target_source_id: str,
         patch: dict[str, Any] | None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         """指定 sourceId の 1 部品のみを楽観ロック付きで修正し、累積再検証する。"""
-        return resolved_service.patch_scene_part(
-            build_id,
-            expected_revision,
-            target_source_id,
-            patch,
-        )
+        try:
+            result = resolved_service.patch_scene_part(build_id, expected_revision, target_source_id, patch)
+        except DecorComposeError as error:
+            return _decor_failure(error, build_id=build_id, revision=expected_revision)
+        return _tool_payload(result)
 
     @server.tool(name="inspect_build")
     def inspect_build(
@@ -779,6 +863,8 @@ def create_mcp_server(
         shot_ids: list[str] | None = None,
         stage_lock: bool = False,
         synthetic: bool = False,
+        decor_source_id: str | None = None,
+        decor_section: bool = False,
     ) -> CallToolResult:
         """ROI 優先または Stage 確定差分で撮影し、TextContent + ImageContent を返す。"""
         return resolved_service.inspect_build(
@@ -786,6 +872,8 @@ def create_mcp_server(
             shot_ids=shot_ids,
             stage_lock=stage_lock,
             synthetic=synthetic,
+            decor_source_id=decor_source_id,
+            decor_section=decor_section,
         )
 
     @server.tool(name="advance_stage")

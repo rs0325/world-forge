@@ -461,12 +461,14 @@ def stage_decor(
     host_coords: Iterable[Vec3] | None = None,
     source_id: str = "decor.staging",
     locked_positions: Iterable[Vec3] = (),
+    on_staged: Callable[[Volume, Volume, AABB, Collection[Vec3]], None] | None = None,
 ) -> StagingResult:
     """局所 BlockVolume に合成し、全検査に通った差分だけを施工先に反映する。
 
     clearances と host_coords はワールド座標。支持体の省略時は隣接する既存材を使う。
     既存セルの属性と、接続・木口のみを直す周辺セルの source_id を維持する。
     locked_positions は先行する部品が固定した階段のワールド座標。
+    on_staged には反映前に局所の施工前後、工程の範囲、明示配置座標を渡す。
     施工中に呼び出し元から volume を変更しないこと。
     """
     def fail(step_id: str, pos: Vec3 | None, code: str, detail: str) -> StagingResult:
@@ -520,7 +522,7 @@ def stage_decor(
     adjustable_stairs: set[Vec3] = set()
     geometry_attrs: dict[Vec3, CellAttributes] = {}
     required_cells: list[tuple[str, Vec3, BlockState]] = []
-    backings: list[tuple[str, Vec3, BlockState, bool]] = []
+    backings: dict[tuple[Vec3, bool], str] = {}
     backing_fills: list[tuple[str, Vec3, BlockState, BlockState]] = []
 
     for step in steps:
@@ -563,7 +565,7 @@ def stage_decor(
                 if step.backing_block is not None and uvw in step.backing_surfaces:
                     backing_fills.append((step.step_id, pos, state, step.backing_block))
                 if uvw in step.backing_cells:
-                    backings.append((step.step_id, pos, state, True))
+                    backings[pos, True] = step.step_id
                 elif (uvw in step.backing_surfaces or _is_air(state)
                       or (geometry is not None and geometry.carve_only and not same)
                       or (_opaque(before, idx) and not _opaque(state, idx))):
@@ -571,7 +573,7 @@ def stage_decor(
                         missing = _first_nonopaque(volume.get, pos, inward, step.required_host_thickness, idx)
                         if missing is not None:
                             raise _RejectedCell(fail(step.step_id, missing, "host_thickness", "彫り込みに必要な壁厚がありません"))
-                    backings.append((step.step_id, pos, state, False))
+                    backings[pos, False] = step.step_id
             keep_existing = step.merge_mode == "preserve_existing" and not _is_air(before)
             if (attrs is not None and geometry is not None and not geometry.carve_only
                     and not keep_existing and pos not in existing_locks
@@ -630,8 +632,8 @@ def stage_decor(
             return fail(step_id, pos, "constraints", "未登録のブロックまたは不正な状態です")
 
     merged = {pos: stage.get(pos) for pos in writers}
-    for step_id, pos, state, explicit in backings:
-        if not explicit and merged[pos] != state:
+    for (pos, explicit), step_id in backings.items():
+        if not explicit and _opaque(merged[pos], idx):
             continue
         backing = pos if explicit else pos + inward
         cause = step_id
@@ -712,6 +714,10 @@ def stage_decor(
     if unsupported:
         pos = unsupported[0]
         return fail(writers[pos], pos, "support", "16画素以上の接触で既存の支持体に到達できません")
+
+    if on_staged is not None:
+        baseline = _copy_stage(volume, stage.positions())
+        on_staged(baseline, stage, core, writers.keys())
 
     for pos, state in updates.items():
         source = source_id if pos in writers else volume.source_id_at(pos)

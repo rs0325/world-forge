@@ -1,0 +1,223 @@
+"""装飾の意図対照、工程編集、MCP の撮影と診断を確認する。"""
+
+import asyncio
+from copy import deepcopy
+from dataclasses import replace
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from worldforge.ir import compile_authoring_ir
+from worldforge.mcp import server
+from worldforge.model.errors import WorldForgeError
+from worldforge.verify import check_decor_edit, compare_decor_variants, decor_benchmarks, evaluate_decor_benchmark
+
+
+def _part(ir):
+    return ir["buildings"][-1]["stories"][0]["parts"][0]
+
+
+def _snapshot(volume):
+    return {pos: (state, volume.source_id_at(pos), volume.attributes(pos)) for pos, state in volume}
+
+
+@pytest.mark.parametrize("case", decor_benchmarks(), ids=lambda case: case.id)
+def test_public_decor_benchmark_and_local_edit(case, monkeypatch):
+    from worldforge.ir import ornament
+
+    def unexpected_motif(*args, **kwargs):
+        pytest.fail("旧方式の専用モチーフを呼び出しました")
+
+    monkeypatch.setattr(ornament, "place_ornament", unexpected_motif)
+    authored = json.loads(json.dumps(case.composed_ir))
+    part = _part(authored)
+    assert part["type"] == "decor.compose"
+    assert {step["op"] for step in part["props"]["steps"]} <= {
+        "relief_recess", "profile_sweep", "stair_sculpt", "surface_pattern", "local_geometry",
+    }
+    assert all(len(row) == case.size[0] for row in case.diagram_spec)
+    assert len(case.diagram_spec) == case.size[1]
+    baseline = compile_authoring_ir(case.support_ir).volume
+    result = compile_authoring_ir(authored).volume
+    metrics = evaluate_decor_benchmark(case, baseline, result)
+    assert metrics.safety_passed, metrics.safety_violations
+    assert metrics.task_passed, metrics.task_violations
+    original = _snapshot(result)
+    assert original == _snapshot(compile_authoring_ir(authored).volume)
+
+    edit_part = _part(case.edited_ir)
+    assert edit_part["props"]["steps"] == part["props"]["steps"]
+    assert len(edit_part["props"]["step_edits"]) == 1
+    edited_volume = compile_authoring_ir(case.edited_ir).volume
+    edited_report = evaluate_decor_benchmark(case, baseline, edited_volume, edited=True)
+    assert edited_report.safety_passed
+    assert edited_report.task_passed, edited_report.task_violations
+    checked = check_decor_edit(case, result, edited_volume)
+    assert checked["passed"] and checked["changed_cells"] and not checked["outside_region"]
+    assert not check_decor_edit(case, result, result)["passed"]
+    if case.id != "flat_inlay_mosaic":
+        assert metrics.shape_signature != edited_report.shape_signature
+    if case.baseline_ir != case.support_ir:
+        simple = compile_authoring_ir(case.baseline_ir).volume
+        assert _snapshot(simple) not in (_snapshot(baseline), original)
+        added = [state for pos, state in simple if baseline.get(pos) != state]
+        assert added and {state.id for state in added} == {"minecraft:smooth_sandstone"}
+
+    if case.id == "curved_column_capital":
+        columns = [sum(result.get(case.frame.to_world(u, v, 1)) is not None for u in range(11))
+                   for v in (0, 4, 7)]
+        assert 0 < columns[0] < columns[-1] and columns[0] <= columns[1] <= columns[-1]
+    if case.id == "multi_stair_sculpture":
+        facings = {state.get("facing") for pos, state in result if state.id.endswith("_stairs")
+                   and result.source_id_at(pos) == "wall_sample.main.panel"}
+        assert facings == {"north", "south", "east", "west"}
+
+
+@pytest.mark.parametrize("case", [case for case in decor_benchmarks() if case.auto_regular_ir], ids=lambda case: case.id)
+def test_regular_detailed_compact_edited_and_automatic_variants(case):
+    variants = compare_decor_variants(case)
+    assert tuple(variants) == ("detailed", "composed", "edited", "auto_regular")
+    assert "steps" in _part(variants["detailed"])["props"]
+    assert "steps" not in _part(variants["auto_regular"])["props"]
+    baseline = compile_authoring_ir(case.support_ir).volume
+    volumes = {name: compile_authoring_ir(ir).volume for name, ir in variants.items()}
+    for name, volume in volumes.items():
+        report = evaluate_decor_benchmark(case, baseline, volume, edited=name == "edited")
+        assert report.safety_passed, report.safety_violations
+        assert report.task_passed, report.task_violations
+    automatic = _snapshot(volumes["auto_regular"])
+    assert automatic == _snapshot(volumes["detailed"]) == _snapshot(volumes["composed"])
+    assert automatic == _snapshot(compile_authoring_ir(variants["auto_regular"]).volume)
+    assert automatic != _snapshot(volumes["edited"])
+
+
+@pytest.fixture
+def inspection(tmp_path, monkeypatch):
+    from PIL import Image
+
+    calls = []
+
+    def render(scene, shots, output, **kwargs):
+        calls.append((shots, output, kwargs))
+        output.mkdir(parents=True, exist_ok=True)
+        legends = []
+        for shot in shots:
+            with Image.new("RGB", (2, 2), "black" if kwargs["synthetic"] else "white") as image:
+                image.save(output / f"{shot.shot_id}.png")
+            legends.append({"shotId": shot.shot_id, "pendingChunkCount": 0})
+        return legends
+
+    monkeypatch.setattr(server, "render_shots", render)
+    service = server.WorldForgeService(tmp_path / "state", project_root=tmp_path)
+    case = decor_benchmarks()[0]
+    service.compose_scene(case.composed_ir, build_id="frame")
+    return service, calls
+
+
+def test_inspection_cache_metadata_and_closeups(inspection, tmp_path):
+    service, calls = inspection
+    kwargs = {"decor_source_id": "wall_sample.main.panel", "decor_section": True, "assets": tmp_path / "assets"}
+    synthetic = service.inspect_build("frame", synthetic=True, **kwargs)
+    payload = json.loads(synthetic.content[0].text)
+    assert len(payload["summary"]["renderedShots"]) == 3
+    first_shots = calls[0][0]
+    front, oblique, section = first_shots
+    assert front.bounds == oblique.bounds
+    assert front.bounds == ((3, 4, 7), (15, 12, 9))
+    assert front.camera[0][:2] == front.camera[1][:2]
+    assert abs(oblique.camera[0][0] - oblique.camera[1][0]) == pytest.approx(
+        abs(oblique.camera[0][2] - oblique.camera[1][2]))
+    assert section.bounds == section.clip_box == ((3, 4, 5), (9, 12, 9))
+    assert section.camera[1] == (6.5, 8.5, 7.5)
+    assert section.camera[0][2] - section.camera[1][2] == pytest.approx(
+        (section.camera[0][0] - section.camera[1][0]) * 0.72, abs=0.002,
+    )
+    decor = payload["summary"]["decor_diagnostics"][0]
+    assert decor["source_id"] == kwargs["decor_source_id"]
+    assert decor["safety_passed"] and decor["safety_violations"] == []
+    assert decor["task_passed"] is None
+    assert decor["depth_level_count"] == 3
+    first_legend = json.loads((calls[0][1] / f"{front.shot_id}.json").read_text(encoding="utf-8"))
+    assert first_legend["synthetic"] is True
+    assert first_legend["renderer_mode"] == "synthetic_checkerboard"
+
+    requested = {**kwargs, "shot_ids": [front.shot_id]}
+    vanilla = service.inspect_build("frame", synthetic=False, **requested)
+    assert json.loads(vanilla.content[0].text)["summary"]["renderedShots"] == [front.shot_id]
+    assert vanilla.content[1].data != synthetic.content[1].data
+    legend = json.loads((calls[1][1] / f"{front.shot_id}.json").read_text(encoding="utf-8"))
+    assert legend["synthetic"] is False and legend["preset"] == "vanilla"
+    assert legend["renderer_mode"] == "dedicated_viewer_vanilla_assets"
+    assert legend["asset_version"] == "26.4.1"
+    cached = service.inspect_build("frame", synthetic=False, **requested)
+    assert json.loads(cached.content[0].text)["summary"]["reusedShots"] == [front.shot_id]
+    assert len(calls) == 2
+    service.inspect_build("frame", synthetic=False, width=800, **requested)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("tool_name", ["compose_scene", "patch_scene_part", "inspect_build"])
+def test_mcp_returns_failed_step_and_local_cell(inspection, tool_name):
+    service, calls = inspection
+    state = service.state_store.load("frame")
+    broken_ir = deepcopy(state.ir)
+    _part(broken_ir)["props"]["steps"].append(
+        {"id": "conflict", "op": "surface_pattern", "mode": "bas_relief", "mask": ["+"]},
+    )
+    mcp = server.create_mcp_server(service=service)
+    if tool_name == "compose_scene":
+        args = {"build_id": "bad", "authoring_ir": broken_ir}
+    elif tool_name == "patch_scene_part":
+        args = {"build_id": "frame", "expected_revision": 1, "target_source_id": "wall_sample.main.panel",
+                "patch": {"props": _part(broken_ir)["props"]}}
+    else:
+        service.state_store.save(replace(state, revision=2, ir=broken_ir), expected_revision=1)
+        args = {"build_id": "frame", "synthetic": True}
+    response = asyncio.run(mcp.call_tool(tool_name, args))
+    wire = response.model_dump(by_alias=True)
+    assert wire["isError"] and calls == []
+    diagnostics = wire["structuredContent"]["summary"]["decor_diagnostics"]
+    assert not diagnostics[0]["safety_passed"]
+    assert diagnostics[0]["task_passed"] is None
+    failure = diagnostics[0]["failure"]
+    assert failure["source_id"] == "wall_sample.main.panel"
+    assert failure["step_id"] == "conflict" and failure["local_uvw"] == [0, 0, 1]
+    assert failure["code"] == "step_conflict" and failure["detail"]
+    assert service.state_store.load("bad") is None
+    assert service.state_store.load("frame").revision == (2 if tool_name == "inspect_build" else 1)
+
+
+def test_synthetic_delivery_cannot_unlock_vanilla_stage(inspection):
+    service, _ = inspection
+    ir = decor_benchmarks()[0].support_ir
+    ir["buildings"] = ir["buildings"][-1:]
+    service.compose_scene(ir, build_id="stage", target_stage="structural_frame")
+    service.inspect_build("stage", stage_lock=True, synthetic=True)
+    state = service.state_store.load("stage")
+    assert set(state.inspection.delivered_shots) == set(server.required_stage_shot_ids("structural_frame"))
+    assert state.inspection.vanilla_delivered_shots == []
+    with pytest.raises(WorldForgeError, match="未配信"):
+        service.advance_stage("stage", 1, "envelope_roof")
+
+    service.inspect_build("stage", stage_lock=True, synthetic=False)
+    state = service.state_store.load("stage")
+    assert state.inspection.vanilla_delivered_shots == state.inspection.delivered_shots
+    assert service.advance_stage("stage", 1, "envelope_roof")["stage"] == "envelope_roof"
+
+
+def test_board_diagram_is_lightweight():
+    path = Path(__file__).resolve().parents[2] / "tools" / "render_m3_s1_comparison_boards.py"
+    spec = importlib.util.spec_from_file_location("decor_boards", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with module.draw_diagram(("123", "o+#"), (70, 56)) as image:
+        assert image.size == (70, 56)
+        assert len(image.getcolors()) == 7
+    lines = []
+    draw = SimpleNamespace(textlength=lambda text, **kwargs: len(text),
+                           text=lambda xy, line, **kwargs: lines.append(line))
+    module._paragraph(draw, "壁を彫る。", (0, 0), 4, SimpleNamespace(size=1))
+    assert lines == ["壁を彫", "る。"]
