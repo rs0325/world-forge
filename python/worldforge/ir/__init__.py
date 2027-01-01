@@ -55,6 +55,7 @@ from worldforge.ir.decoration import (
     resolve_effective_building_density,
     validate_decoration_density,
 )
+from worldforge.ir.decor_staging import StagingFailure, StagingResult, StagingStep, stage_decor
 from worldforge.ir.district import (
     DEFAULT_DISTRICT_PALETTE,
     BuildingKind,
@@ -381,6 +382,9 @@ __all__ = [
     "SecondaryMassKind",
     "SecondaryMassSpec",
     "ShaderApplyReport",
+    "StagingFailure",
+    "StagingResult",
+    "StagingStep",
     "SiteFusionResult",
     "SiteFusionSpec",
     "StrataShaderConfig",
@@ -506,6 +510,7 @@ __all__ = [
     "resolve_footprint_mask",
     "resolve_ornament_palette",
     "resolve_part_template",
+    "stage_decor",
     "resolve_visual_profile",
     "ridged_fbm_2d",
     "route_contour_road",
