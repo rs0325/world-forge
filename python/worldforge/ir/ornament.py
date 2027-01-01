@@ -3,37 +3,38 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import random
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from worldforge.blockdata.geometry import contact_pixels
-from worldforge.blockdata.index import BlockIndex, default_block_index, is_functional_block
-from worldforge.contracts.types import OPPOSITE_FACE, BlockVisualShape
+from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.ir.auto_state import AutoStateLinker
 from worldforge.ir.constraints import PlacementConstraints
-from worldforge.ir.micro_ops import MicroOpResult, _extract_clearance_boxes, _in_clearances
-from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation, find_six_sided_sibling
-from worldforge.ir.palette_resolver import (
-    ResolvedDecorPalette,
-    VisualProfile,
-    compute_mixing_compatibility,
-    is_non_architectural_palette_candidate,
-    oriented_directionality_diff,
-    resolve_visual_profile,
-    validate_layer_group_mixing,
+from worldforge.ir.decor_staging import (
+    _AIR,
+    _AIR_IDS,
+    _copy_stage,
+    _effective_rules,
+    _first_nonopaque,
+    _neighbors,
+    _newly_exposed_bark,
+    _opaque,
+    _orient_wood,
+    _protected,
+    _strict_rejection,
+    resolve_ornament_palette as _resolve_staging_palette,
+    strict_face_contact_support,
 )
+from worldforge.ir.micro_ops import MicroOpResult, _extract_clearance_boxes
+from worldforge.ir.palette_resolver import ResolvedDecorPalette
 from worldforge.ir.primitives import _vec_to_direction
 from worldforge.ir.schema import ClearanceReservation, LocalFrame
-from worldforge.ir.shaders import derive_shape_variant_id
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
-from worldforge.storage.volume import BlockVolume, RegionVolume, Volume
+from worldforge.storage.volume import RegionVolume, Volume
 
 Family = Literal["profile", "relief", "sculpt", "pattern"]
 Offset = tuple[int, int, int]
@@ -43,30 +44,7 @@ _MOTIFS = {
     "relief": ("recessed", "raised", "coffered", "fluted", "boss_niche"),
 }
 _SIZES = {"profile": (7, 2), "relief": (7, 5), "pattern": (7, 5), "sculpt": (5, 4)}
-_STRICT = PlacementConstraints(
-    survival_obtainable_only=True,
-    survival_constructible_only=True,
-    normal_placement_only=True,
-    survival_state_only=True,
-    respect_physics=True,
-    use_degrading_blocks=False,
-)
-_AIR = BlockState.of("air")
-_AIR_IDS = {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
-_CONNECTORS = ("_wall", "_fence", "_bars", "_pane", "_chain")
 _FACINGS = {"front": "south", "back": "north", "left": "west", "right": "east"}
-_AXIS_FACES = {"x": ("east", "west"), "y": ("up", "down"), "z": ("north", "south")}
-_MASONRY = {"stone", "terracotta", "brick"}
-
-
-def _effective_rules(constraints: PlacementConstraints | None) -> PlacementConstraints:
-    if constraints is None:
-        return _STRICT
-    return replace(
-        _STRICT,
-        denied_blocks=_STRICT.denied_blocks | constraints.denied_blocks,
-        denied_tags=_STRICT.denied_tags | constraints.denied_tags,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,30 +191,6 @@ def synthesize_ornament(intent: DecorIntent) -> OrnamentSpec:
     return get_ornament_generator(normalized.family)(normalized)
 
 
-def _variant(state: BlockState, shape: str, index: BlockIndex) -> BlockState | None:
-    if shape == "full":
-        return state
-    record = index.get(state.id)
-    if record is None:
-        return None
-    if record.shape == shape:
-        return state
-    block_id = derive_shape_variant_id(state.id, shape, block_index=index)
-    if block_id is None and state.id.endswith(("_wood", "_log", "_stem", "_hyphae")):
-        species = state.id.removeprefix("minecraft:").removeprefix("stripped_").rsplit("_", 1)[0]
-        block_id = derive_shape_variant_id(f"minecraft:{species}_planks", shape, block_index=index)
-    return BlockState.of(block_id) if block_id else None
-
-
-def _contrasts(wall: VisualProfile, candidate: VisualProfile) -> bool:
-    return (
-        (wall.target_oklab is not None and candidate.target_oklab is not None
-         and math.dist(wall.target_oklab, candidate.target_oklab) >= 0.06)
-        or abs(wall.pattern_regularity - candidate.pattern_regularity) >= 0.15
-        or oriented_directionality_diff(wall, candidate) >= 0.15
-    )
-
-
 def resolve_ornament_palette(
     spec: OrnamentSpec,
     *,
@@ -245,160 +199,12 @@ def resolve_ornament_palette(
     index: BlockIndex | None = None,
     constraints: PlacementConstraints | None = None,
 ) -> dict[tuple[str, str], BlockState]:
-    """役割と形状ごとの材質を解決する。明示ロールの派生不足は ValueError とする。
-
-    木目の向きと木口の保護は、隣接状態が揃う配置時に確定する。
-    """
-    from worldforge.bridge.diff import is_block_entity
-
-    idx = index if index is not None else default_block_index()
-    effective_rules = _effective_rules(constraints)
-    raw_roles = {"trim": roles.trim, "accent": roles.accent} if isinstance(roles, ResolvedDecorPalette) else roles or {}
-    explicit = {role: BlockState.parse(value) if isinstance(value, str) else value for role, value in raw_roles.items()}
-    fallback = BlockState.parse(base) if isinstance(base, str) else base
-    wall = explicit.get("wall", fallback)
-    result: dict[tuple[str, str], BlockState] = {}
-    shapes_by_role: dict[str, set[str]] = {}
+    """装飾仕様に含まれる役割・形状ごとの材質を解決する。"""
+    shapes: dict[str, set[str]] = {}
     for cell in spec.cells:
         if cell.shape != "air":
-            shapes_by_role.setdefault(cell.role, set()).add(cell.shape)
-    selected = list(dict.fromkeys(explicit[r].id for r in ("trim", "secondary", "accent") if r in explicit))
-    for role, shapes in sorted(shapes_by_role.items()):
-        kinds = {"slab" if shape.startswith("slab_") else shape for shape in shapes}
-        material = explicit.get(role, wall)
-        contrasting = role in ("accent", "secondary") and role not in explicit
-        if contrasting or (
-            role != "wall" and role not in explicit and any(_variant(material, kind, idx) is None for kind in kinds)
-        ):
-            wall_record = idx.get(wall.id)
-            wall_lab = wall_record.face_oklab.get("side") if wall_record else None
-            wall_profile = resolve_visual_profile(wall, idx, face="south") if contrasting else None
-            wall_material = wall_record.material if wall_record else None
-            candidates = []
-            for rec in idx._records:
-                if rec.shape != "full" or is_functional_block(rec.block_id) or is_non_architectural_palette_candidate(rec):
-                    continue
-                if contrasting and rec.block_id.endswith(("_log", "_stem")):
-                    continue
-                base_candidate = effective_rules.copper_variant(BlockState.of(rec.block_id), idx)
-                if is_block_entity(base_candidate) or any(
-                    (variant := _variant(base_candidate, kind, idx)) is None
-                    or not effective_rules.allows_candidate(effective_rules.copper_variant(variant, idx), idx)
-                    for kind in kinds
-                ):
-                    continue
-                mix = compute_mixing_compatibility(wall, base_candidate, idx, face="south")
-                masonry = rec.material in {"stone", "brick"}
-                terracotta_accent = role == "accent" and wall_material == "terracotta" and masonry
-                if contrasting:
-                    if wall_profile is None or not (mix.compatible or terracotta_accent):
-                        continue
-                    profile = resolve_visual_profile(base_candidate, idx, face="south")
-                    if profile is None or not _contrasts(wall_profile, profile):
-                        continue
-                lab = rec.face_oklab.get("side")
-                distance = sum((a - b) ** 2 for a, b in zip(wall_lab, lab)) if wall_lab and lab else float("inf")
-                group = validate_layer_group_mixing((*selected, base_candidate), idx, face="south") if selected else None
-                name = rec.block_id.partition(":")[2]
-                flat_finish = name.endswith(("_concrete", "_wool"))
-                copper = wall.id.endswith("cut_copper") and name.endswith("cut_copper")
-                same_stone = (
-                    wall_record is not None and wall_material == rec.material == "stone"
-                    and wall_record.sub_material == rec.sub_material
-                )
-                worked = (
-                    name.startswith(("chiseled_", "polished_", "cut_", "smooth_"))
-                    or (name.endswith(("bricks", "_tiles")) and not name.startswith(("cracked_", "mossy_")))
-                    or copper
-                )
-                rough = name.endswith(("cobblestone", "obsidian")) or name == "coal_block"
-                prefer_masonry = terracotta_accent or (role == "trim" and wall_material in _MASONRY and masonry)
-                rank = (
-                    prefer_masonry,
-                    contrasting and wall_material == rec.material == "wood",
-                    not (role in ("trim", "accent") and flat_finish),
-                    group.compatible if group else mix.compatible, mix.compatible,
-                    contrasting and copper, contrasting and worked, contrasting and same_stone,
-                    not (contrasting and (rough or flat_finish)),
-                    mix.score, -distance,
-                )
-                candidates.append((rank, base_candidate.id))
-            if candidates:
-                _, selected_id = max(candidates)
-                selected.append(selected_id)
-                material = BlockState.of(selected_id)
-            elif contrasting:
-                raise ValueError(f"{role} に使える、壁材 {wall.id} と調和する対照色がありません")
-        for shape in sorted(shapes):
-            kind = "slab" if shape.startswith("slab_") else shape
-            base_state = material
-            if role == "trim" and isinstance(roles, ResolvedDecorPalette):
-                variant_id = {"stairs": roles.trim_stairs, "slab": roles.trim_slab}.get(kind)
-                if variant_id is not None:
-                    base_state = BlockState.parse(variant_id)
-            state = _variant(base_state, kind, idx)
-            if state is None:
-                raise ValueError(f"{role} の素材 {material.id} に {kind} の派生がありません")
-            stable = effective_rules.copper_variant(state, idx)
-            for candidate_id in (state.id, stable.id):
-                if (candidate_id in effective_rules.denied_blocks
-                        or effective_rules.denied_tags & idx.block_tags_for(candidate_id)):
-                    raise ValueError(f"{role} の素材 {candidate_id} は配置制約で禁止されています")
-            result[role, shape] = stable
-    return result
-
-
-def _opaque(state: BlockState | None, index: BlockIndex) -> bool:
-    if state is None or state.id in _AIR_IDS:
-        return False
-    record = index.get(state.id)
-    if record is None or record.translucent or record.has_cutout:
-        return False
-    shape = index.visual_shape(state)
-    return all(shape.face_pixel_count(face) == 256 for face in DIRECTIONS)
-
-
-def _neighbors(volume: Volume, pos: Vec3) -> dict[str, BlockState]:
-    return {
-        face: state for face, delta in DIRECTIONS.items()
-        if (state := volume.get(pos + delta)) is not None and state.id not in _AIR_IDS
-    }
-
-
-def _cover_pixels(shape: BlockVisualShape, face: str, cover: BlockState | None, index: BlockIndex) -> int:
-    if cover is None:
-        return 0
-    record = index.get(cover.id)
-    if record is None or record.translucent or record.has_cutout:
-        return 0
-    return contact_pixels(shape, face, index.visual_shape(cover))
-
-
-def _orient_wood(
-    state: BlockState, cell: OrnamentCell, neighbors: Mapping[str, BlockState],
-    frame: LocalFrame, index: BlockIndex,
-) -> BlockState:
-    if not state.id.endswith(("_log", "_stem", "_wood", "_hyphae")):
-        return state
-    shape = index.visual_shape(state)
-    exposed = {
-        face: pixels - _cover_pixels(shape, face, neighbors.get(face), index)
-        for face in DIRECTIONS if (pixels := shape.face_pixel_count(face))
-    }
-    facing = _vec_to_direction(frame.w_axis)
-    axis = state.get("axis")
-    if axis is None:
-        tangent = "z" if frame.u_axis.z else "x"
-        context = OrientationContext(cell.role, (facing,), exposed, long_horiz_axis=tangent, span_axis=tangent)
-        axis = evaluate_axis_orientation(state, context, index).chosen_axis
-    if axis not in _AXIS_FACES:
-        return state
-    if state.id.endswith(("_log", "_stem")) and any(exposed.get(face, 0) for face in _AXIS_FACES[axis]):
-        sibling = find_six_sided_sibling(state.id, index)
-        if sibling is None or not sibling.endswith(("_wood", "_hyphae")):
-            raise ValueError(f"{state.id} の露出木口を覆える側面材がありません")
-        state = BlockState(sibling, state.properties)
-    return state.with_property("axis", axis)
+            shapes.setdefault(cell.role, set()).add(cell.shape)
+    return _resolve_staging_palette(shapes, roles=roles, base=base, index=index, constraints=constraints)
 
 
 def place_ornament(
@@ -445,15 +251,15 @@ def place_ornament(
         if len(backs) != 1 or backs[0] >= plane or any(w < backs[0] for w in column):
             return fail("backing", "彫り込みの奥に裏打ちセルが必要です", frame.to_world(u, v, plane))
         depth = max(spec.required_host_thickness, plane - backs[0] + 1)
-        for offset in range(depth):
-            pos = frame.to_world(u, v, plane - offset)
-            if not _opaque(volume.get(pos), idx):
-                return fail("host_thickness", "彫り込みに必要な不透過の壁厚がありません", pos)
+        front = frame.to_world(u, v, plane)
+        missing = _first_nonopaque(volume.get, front, frame.w_axis * -1, depth, idx)
+        if missing is not None:
+            return fail("host_thickness", "彫り込みに必要な不透過の壁厚がありません", missing)
 
     for pos, cell in cells.items():
         if bounds is not None and not bounds.contains(pos):
             return fail("bounds", "装飾が施工範囲を越えています", pos)
-        if _in_clearances(pos, boxes) or volume.attributes(pos).reserved:
+        if _protected(volume, pos, boxes):
             return fail("clearance", "装飾が保護領域に重なっています", pos)
         old = volume.get(pos)
         if cell.dw > plane and old is not None and old.id not in _AIR_IDS:
@@ -476,13 +282,8 @@ def place_ornament(
 
     adjacent = {pos + delta for pos in cells for delta in DIRECTIONS.values()} - cells.keys()
     near = adjacent | {pos + delta for pos in adjacent for delta in DIRECTIONS.values()}
-    adjacent_existing: dict[Vec3, BlockState] = {}
-    probe = BlockVolume()
-    for pos in near - cells.keys():
-        if (state := volume.get(pos)) is not None and state.id not in _AIR_IDS:
-            probe.set(pos, state)
-            if pos in adjacent:
-                adjacent_existing[pos] = state
+    probe = _copy_stage(volume, near - cells.keys())
+    adjacent_existing = {pos: state for pos, state in probe if pos in adjacent and state.id not in _AIR_IDS}
     for pos, cell in cells.items():
         state = _AIR
         if cell.shape != "air":
@@ -503,39 +304,21 @@ def place_ornament(
         state = probe.get(pos)
         if state is not None and state.id.endswith(("_log", "_stem", "_wood", "_hyphae")):
             try:
-                probe.set(pos, _orient_wood(state, cell, _neighbors(probe, pos), frame, idx))
+                probe.set(pos, _orient_wood(state, cell.role, _neighbors(probe, pos), frame, idx))
             except ValueError as error:
                 return fail("wood_end", str(error), pos)
 
-    protected_ends: dict[Vec3, BlockState] = {}
-    for pos in cells:
-        previous = volume.get(pos)
-        if previous is None or previous.id in _AIR_IDS:
-            continue
-        after = probe.get(pos)
-        for face, delta in DIRECTIONS.items():
-            neighbor_pos = pos + delta
-            if neighbor_pos in cells or neighbor_pos in protected_ends:
-                continue
-            neighbor = probe.get(neighbor_pos)
-            if neighbor is None or not neighbor.id.endswith(("_log", "_stem")):
-                continue
-            axis = neighbor.get("axis") or "y"
-            opposite = OPPOSITE_FACE[face]
-            if opposite not in _AXIS_FACES.get(axis, ()):
-                continue
-            shape = idx.visual_shape(neighbor)
-            if (_cover_pixels(shape, opposite, previous, idx) != shape.face_pixel_count(opposite)
-                    or _cover_pixels(shape, opposite, after, idx) == shape.face_pixel_count(opposite)):
-                continue
-            sibling = find_six_sided_sibling(neighbor.id, idx)
-            if (sibling is None or (bounds is not None and not bounds.contains(neighbor_pos))
-                    or _in_clearances(neighbor_pos, boxes)
-                    or volume.attributes(neighbor_pos).reserved):
-                return fail("wood_end", "彫り込みで露出する既存材の木口を保護できません", neighbor_pos)
-            protected_ends[neighbor_pos] = BlockState(sibling, neighbor.properties)
-    for pos, state in protected_ends.items():
-        probe.set(pos, state)
+    protected_ends: set[Vec3] = set()
+    for pos in sorted(adjacent_existing, key=lambda point: (point.y, point.z, point.x)):
+        try:
+            state = _newly_exposed_bark(volume, probe.get, pos, idx)
+        except ValueError as error:
+            return fail("wood_end", str(error), pos)
+        if state is not None:
+            if (bounds is not None and not bounds.contains(pos)) or _protected(volume, pos, boxes):
+                return fail("wood_end", "彫り込みで露出する既存材の木口を保護できません", pos)
+            protected_ends.add(pos)
+            probe.set(pos, state)
 
     adjacent_updates: dict[Vec3, BlockState] = {}
     for pos in sorted(adjacent_existing, key=lambda point: (point.y, point.z, point.x)):
@@ -544,7 +327,7 @@ def place_ornament(
             continue
         if bounds is not None and not bounds.contains(pos):
             return fail("bounds", "隣接セルの接続更新が施工範囲を越えています", pos)
-        if _in_clearances(pos, boxes) or volume.attributes(pos).reserved:
+        if _protected(volume, pos, boxes):
             return fail("clearance", "隣接セルの接続更新が保護領域に重なっています", pos)
         if not effective_rules.allows_candidate(state, idx, neighbors=_neighbors(probe, pos)):
             if pos in protected_ends:
@@ -562,58 +345,23 @@ def place_ornament(
                 return fail("missing_cell", "装飾形状のセルが欠けています", pos)
             carved.append(pos)
             continue
-        neighbors = _neighbors(probe, pos)
-        record = idx.get(state.id)
-        if record is None:
-            return fail("constraints", "未登録のブロックです", pos)
-        resolved = state.with_defaults(record.default_properties)
-        if record.shape == "slab" and resolved.get("type") == "double":
-            return fail("double_slab", "二重ハーフブロックは配置できません", pos)
-        if (state.id.endswith(_CONNECTORS) or state.id == "minecraft:chain") and cell.role not in explicit_roles:
-            return fail("implicit_connector", "接続部品には明示の材質指定が必要です", pos)
-        if record.shape == "trapdoor" and record.has_cutout:
-            from worldforge.ir.shape_solver import _trapdoor_backing_face
-
-            face = _trapdoor_backing_face(resolved)
-            backing = neighbors.get(face)
-            backing_record = idx.get(backing.id) if backing is not None else None
-            if (backing_record is None or backing_record.translucent or backing_record.has_cutout
-                    or idx.visual_shape(backing).face_pixel_count(OPPOSITE_FACE[face]) != 256):
-                return fail("trapdoor_backing", "切り抜きトラップドアに不透過の裏面が必要です", pos)
-        if not effective_rules.allows_candidate(state, idx, neighbors=neighbors):
-            return fail("constraints", "接続後の状態が配置制約に違反しています", pos)
+        rejection = _strict_rejection(state, _neighbors(probe, pos), idx, effective_rules,
+                                      explicit=cell.role in explicit_roles)
+        if rejection is not None:
+            return fail(*rejection, pos)
         if cell.is_backing and not _opaque(state, idx):
             return fail("backing", "裏打ちには全6面が不透過のブロックが必要です", pos)
         if pos in unbacked_wall and not _opaque(state, idx):
             return fail("backing", "裏打ちのない壁面の置換には全6面が不透過のブロックが必要です", pos)
         placed[pos] = state
 
-    # 既存ホストとの接触を起点に、配置セルだけをたどる。
-    queue: deque[Vec3] = deque()
     plane_pos = frame.to_world(0, 0, plane)
-    for pos, state in placed.items():
-        for face, delta in DIRECTIONS.items():
-            neighbor_pos = pos + delta
-            offset = neighbor_pos - plane_pos
-            w = offset.x * frame.w_axis.x + offset.y * frame.w_axis.y + offset.z * frame.w_axis.z
-            neighbor = probe.get(neighbor_pos)
-            if (w <= 0 and neighbor_pos not in cells and neighbor is not None
-                    and contact_pixels(idx.visual_shape(state), face, idx.visual_shape(neighbor)) >= 16):
-                queue.append(pos)
-                break
-    supported = set(queue)
-    while queue:
-        pos = queue.popleft()
-        for face, delta in DIRECTIONS.items():
-            adjacent = pos + delta
-            if adjacent in placed and adjacent not in supported and contact_pixels(
-                idx.visual_shape(placed[pos]), face, idx.visual_shape(placed[adjacent]),
-            ) >= 16:
-                supported.add(adjacent)
-                queue.append(adjacent)
+    hosts = {pos for pos in adjacent_existing
+             if sum(a * b for a, b in zip(pos - plane_pos, frame.w_axis, strict=True)) <= 0}
+    unsupported = set(strict_face_contact_support(probe, placed, hosts, idx))
     for pos in placed:
-        if pos not in supported:
-            return fail("support", "16画素以上の接触を通じて既存のホストに到達できません", pos)
+        if pos in unsupported:
+            return fail("support", "16画素以上の接触を通じて既設のホストに到達できません", pos)
 
     face = _vec_to_direction(frame.w_axis)
     for pos, cell in cells.items():

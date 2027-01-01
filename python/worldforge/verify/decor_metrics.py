@@ -11,9 +11,17 @@ from statistics import mean, pstdev
 from typing import TYPE_CHECKING, Literal
 
 from worldforge.blockdata.classification import copper_oxidation_stage
-from worldforge.blockdata.geometry import contact_pixels
 from worldforge.blockdata.index import BlockIndex
 from worldforge.contracts.types import OPPOSITE_FACE
+from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.decor_staging import (
+    _effective_rules,
+    _neighbors,
+    _protected,
+    _trapdoor_backed,
+    strict_face_contact_support,
+)
+from worldforge.ir.micro_ops import _extract_clearance_boxes
 from worldforge.ir.orientation import compute_end_face_discord, is_six_face_uniform
 from worldforge.ir.palette_resolver import oriented_directionality_diff, resolve_visual_profile
 from worldforge.model.block import BlockState
@@ -23,7 +31,7 @@ from worldforge.storage.volume import Volume
 from worldforge.verify.contact import VisualShapeCache, is_air_state
 
 if TYPE_CHECKING:
-    from worldforge.ir.schema import LocalFrame
+    from worldforge.ir.schema import ClearanceReservation, LocalFrame
 
 _CONNECTED_SUFFIXES = ("_wall", "_fence", "_bars", "_pane", "_chain")
 _AXES = (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1))
@@ -55,6 +63,30 @@ class OrnamentMaterialSignature:
 
 
 @dataclass(frozen=True, slots=True)
+class DecorExpectation:
+    """課題固有の合格条件。範囲の両端を含み、None の条件は評価しない。
+
+    深度段数は変更された画素が持つ正面深度差の種類数。重心偏りは局所 u 方向の幅に対する比率。
+    continuous_lines は変化を要求する局所 (u, v) セルの連続列。
+    blank_cells と edit_region は局所座標で指定する。
+    """
+
+    coverage_range: tuple[float, float] | None = None
+    depth_levels: tuple[int, int] | None = None
+    min_depth_change_ratio: float | None = None
+    min_shadow_edge_ratio: float | None = None
+    max_isolated_ratio: float | None = None
+    symmetry: Literal["mirror", "asymmetric", "asymmetric_left", "asymmetric_right"] | None = None
+    max_mirror_error: float = 0.0
+    min_asymmetry: float = 0.15
+    min_centroid_offset: float = 0.05
+    min_inlay_contrast: float | None = None
+    continuous_lines: tuple[tuple[tuple[int, int], ...], ...] = ()
+    blank_cells: tuple[Vec3, ...] = ()
+    edit_region: AABB | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OrnamentMetricsReport:
     """正面形状と配置の実測値、判定理由、および多様性比較用の署名。"""
 
@@ -80,6 +112,22 @@ class OrnamentMetricsReport:
     quality_violations: tuple[str, ...]
     shape_signature: OrnamentShapeSignature
     material_signature: OrnamentMaterialSignature
+    task_violations: tuple[str, ...] = ()
+    depth_level_count: int = 0
+    centroid_offset: float = 0.0
+
+    @property
+    def safety_violations(self) -> tuple[str, ...]:
+        """必須安全条件の違反コードを返す。"""
+        return self.strict_constraint_violations
+
+    @property
+    def safety_passed(self) -> bool:
+        return not self.safety_violations
+
+    @property
+    def task_passed(self) -> bool:
+        return not self.task_violations
 
     @property
     def violations(self) -> tuple[str, ...]:
@@ -95,57 +143,6 @@ class OrnamentDiversityReport:
     mean_pairwise_jaccard: float
     min_nonzero_jaccard: float | None
     per_pair: tuple[tuple[int, int, float], ...]
-
-
-def _pos_key(pos: Vec3) -> tuple[int, int, int]:
-    return pos.y, pos.z, pos.x
-
-
-def strict_face_contact_support(
-    volume: Volume,
-    placed_coords: Iterable[Vec3],
-    host_coords: Iterable[Vec3],
-    index: BlockIndex,
-    min_contact_pixels: int = 16,
-) -> tuple[Vec3, ...]:
-    """指定セル間の生の対向面積で支持体への到達を調べ、未到達座標を (y, z, x) 順で返す。
-
-    配置セルと重複しない支持セルとの接触から探索を始め、非空気の配置セルをたどる。
-    """
-    placed = set(placed_coords)
-    hosts = set(host_coords) - placed
-    cache = VisualShapeCache(index.visual_shape)
-    frontier: deque[Vec3] = deque()
-    reached: set[Vec3] = set()
-    for pos in placed:
-        state = volume.get(pos)
-        if is_air_state(state):
-            continue
-        for face, offset in DIRECTIONS.items():
-            neighbor = pos + offset
-            if neighbor not in hosts:
-                continue
-            other = volume.get(neighbor)
-            if not is_air_state(other) and contact_pixels(
-                cache.get(state), face, cache.get(other)
-            ) >= min_contact_pixels:
-                reached.add(pos)
-                frontier.append(pos)
-                break
-    while frontier:
-        pos = frontier.popleft()
-        shape = cache.get(volume.get(pos))
-        for face, offset in DIRECTIONS.items():
-            neighbor = pos + offset
-            if neighbor not in placed or neighbor in reached:
-                continue
-            state = volume.get(neighbor)
-            if not is_air_state(state) and contact_pixels(
-                shape, face, cache.get(state)
-            ) >= min_contact_pixels:
-                reached.add(neighbor)
-                frontier.append(neighbor)
-    return tuple(sorted(placed - reached, key=_pos_key))
 
 
 def _project(
@@ -306,16 +303,16 @@ def _strict_counts(
         name = state.id.partition(":")[2]
         if pos not in explicit:
             double += name.endswith("_slab") and state.get("type") == "double"
-            connected += name.endswith(_CONNECTED_SUFFIXES) or name == "chain"
+            previous = baseline.get(pos)
+            if previous is None or previous.id != state.id:
+                connected += name.endswith(_CONNECTED_SUFFIXES) or name == "chain"
         oxidation = copper_oxidation_stage(state.id)
         copper += oxidation is not None and not oxidation[1]
         record = index.get(state.id)
         if record is not None and record.shape == "trapdoor" and record.has_cutout:
-            if state.get("open") == "true":
-                face = OPPOSITE_FACE[state.get("facing") or "north"]
-            else:
-                face = "up" if state.get("half") == "top" else "down"
-            unbacked += not _face_covered(volume, pos, face, index, shapes)
+            resolved = state.with_defaults(record.default_properties)
+            if resolved.get("facing") in DIRECTIONS:
+                unbacked += not _trapdoor_backed(resolved, _neighbors(volume, pos), index)
 
     # 彫り込みで周囲の既存材の木口が新たに見える場合も数える。
     affected = changed | {pos + delta for pos in changed for delta in DIRECTIONS.values()}
@@ -387,6 +384,10 @@ def evaluate_standalone_ornament(
     symmetry: Literal["mirror", "asymmetric"] | None = None,
     groove_orientation: Literal["vertical", "horizontal"] | None = None,
     sealed_support: bool = False,
+    expectation: DecorExpectation | None = None,
+    clearances: Sequence[ClearanceReservation | AABB] = (),
+    constraints: PlacementConstraints | None = None,
+    placement_failed: bool = False,
 ) -> OrnamentMetricsReport:
     """基準壁と装飾後を比較する。未指定のフレームは +X/+Y/+Z を (u, v, w) とする。
 
@@ -395,18 +396,33 @@ def evaluate_standalone_ornament(
     host_coords はワールド座標で、未指定時は変更していない基準セルを支持体とする。
     explicit_coords は明示配置したワールド座標。central_focus は孤立判定から除く局所 (u, v)。
     sealed_support は基準壁が密閉すべき面の場合に指定する。
+    clearances はワールド座標。placement_failed は配置が失敗を返したときに指定する。
+    expectation を省略したとき、従来の品質診断は quality_violations と violations から取得できる。
     """
     axes = _AXES if frame is None else (frame.u_axis, frame.v_axis, frame.w_axis)
     world_origin = Vec3(0, 0, 0) if frame is None else frame.origin
+
+    def to_local(pos: Vec3) -> Vec3:
+        return Vec3(*(sum(a * b for a, b in zip(axis, pos - world_origin, strict=True)) for axis in axes))
+
+    edit_region = expectation.edit_region if expectation is not None else None
+    boxes = _extract_clearance_boxes(clearances)
+    protected_change = partial_apply = outside_edit = False
     local = {}
     scoped = []
-    for volume in (baseline_volume, decorated_volume):
+    for volume, other in ((baseline_volume, decorated_volume), (decorated_volume, baseline_volume)):
         cells = {}
         for pos, state in volume:
+            uvw = to_local(pos)
+            if (placement_failed or edit_region is not None or boxes
+                    or volume.attributes(pos).reserved or other.attributes(pos).reserved):
+                if (state != other.get(pos) or volume.attributes(pos) != other.attributes(pos)
+                        or volume.source_id_at(pos) != other.source_id_at(pos)):
+                    protected_change |= _protected(baseline_volume, pos, boxes)
+                    partial_apply |= placement_failed
+                    outside_edit |= edit_region is not None and not edit_region.contains(uvw)
             if is_air_state(state):
                 continue
-            delta = pos - world_origin
-            uvw = Vec3(*(sum(a * b for a, b in zip(axis, delta, strict=True)) for axis in axes))
             if region is None or region.contains(uvw):
                 local[pos] = uvw
                 cells[pos] = state
@@ -448,6 +464,11 @@ def evaluate_standalone_ornament(
         for u, v in tested
     )
     isolated_ratio = isolated / len(tested) if tested else 0.0
+    depth_levels = len({round(_depth(after, key) - _depth(before, key), 6)
+                        for key in changed_before.keys() | changed_after.keys()})
+    width = width_px // 16
+    centroid = ((mean(u + 0.5 for u, _ in changes_2d) - origin.x) / width - 0.5
+                if changes_2d and width else 0.0)
 
     protrusions = {
         after[key][2] for key in depth_changes & after.keys()
@@ -500,6 +521,25 @@ def evaluate_standalone_ornament(
         decorated_volume, baseline_volume, placed, changed, set(explicit_coords), index, shapes
     )
     pinholes = _pinhole_count(before, after) if sealed_support else 0
+    rules = _effective_rules(constraints)
+    rejected = any(
+        not rules.allows_candidate(state, index, neighbors=_neighbors(decorated_volume, pos))
+        for pos, state in placed.items()
+    )
+    for pos in {pos + delta for pos in changed for delta in DIRECTIONS.values()} - changed:
+        state = decorated_volume.get(pos)
+        if is_air_state(state) or state != baseline_volume.get(pos):
+            continue
+        before_neighbors = _neighbors(baseline_volume, pos)
+        after_neighbors = _neighbors(decorated_volume, pos)
+        rejected |= (rules.allows_candidate(state, index, neighbors=before_neighbors)
+                     and not rules.allows_candidate(state, index, neighbors=after_neighbors))
+        record = index.get(state.id)
+        if record is not None and record.shape == "trapdoor" and record.has_cutout:
+            resolved = state.with_defaults(record.default_properties)
+            if resolved.get("facing") in DIRECTIONS:
+                unbacked += (_trapdoor_backed(resolved, before_neighbors, index)
+                             and not _trapdoor_backed(resolved, after_neighbors, index))
     strict = tuple(code for code, count in (
         ("unsupported_cells", len(unsupported)),
         ("auto_double_slab", double),
@@ -508,6 +548,9 @@ def evaluate_standalone_ornament(
         ("non_waxed_copper", copper),
         ("end_grain_exposed", grain),
         ("pinhole", pinholes),
+        ("placement_constraints", rejected),
+        ("protected_region", protected_change),
+        ("partial_apply", partial_apply),
     ) if count)
     quality = tuple(code for code, invalid in (
         ("unchanged", not changed),
@@ -521,6 +564,43 @@ def evaluate_standalone_ornament(
         ("groove_orientation", (groove_orientation == "vertical" and groove_score <= 0.5)
          or (groove_orientation == "horizontal" and groove_score >= 0.5)),
     ) if invalid)
+    task = ()
+    if expectation is not None:
+        def outside(value: float, limits: tuple[float, float] | None) -> bool:
+            return limits is not None and not limits[0] <= value <= limits[1]
+
+        def below(value: float, minimum: float | None) -> bool:
+            return minimum is not None and value < minimum
+
+        missing_line = any(
+            any(cell not in changes_2d for cell in line)
+            or any(abs(u - x) + abs(v - y) != 1 for (u, v), (x, y) in zip(line, line[1:]))
+            for line in expectation.continuous_lines
+        )
+        occupied_blank = any(
+            not is_air_state(decorated_volume.get(frame.to_world(*pos) if frame is not None else pos))
+            for pos in expectation.blank_cells
+        )
+        mode = expectation.symmetry
+        task = tuple(code for code, invalid in (
+            ("coverage_out_of_range", outside(coverage, expectation.coverage_range)),
+            ("depth_levels", outside(depth_levels, expectation.depth_levels)),
+            ("depth_change_ratio", below(len(depth_changes) / len(effective) if effective else 0.0,
+                                         expectation.min_depth_change_ratio)),
+            ("shadow_edge_ratio", below(shadow_edges / edges if edges else 0.0, expectation.min_shadow_edge_ratio)),
+            ("isolated_cells", expectation.max_isolated_ratio is not None
+             and isolated_ratio > expectation.max_isolated_ratio),
+            ("mirror_symmetry", mode == "mirror" and mirror_error > expectation.max_mirror_error),
+            ("insufficient_asymmetry", mode in ("asymmetric", "asymmetric_left", "asymmetric_right")
+             and mirror_error < expectation.min_asymmetry),
+            ("centroid_offset", (mode == "asymmetric_left" and -centroid < expectation.min_centroid_offset)
+             or (mode == "asymmetric_right" and centroid < expectation.min_centroid_offset)),
+            ("insufficient_inlay_contrast", below(contrast or 0.0, expectation.min_inlay_contrast)),
+            ("discontinuous_line", missing_line),
+            ("blank_occupied", occupied_blank),
+            ("outside_edit_changed", outside_edit),
+        ) if invalid)
+        quality = task
     return OrnamentMetricsReport(
         depth_change_ratio=len(depth_changes) / len(effective) if effective else 0.0,
         depth_stddev_px=pstdev(_depth(after, key) for key in effective) if effective else 0.0,
@@ -544,4 +624,7 @@ def evaluate_standalone_ornament(
         quality_violations=quality,
         shape_signature=signature,
         material_signature=material,
+        task_violations=task,
+        depth_level_count=depth_levels,
+        centroid_offset=centroid,
     )

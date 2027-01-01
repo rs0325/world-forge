@@ -36,6 +36,7 @@ from worldforge.verify.contact import (
     is_valid_structural_contact,
 )
 from worldforge.verify.decor_metrics import (
+    DecorExpectation,
     OrnamentDiversityReport,
     OrnamentMaterialSignature,
     OrnamentMetricsReport,
@@ -79,6 +80,7 @@ __all__ = [
     "ClearanceReservation",
     "ConnectivityAnalysis",
     "ContactAnalysis",
+    "DecorExpectation",
     "DEFAULT_CANTILEVER_LIMIT",
     "DEFAULT_CONTACT_PIXEL_THRESHOLD",
     "DEFAULT_EAVE_CANTILEVER_LIMIT",
