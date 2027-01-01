@@ -285,6 +285,18 @@ def validate_basic_decor_props(part_type: str, props: Any, source_id: str) -> No
     mask = props.get("inlay_mask")
     if mask is not None and any(len(row) != len(mask[0]) for row in mask):
         raise WorldForgeError(f"{source_id} の props.inlay_mask の全行は同一幅が必要です")
+    if part_type == "decor.compose":
+        ids = [step["id"] for step in props.get("steps", ())]
+        if len(set(ids)) != len(ids):
+            raise WorldForgeError(f"{source_id} の props.steps の id が重複しています")
+
+
+def update_part_props(props: dict[str, Any], patch: Mapping[str, Any]) -> None:
+    """部品の props を上書きし、装飾工程の編集だけは ID ごとに上書きする。"""
+    previous, edits = props.get("step_edits"), patch.get("step_edits")
+    props.update(patch)
+    if isinstance(previous, Mapping) and isinstance(edits, Mapping):
+        props["step_edits"] = {**previous, **edits}
 
 
 @dataclass(frozen=True, slots=True)

@@ -39,6 +39,8 @@ from worldforge.ir.composition import (
     recommended_roof_overhang,
     resolve_composition_spec,
 )
+from worldforge.ir.decor_compose import DecorComposeError, build_regular_decor_steps, place_decor_compose
+from worldforge.ir.decor_staging import StagingFailure, StagingResult, StagingStep, stage_decor
 from worldforge.ir.decoration import (
     DECORATION_ANCHORS,
     BuildingDecorationProfile,
@@ -55,7 +57,6 @@ from worldforge.ir.decoration import (
     resolve_effective_building_density,
     validate_decoration_density,
 )
-from worldforge.ir.decor_staging import StagingFailure, StagingResult, StagingStep, stage_decor
 from worldforge.ir.district import (
     DEFAULT_DISTRICT_PALETTE,
     BuildingKind,
@@ -329,6 +330,7 @@ __all__ = [
     "ContourRoadPath",
     "CopperOxidationRule",
     "CylinderOpening",
+    "DecorComposeError",
     "DecorIntent",
     "DirectionalAccentAdjustment",
     "DistrictBuildingSpec",
@@ -412,6 +414,7 @@ __all__ = [
     "apply_material_shader",
     "apply_weather",
     "build_layered_exterior_frame",
+    "build_regular_decor_steps",
     "build_terrain_road_network",
     "build_vegetation_mask",
     "canonical_side_appearance_id",
@@ -496,6 +499,7 @@ __all__ = [
     "normalize_intent",
     "parse_terrain_decoration_profile",
     "patch_part",
+    "place_decor_compose",
     "place_ornament",
     "poisson_disk_sample_2d",
     "populate_vegetation",

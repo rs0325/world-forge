@@ -21,6 +21,7 @@ from worldforge.ir.schema import (
     basic_decor_spec,
     basic_shape_args,
     basic_shape_spec,
+    update_part_props,
     validate_basic_decor_props,
     validate_basic_shape_coordinates,
 )
@@ -702,7 +703,7 @@ def _resolve_diagonal_part(
         if "roles" in fallback and isinstance(fallback["roles"], Mapping):
             roles_out.update({str(k): str(v) for k, v in fallback["roles"].items()})
         if "props" in fallback and isinstance(fallback["props"], Mapping):
-            props_out.update(fallback["props"])
+            update_part_props(props_out, fallback["props"])
         if "size" in fallback:
             replaced["size"] = fallback["size"]
     else:
@@ -836,9 +837,9 @@ def _apply_patch_to_node(
         merged_roles.update(patch_roles)
         updated["roles"] = merged_roles
     if "props" in patch and isinstance(patch["props"], Mapping):
-        propagated_props.update(patch["props"])
+        update_part_props(propagated_props, patch["props"])
         merged_props = dict(updated.get("props", {})) if isinstance(updated.get("props"), Mapping) else {}
-        merged_props.update(patch["props"])
+        update_part_props(merged_props, patch["props"])
         updated["props"] = merged_props
     for attr_key in ("decoration", "tags"):
         if attr_key in patch:
@@ -1021,7 +1022,7 @@ def _resolve_leaf(
             return
         resolved_node = patched
         leaf_override_roles.update(p_roles)
-        leaf_override_props.update(p_props)
+        update_part_props(leaf_override_props, p_props)
         slot_meta.update(meta)
 
     # 置換後のノード ID から最終派生 ID を確定する（replaceWith による ID 変更を確実に反映）
@@ -1046,8 +1047,8 @@ def _resolve_leaf(
 
     merged_props: dict[str, Any] = dict(state.inherited_props)
     if isinstance(resolved_node.get("props"), Mapping):
-        merged_props.update(resolved_node["props"])
-    merged_props.update(leaf_override_props)
+        update_part_props(merged_props, resolved_node["props"])
+    update_part_props(merged_props, leaf_override_props)
 
     # 非 90° セクタでの 4 方位専用部品検証・明示フォールバック（置換後再検証込み）
     resolved_node, merged_roles, merged_props = _resolve_diagonal_part(
@@ -1424,7 +1425,8 @@ def _dispatch_slot_children(
             continue
 
         merged_override_roles = {**state.override_roles, **p_roles}
-        merged_override_props = {**state.override_props, **p_props}
+        merged_override_props = dict(state.override_props)
+        update_part_props(merged_override_props, p_props)
         merged_meta = {**state.metadata, **extra_meta, **meta}
 
         child_state = replace(
@@ -1818,9 +1820,9 @@ def _expand_instance(
 
     merged_props: dict[str, Any] = dict(state.inherited_props)
     if isinstance(template.get("props"), Mapping):
-        merged_props.update(template["props"])
+        update_part_props(merged_props, template["props"])
     if isinstance(node.get("props"), Mapping):
-        merged_props.update(node["props"])
+        update_part_props(merged_props, node["props"])
 
     if "op" not in resolved_target:
         resolved_target["roles"] = merged_roles

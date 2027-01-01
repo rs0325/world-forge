@@ -1,0 +1,414 @@
+"""局所座標上の離散装飾を展開し、一括で安全配置する。"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import chain
+from typing import Any
+
+from worldforge.blockdata.index import BlockIndex, default_block_index
+from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.decor_staging import (
+    LocalUVW,
+    StagingFailure,
+    StagingResult,
+    StagingStep,
+    _effective_rules,
+    _variant,
+    resolve_ornament_palette,
+    stage_decor,
+)
+from worldforge.ir.schema import ClearanceReservation, LocalFrame, validate_basic_decor_props
+from worldforge.model.block import BlockState
+from worldforge.model.errors import WorldForgeError
+from worldforge.model.vec import AABB, Vec3
+from worldforge.storage.volume import Volume
+
+
+class DecorComposeError(WorldForgeError):
+    """コンパイラの例外に元の配置診断を保持する。"""
+
+    def __init__(self, source_id: str, failure: StagingFailure) -> None:
+        self.source_id = source_id
+        self.failure = failure
+        super().__init__(f"{source_id} の装飾工程 {failure.step_id} {failure.local_uvw} "
+                         f"({failure.code}) の配置に失敗しました。{failure.detail}")
+
+
+@dataclass(frozen=True, slots=True)
+class _Cell:
+    role: str = "trim"
+    kind: str = "full"
+    block: str | None = None
+    properties: tuple[tuple[str, str], ...] = ()
+
+
+_CUT = _Cell(kind="air")
+
+
+@dataclass(slots=True)
+class _Plan:
+    cells: dict[LocalUVW, _Cell] = field(default_factory=dict)
+    backing_surfaces: set[LocalUVW] = field(default_factory=set)
+
+
+def _offset(step: Mapping[str, Any]) -> LocalUVW:
+    return step.get("u0", 0), step.get("v0", 0), step.get("w0", 0)
+
+
+def _relief(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
+    u0, v0, w0 = _offset(step)
+    width, height = step.get("width", size[0]), step.get("height", size[1])
+    plan = _Plan()
+    role = step.get("role", "trim")
+    if step.get("mode") == "shadow_groove":
+        for v in range(height):
+            half = "top" if height > 1 and v >= height // 2 else "bottom"
+            cell = _Cell(role, "stairs", step.get("block"), (("facing", "north"), ("half", half)))
+            for u in range(width):
+                uvw = u0 + u, v0 + v, w0
+                plan.cells[uvw] = cell
+                plan.backing_surfaces.add(uvw)
+        return plan
+
+    previous = 0
+    for layer in step["layers"]:
+        depth = layer["depth"]
+        if abs(depth) <= abs(previous) or depth * previous < 0:
+            raise WorldForgeError("layers の深さは符号を揃え、絶対値の小さい順に指定してください")
+        inset_u, inset_v = layer.get("inset", (0, 0))
+        span_u, span_v = width - 2 * inset_u, height - 2 * inset_v
+        if min(span_u, span_v) < 1:
+            raise WorldForgeError("layers のインセット後に幅と高さが必要です")
+        border = layer.get("border")
+        cell = _CUT if depth < 0 else _Cell(layer.get("role", role), block=layer.get("block", step.get("block")))
+        for v in range(span_v):
+            for u in range(span_u):
+                if border is not None and min(u, v, span_u - u - 1, span_v - v - 1) >= border:
+                    continue
+                x, y = u0 + inset_u + u, v0 + inset_v + v
+                if previous and (x, y, w0 + previous + (previous < 0)) not in plan.cells:
+                    raise WorldForgeError("各段の領域は直前の段に収まる必要があります")
+                for level in range(abs(previous), abs(depth)):
+                    w = w0 - level if depth < 0 else w0 + level + 1
+                    plan.cells[x, y, w] = cell
+        previous = depth
+    if previous < 0:
+        plan.backing_surfaces = {(u, v, w) for u, v, w in plan.cells if (u, v, w - 1) not in plan.cells}
+    return plan
+
+
+def _rhythm(step: Mapping[str, Any]) -> tuple[int, set[int]]:
+    if "rhythm_mask" in step:
+        mask = step["rhythm_mask"]
+        return len(mask), {i for i, ch in enumerate(mask) if ch == "#"}
+    period = step.get("period", 1)
+    offsets = set(step.get("active_offsets", (0,)))
+    if max(offsets) >= period:
+        raise WorldForgeError("active_offsets の各値は period 未満が必要です")
+    return period, offsets
+
+
+def _sweep_path(step: Mapping[str, Any], size: tuple[int, int], inset: int) -> Iterable[tuple[int, int]]:
+    """断面のオフセットを適用した通過点。折れ線の角では出方向を使う。"""
+    kind = step.get("path_kind", "line")
+    width, height = step.get("width", size[0]), step.get("height", size[1])
+    if kind == "line":
+        yield from ((u, inset) for u in range(width))
+        return
+    if kind == "rect_frame":
+        width, height = width - 2 * inset, height - 2 * inset
+        if min(width, height) < 1:
+            raise WorldForgeError("断面を掃引する矩形枠に幅と高さが必要です")
+        if min(width, height) == 1:
+            yield from ((u + inset, v + inset) for v in range(height) for u in range(width))
+            return
+        points = [(0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1), (0, 0)]
+    else:
+        points = list(map(tuple, step["path"]))
+        if kind == "closed_loop" and points[-1] != points[0]:
+            points.append(points[0])
+    for (u, v), (end_u, end_v) in zip(points, points[1:]):
+        du, dv = end_u - u, end_v - v
+        if (du == 0) == (dv == 0):
+            raise WorldForgeError("path の各区間は U または V に沿う正の長さが必要です")
+        length = abs(du) + abs(dv)
+        tu, tv = du // length, dv // length
+        if kind == "rect_frame":
+            yield from ((u + i * tu + inset, v + i * tv + inset) for i in range(length))
+        else:
+            yield from ((u + i * tu - tv * inset, v + i * tv + tu * inset) for i in range(length))
+    if kind == "polyline":
+        yield end_u - tv * inset, end_v + tu * inset
+
+
+def _sweep(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
+    u0, v0, w0 = _offset(step)
+    period, active = _rhythm(step)
+    plan = _Plan()
+    for elem in step["profile"]:
+        kind = elem.get("kind", "full")
+        props = ()
+        if kind == "stairs":
+            props = (("facing", elem.get("facing", "north")), ("half", elem.get("half", "bottom")))
+        elif kind == "slab":
+            props = (("type", elem.get("half", "bottom")),)
+        cell = _Cell(elem.get("role", "trim"), kind, elem.get("block"), props)
+        for i, (u, v) in enumerate(_sweep_path(step, size, elem.get("dv", 0))):
+            if i % period not in active:
+                continue
+            uvw = u0 + u, v0 + v, w0 + elem["dw"]
+            if uvw in plan.cells and plan.cells[uvw] != cell:
+                raise WorldForgeError(f"profile の掃引がセル {uvw} で異なる仕上げを指定しています")
+            plan.cells[uvw] = cell
+    return plan
+
+
+def _symmetric_points(u: int, v: int, width: int, height: int, symmetry: str) -> Iterable[tuple[int, int]]:
+    yield u, v
+    if symmetry in ("mirror_u", "dihedral_d2", "dihedral_d4"):
+        yield width - 1 - u, v
+    if symmetry in ("mirror_v", "dihedral_d2", "dihedral_d4"):
+        yield u, height - 1 - v
+    if symmetry in ("dihedral_d2", "dihedral_d4"):
+        yield width - 1 - u, height - 1 - v
+    if symmetry == "dihedral_d4":
+        yield from _symmetric_points(v, u, width, height, "dihedral_d2")
+    if symmetry == "glide":
+        yield (u + width // 2) % width, height - 1 - v
+
+
+def _check_symmetry(width: int, height: int, symmetry: str) -> None:
+    if symmetry == "dihedral_d4" and width != height:
+        raise WorldForgeError("dihedral_d4 には正方形の範囲が必要です")
+    if symmetry == "glide" and width > 1 and width % 2:
+        raise WorldForgeError("glide には偶数幅または幅 1 が必要です")
+
+
+def _pattern(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
+    u0, v0, w0 = _offset(step)
+    rows = step["mask"]
+    width, height = len(rows[0]), len(rows)
+    if any(len(row) != width for row in rows):
+        raise WorldForgeError("mask の全行は同じ幅が必要です")
+    symmetry = step.get("symmetry", "none")
+    _check_symmetry(width, height, symmetry)
+    roles = {"#": "accent", "+": "secondary", **step.get("symbols", {})}
+    symbols: dict[tuple[int, int], str] = {}
+    for v, row in enumerate(rows):
+        for u, symbol in enumerate(row):
+            if symbol == ".":
+                continue
+            if symbol not in roles:
+                raise WorldForgeError(f"mask の記号 {symbol!r} に素材ロールがありません")
+            for point in _symmetric_points(u, v, width, height, symmetry):
+                role = roles[symbol]
+                if symbols.setdefault(point, role) != role:
+                    raise WorldForgeError(f"mask の対称展開が {point} で異なる素材を指定しています")
+    mode, depth = step.get("mode", "flat_inlay"), step.get("depth", 1)
+    depths = {"flat_inlay": range(1), "bas_relief": range(1, depth + 1), "carved": range(0, -depth, -1)}
+    cells = {(u0 + u, v0 + v, w0 + w): _CUT if mode == "carved" else _Cell(role)
+             for (u, v), role in symbols.items() for w in depths[mode]}
+    backing_surfaces = {(u0 + u, v0 + v, w0 + 1 - depth) for u, v in symbols} if mode == "carved" else set()
+    return _Plan(cells, backing_surfaces)
+
+
+def _sculpt(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
+    u0, v0, w0 = _offset(step)
+    plan = _Plan()
+    for cell in step["cells"]:
+        uvw = u0 + cell["du"], v0 + cell["dv"], w0 + cell["dw"]
+        if uvw in plan.cells:
+            raise WorldForgeError(f"cells の座標 {uvw} が重複しています")
+        kind = cell["kind"]
+        props = {}
+        if kind in ("stairs", "trapdoor"):
+            props.update(facing=cell.get("facing", "north"), half=cell.get("half", "bottom"))
+        if kind == "stairs" and "shape" in cell:
+            props["shape"] = cell["shape"]
+        if kind == "trapdoor":
+            props["open"] = "true" if cell.get("open", False) else "false"
+        if kind == "slab":
+            props["type"] = cell.get("slab_type", "bottom")
+        plan.cells[uvw] = _Cell(cell.get("role", "trim"), kind, cell.get("block"), tuple(props.items()))
+    return plan
+
+
+_OPERATIONS = {"relief_recess": _relief, "profile_sweep": _sweep, "surface_pattern": _pattern, "stair_sculpt": _sculpt}
+
+
+def build_regular_decor_steps(
+    spec: Mapping[str, Any], size: tuple[int, int] = (7, 5),
+) -> list[dict[str, Any]]:
+    """形状・寸法・深さ上限から、編集可能な安定 ID を持つ工程を生成する。
+
+    段の幅が足りない場合は収まる段だけを使う。周期は突出する部分に適用し、
+    休符の位置にも平面の下地を残す。size は外周を含む (幅, 高さ)。
+    """
+    validate_basic_decor_props("decor.compose", {"auto_regular": dict(spec)}, "auto_regular")
+    width, height = size
+    shape = spec["shape"]
+    symmetry = spec.get("symmetry", "none")
+    _check_symmetry(width, height, symmetry)
+    period, active = _rhythm(spec)
+
+    def distance(u: int, v: int) -> int:
+        du, dv = min(u, width - u - 1), min(v, height - v - 1)
+        if shape == "horizontal_band":
+            return dv
+        if shape == "vertical_band":
+            return du
+        if shape == "panel_grid":
+            return min(du, dv, abs(u - (width - 1) // 2), abs(v - (height - 1) // 2),
+                       abs(u - width // 2), abs(v - height // 2))
+        return min(du, dv)
+
+    tiers = spec.get("tiers", 1)
+    recess = spec.get("max_recess", 0)
+    protrusion = spec.get("max_protrusion", 1)
+    role = spec.get("role", "trim")
+    accent = spec.get("accent_role", "accent")
+    groups: dict[tuple[int, bool], set[tuple[int, int]]] = defaultdict(set)
+    for v in range(height):
+        for u in range(width):
+            orbit = tuple(_symmetric_points(u, v, width, height, symmetry))
+            tier = min(distance(x, y) for x, y in orbit)
+            if tier >= tiers:
+                if recess:
+                    groups[tiers, False].add((u, v))
+                continue
+            rhythmic = any((y if shape == "vertical_band" else x) % period in active for x, y in orbit)
+            groups[tier, rhythmic and bool(protrusion)].add((u, v))
+
+    usable_tiers = 1 + max((tier for tier, _ in groups if tier < tiers), default=0)
+    steps = []
+    for (tier, raised), points in sorted(groups.items()):
+        mask = ["".join("#" if (u, v) in points else "." for u in range(width)) for v in range(height)]
+        if tier == tiers:
+            steps.append(dict(id="recess", op="surface_pattern", mode="carved", depth=recess, auto_backing=True,
+                              merge_mode="carve", mask=mask))
+            continue
+        step = dict(id=f"tier-{tier + 1}-{'raised' if raised else 'inlay'}", op="surface_pattern", mask=mask,
+                    symbols={"#": accent if not raised or tier % 2 == 0 else role})
+        if raised:
+            depth = (protrusion * (usable_tiers - tier) + usable_tiers - 1) // usable_tiers
+            step.update(mode="bas_relief", depth=depth)
+        steps.append(step)
+    return steps
+
+
+def _expand_steps(props: Mapping[str, Any], size: tuple[int, int], source_id: str) -> Sequence[Mapping[str, Any]]:
+    steps = props["steps"] if "steps" in props else build_regular_decor_steps(props["auto_regular"], size)
+    edits = props.get("step_edits", {})
+    if not edits:
+        return steps
+    expanded = []
+    for step in steps:
+        step_id = step["id"]
+        if (edit := edits.get(step_id)) is not None:
+            replacement = edit.get("replace_with")
+            step = ({"id": step_id, **replacement} if replacement is not None else {**step, **edit["patch"]})
+            try:
+                if step["id"] != step_id:
+                    raise WorldForgeError("差し替える工程の id は変更できません")
+                validate_basic_decor_props("decor.compose", {"steps": [step]}, source_id)
+            except WorldForgeError as error:
+                raise DecorComposeError(source_id, StagingFailure(step_id, None, "invalid_step", str(error))) from error
+        expanded.append(step)
+    missing = edits.keys() - {step["id"] for step in steps}
+    if missing:
+        raise DecorComposeError(source_id, StagingFailure(min(missing), None, "unknown_step", "編集対象の工程がありません"))
+    return expanded
+
+
+def place_decor_compose(
+    volume: Volume,
+    frame: LocalFrame,
+    props: Mapping[str, Any],
+    *,
+    size: tuple[int, int] = (7, 5),
+    roles: Mapping[str, str] | None = None,
+    clearances: Sequence[ClearanceReservation | AABB] = (),
+    constraints: PlacementConstraints | None = None,
+    index: BlockIndex | None = None,
+    host_coords: Iterable[Vec3] | None = None,
+    source_id: str = "decor.compose",
+    locked_positions: Iterable[Vec3] = (),
+) -> StagingResult:
+    """指定工程と ID 単位の編集を展開し、単一のステージングで反映する。
+
+    局所 +W が突出方向。失敗は工程 ID と局所座標を持ち、施工先は変更されない。
+    構文が無効な場合は WorldForgeError を送出する。
+    """
+    validate_basic_decor_props("decor.compose", props, source_id)
+    try:
+        steps = _expand_steps(props, size, source_id)
+    except DecorComposeError as error:
+        return StagingResult(failure=error.failure)
+    except WorldForgeError as error:
+        return StagingResult(failure=StagingFailure("auto_regular" if "auto_regular" in props else "step_edits",
+                                                    None, "invalid_step", str(error)))
+    idx = index if index is not None else default_block_index()
+    rules = _effective_rules(constraints)
+    inherited = roles or {}
+    materials = {**inherited, **{key: inherited.get(value, value) for key, value in props.get("roles", {}).items()}}
+    plans = []
+    shapes_by_role: dict[str, set[str]] = defaultdict(set)
+    role_origins = {}
+    for step in steps:
+        try:
+            plan = _OPERATIONS[step["op"]](step, size)
+        except WorldForgeError as error:
+            return StagingResult(failure=StagingFailure(step["id"], None, "invalid_step", str(error)))
+        backing = None
+        if (plan.backing_surfaces and step.get("require_backing", True)
+                and step.get("auto_backing", step["op"] == "relief_recess")):
+            backing = _Cell(step.get("backing_role", "wall"), block=step.get("backing_block"))
+        for uvw, cell in chain(plan.cells.items(), ((None, backing),)):
+            if cell is not None and cell != _CUT and cell.block is None:
+                shapes_by_role[cell.role].add(cell.kind)
+                role_origins.setdefault(cell.role, (step["id"], uvw))
+        plans.append((step, plan, backing))
+
+    palette = {}
+    for role, kinds in shapes_by_role.items():
+        try:
+            palette.update(resolve_ornament_palette({role: kinds}, roles=materials, index=idx, constraints=rules))
+        except (ValueError, WorldForgeError) as error:
+            step_id, uvw = role_origins[role]
+            return StagingResult(failure=StagingFailure(step_id, uvw, "palette", str(error)))
+    resolved: dict[_Cell, BlockState] = {_CUT: BlockState.of("air")}
+
+    def state_for(cell: _Cell) -> BlockState:
+        if cell not in resolved:
+            if cell.block is None:
+                base = palette[cell.role, cell.kind]
+            else:
+                base = _variant(BlockState.parse(cell.block), cell.kind, idx)
+                if base is None:
+                    raise WorldForgeError(f"素材 {cell.block} に {cell.kind} の派生がありません")
+            properties = {**dict(base.properties), **dict(cell.properties)}
+            resolved[cell] = frame.transform_state(rules.copper_variant(BlockState.of(base.id, **properties), idx))
+        return resolved[cell]
+
+    staged = []
+    for step, plan, backing in plans:
+        step_id = step["id"]
+        uvw = None
+        try:
+            cells = {}
+            for uvw, cell in plan.cells.items():
+                cells[uvw] = state_for(cell)
+            require_backing = step.get("require_backing", True)
+            uvw = None
+            staged.append(StagingStep(step_id, cells, merge_mode=step.get("merge_mode", "error"),
+                                      required=step.get("required", True), lock_stairs=step.get("lock_stairs", False),
+                                      require_backing=require_backing, backing_surfaces=plan.backing_surfaces,
+                                      backing_block=state_for(backing) if backing is not None else None))
+        except (ValueError, WorldForgeError) as error:
+            return StagingResult(failure=StagingFailure(step_id, uvw, "invalid_step", str(error)))
+
+    return stage_decor(volume, frame, staged, clearances=clearances, constraints=constraints, index=idx,
+                       host_coords=host_coords, source_id=source_id, locked_positions=locked_positions)

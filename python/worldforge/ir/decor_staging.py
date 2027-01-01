@@ -383,6 +383,8 @@ class StagingStep:
     階段で明示した shape・facing・half は実近傍から再計算した状態と一致する必要がある。
     require_backing は切削・壁面の部分置換に局所 -w 側の不透過裏打ちを要求する。
     backing_cells を指定すると、そのセルの裏打ちも後続ステップの終了まで検証する。
+    backing_surfaces は、既存材の有無にかかわらず裏打ちが必要な表面セルを指定する。
+    backing_block は、採用された backing_surfaces の背後に不足する裏打ちを補う。
     required_host_thickness が 2 以上なら、切削・部分置換を始める位置から既存の壁厚も検査する。
     """
 
@@ -394,6 +396,8 @@ class StagingStep:
     require_backing: bool = True
     backing_cells: Collection[LocalUVW] = ()
     required_host_thickness: int = 1
+    backing_surfaces: Collection[LocalUVW] = ()
+    backing_block: BlockState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +416,7 @@ class StagingResult:
 
     changed: tuple[Vec3, ...] = ()
     failure: StagingFailure | None = None
+    locked_stair_positions: frozenset[Vec3] = frozenset()
 
 
 def _local_uvw(frame: LocalFrame, pos: Vec3) -> LocalUVW:
@@ -432,11 +437,13 @@ def stage_decor(
     index: BlockIndex | None = None,
     host_coords: Iterable[Vec3] | None = None,
     source_id: str = "decor.staging",
+    locked_positions: Iterable[Vec3] = (),
 ) -> StagingResult:
     """局所 BlockVolume に合成し、全検査に通った差分だけを施工先に反映する。
 
     clearances と host_coords はワールド座標。支持体の省略時は隣接する既存材を使う。
     既存セルの属性と、接続・木口のみを直す周辺セルの source_id を維持する。
+    locked_positions は先行する部品が固定した階段のワールド座標。
     施工中に呼び出し元から volume を変更しないこと。
     """
     def fail(step_id: str, pos: Vec3 | None, code: str, detail: str) -> StagingResult:
@@ -478,9 +485,11 @@ def stage_decor(
     boxes = _extract_clearance_boxes(clearances)
     inward = frame.w_axis * -1
     writers: dict[Vec3, str] = {}
+    existing_locks = set(locked_positions)
     locks: set[Vec3] = set()
     required_cells: list[tuple[str, Vec3, BlockState]] = []
     backings: list[tuple[str, Vec3, BlockState, bool]] = []
+    backing_fills: list[tuple[str, Vec3, BlockState, BlockState]] = []
 
     for step in steps:
         if step.merge_mode not in ("error", "replace", "carve", "preserve_existing"):
@@ -498,7 +507,7 @@ def stage_decor(
                 if first_skipped is None:
                     first_skipped = pos
                 continue
-            if not same and (pos in locks or (pos in writers and step.merge_mode == "error")):
+            if not same and (pos in existing_locks or pos in locks or (pos in writers and step.merge_mode == "error")):
                 return fail(step.step_id, pos, "step_conflict", "先行ステップの状態と競合しています")
             if bounds is not None and not bounds.contains(pos):
                 return fail(step.step_id, pos, "bounds", "装飾が施工範囲を超えています")
@@ -511,9 +520,12 @@ def stage_decor(
             if step.lock_stairs and state.id.endswith("_stairs"):
                 locks.add(pos)
             if step.require_backing:
+                if step.backing_block is not None and uvw in step.backing_surfaces:
+                    backing_fills.append((step.step_id, pos, state, step.backing_block))
                 if uvw in step.backing_cells:
                     backings.append((step.step_id, pos, state, True))
-                elif _is_air(state) or (_opaque(before, idx) and not _opaque(state, idx)):
+                elif (uvw in step.backing_surfaces or _is_air(state)
+                      or (_opaque(before, idx) and not _opaque(state, idx))):
                     if step.required_host_thickness > 1:
                         missing = _first_nonopaque(volume.get, pos, inward, step.required_host_thickness, idx)
                         if missing is not None:
@@ -527,6 +539,16 @@ def stage_decor(
 
     if not writers:
         return StagingResult()
+    for step_id, pos, surface, state in backing_fills:
+        backing = pos + inward
+        if stage.get(pos) != surface or backing in writers or _opaque(stage.get(backing), idx):
+            continue
+        if bounds is not None and not bounds.contains(backing):
+            return fail(step_id, backing, "bounds", "自動裏打ちが施工範囲を超えています")
+        if backing in existing_locks or _protected(volume, backing, boxes):
+            return fail(step_id, backing, "clearance", "自動裏打ちが保護領域に重なっています")
+        stage.set(backing, state)
+        writers[backing] = step_id
     for pos, step_id in writers.items():
         state = stage.get(pos)
         assert state is not None
@@ -589,6 +611,8 @@ def stage_decor(
     updates = {pos: state for pos, state in stage if ring.contains(pos) and volume.get(pos) != state}
     for pos, state in updates.items():
         step_id = affected[pos]
+        if pos in existing_locks:
+            return fail(step_id, pos, "step_conflict", "先行部品の固定階段を更新できません")
         if bounds is not None and not bounds.contains(pos):
             return fail(step_id, pos, "bounds", "隣接セルの更新が施工範囲を超えています")
         if _protected(volume, pos, boxes):
@@ -619,4 +643,4 @@ def stage_decor(
     for pos, state in updates.items():
         source = source_id if pos in writers else volume.source_id_at(pos)
         volume.set(pos, state, volume.attributes(pos), source_id=source)
-    return StagingResult(tuple(updates))
+    return StagingResult(tuple(updates), locked_stair_positions=frozenset(locks))
