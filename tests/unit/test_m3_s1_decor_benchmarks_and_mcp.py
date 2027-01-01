@@ -12,6 +12,7 @@ import pytest
 
 from worldforge.ir import compile_authoring_ir
 from worldforge.mcp import server
+from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.verify import check_decor_edit, compare_decor_variants, decor_benchmarks, evaluate_decor_benchmark
 
@@ -60,16 +61,18 @@ def test_public_decor_benchmark_and_local_edit(case, monkeypatch):
     assert not check_decor_edit(case, result, result)["passed"]
     if case.id != "flat_inlay_mosaic":
         assert metrics.shape_signature != edited_report.shape_signature
-    if case.baseline_ir != case.support_ir:
-        simple = compile_authoring_ir(case.baseline_ir).volume
-        assert _snapshot(simple) not in (_snapshot(baseline), original)
-        added = [state for pos, state in simple if baseline.get(pos) != state]
-        assert added and {state.id for state in added} == {"minecraft:smooth_sandstone"}
+    simple = compile_authoring_ir(case.baseline_ir).volume
+    assert _snapshot(simple) not in (_snapshot(baseline), original)
+    added = [state for pos, state in simple if baseline.get(pos) != state]
+    assert added and {state.id for state in added} == {"minecraft:smooth_sandstone"}
 
     if case.id == "curved_column_capital":
         columns = [sum(result.get(case.frame.to_world(u, v, 1)) is not None for u in range(11))
-                   for v in (0, 4, 7)]
-        assert 0 < columns[0] < columns[-1] and columns[0] <= columns[1] <= columns[-1]
+                   for v in range(9)]
+        assert columns[:4] == [3] * 4
+        assert columns == sorted(columns)
+        assert columns[-1] == case.diagram_spec[0].count("#") == 9
+        assert sum(edited_volume.get(case.frame.to_world(u, 8, 2)) is not None for u in range(11)) == 7
     if case.id == "multi_stair_sculpture":
         facings = {state.get("facing") for pos, state in result if state.id.endswith("_stairs")
                    and result.source_id_at(pos) == "wall_sample.main.panel"}
@@ -92,6 +95,56 @@ def test_regular_detailed_compact_edited_and_automatic_variants(case):
     assert automatic == _snapshot(volumes["detailed"]) == _snapshot(volumes["composed"])
     assert automatic == _snapshot(compile_authoring_ir(variants["auto_regular"]).volume)
     assert automatic != _snapshot(volumes["edited"])
+
+
+def test_auto_regular_dentil_spacing_edit_preserves_both_bands():
+    case = next(case for case in decor_benchmarks() if case.id == "dentil_cornice_band")
+    variants = compare_decor_variants(case)
+    automatic = compile_authoring_ir(variants["auto_regular"]).volume
+    edited_ir = deepcopy(variants["auto_regular"])
+    raised = next(step for step in _part(variants["detailed"])["props"]["steps"] if step["id"] == "tier-1-raised")
+    mask = [*raised["mask"][:-1], "#." * 6 + "#"]
+    _part(edited_ir)["props"]["step_edits"] = {"tier-1-raised": {"patch": {"mask": mask}}}
+    edited = compile_authoring_ir(edited_ir).volume
+    support = compile_authoring_ir(case.support_ir).volume
+    report = evaluate_decor_benchmark(case, support, edited, edited=True)
+    assert report.safety_passed and report.task_passed
+    assert check_decor_edit(case, automatic, edited) == {"passed": True, "changed_cells": 6, "outside_region": []}
+    assert _snapshot(edited) == _snapshot(compile_authoring_ir(variants["edited"]).volume)
+
+
+@pytest.mark.parametrize(("case_id", "violation"), [
+    ("holdout_recessed_lattice_medallion", "required_cell_empty"),
+    ("dentil_cornice_band", "required_cell_empty"),
+    ("multi_stair_sculpture", "required_stair_missing"),
+])
+def test_benchmark_rejects_disconnected_or_sparse_original_shapes(case_id, violation):
+    case = next(case for case in decor_benchmarks() if case.id == case_id)
+    edited = case_id == "dentil_cornice_band"
+    ir = deepcopy(case.edited_ir if edited else case.composed_ir)
+    steps = _part(ir)["props"]["steps"]
+    if case_id == "holdout_recessed_lattice_medallion":
+        lattice = next(step for step in steps if step["id"] == "lattice")
+        lattice.update(v0=2, mask=lattice["mask"][1:-1])
+    elif case_id == "multi_stair_sculpture":
+        frame, cut, stairs = steps
+        frame.update(mask=["..#########.."] * 3 + ["..###...###.."] * 4 + ["..#########.."] * 2)
+        cut.update(u0=5, width=3, height=2)
+        stairs["cells"] = [
+            {"du": u, "dv": v, "dw": 2, "kind": "stairs", "facing": facing}
+            for u, v, facing in ((6, 7, "south"), (6, 1, "north"), (3, 4, "east"), (9, 4, "west"))
+        ]
+        steps.append({"id": "crown", "op": "profile_sweep", "v0": 8, "u0": 4, "width": 5,
+                      "profile": [{"dw": 2, "role": "accent"}]})
+    volume = compile_authoring_ir(ir).volume
+    if edited:
+        for u in (3, 9):
+            volume.set(case.frame.to_world(u, 8, 1), BlockState.of("air"))
+    support = compile_authoring_ir(case.support_ir).volume
+    report = evaluate_decor_benchmark(case, support, volume, edited=edited)
+    assert report.safety_passed
+    assert report.task_passed is False
+    assert violation in report.task_violations
 
 
 @pytest.fixture
