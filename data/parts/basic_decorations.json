@@ -1,6 +1,18 @@
 {
   "catalogVersion": "worldforge.parts.v1",
   "parts": {
+    "decor.compose": {
+      "shortType": "compose",
+      "category": "basic_decoration",
+      "generator": "compose",
+      "propsSchema": "BasicDecorCompose",
+      "allowedHosts": ["north", "south", "east", "west", "floor", "ceiling"],
+      "minSize": [1, 1],
+      "defaultSize": [7, 5],
+      "role": "wall",
+      "stage": "openings_trims",
+      "structural": false
+    },
     "decor.ornament": {
       "shortType": "ornament",
       "category": "basic_decoration",

@@ -314,6 +314,10 @@
       "description": "基本装飾の原点はホスト局所座標 (u, v, w) で指定し、省略時は各軸 0。斜めの回転・放射配置では原点を格子へ丸め、装飾の軸は最寄りの90度方向に揃える。spiral_wrap は対象外殻の高さと輪郭を使う。",
       "allOf": [
         {
+          "if": { "properties": { "type": { "const": "decor.compose" } }, "required": ["type"] },
+          "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorCompose" } }, "required": ["props"] }
+        },
+        {
           "if": { "properties": { "type": { "const": "decor.relief_recess" } }, "required": ["type"] },
           "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorReliefRecess" } } }
         },
@@ -338,6 +342,260 @@
           "then": { "properties": { "props": { "$ref": "#/$defs/BasicDecorOrnament" } }, "required": ["props"] }
         }
       ]
+    },
+    "BasicDecorCompose": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DecorComposeStep"}},
+        "auto_regular": {"$ref": "#/$defs/DecorComposeRegular"},
+        "roles": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
+        "step_edits": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["patch"],
+                "properties": {
+                  "patch": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "propertyNames": {"not": {"enum": ["id", "op"]}}
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["replace_with"],
+                "properties": {"replace_with": {"$ref": "#/$defs/DecorComposeOperation"}}
+              }
+            ]
+          }
+        }
+      },
+      "description": "局所 +W は外側。steps または auto_regular を指定し、step_edits は工程 ID をキーに patch または replace_with を適用する。",
+      "oneOf": [{"required": ["steps"]}, {"required": ["auto_regular"]}]
+    },
+    "DecorComposeStep": {
+      "allOf": [{"$ref": "#/$defs/DecorComposeOperation"}, {"required": ["id"]}]
+    },
+    "DecorComposeStepCommon": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "op": {"type": "string", "minLength": 1},
+        "u0": {"type": "integer"},
+        "v0": {"type": "integer"},
+        "w0": {"type": "integer"},
+        "merge_mode": {"enum": ["error", "replace", "carve", "preserve_existing"], "default": "error"},
+        "required": {"type": "boolean", "default": true},
+        "lock_stairs": {"type": "boolean", "default": false},
+        "require_backing": {"type": "boolean", "default": true}
+      }
+    },
+    "DecorComposeOperation": {
+      "oneOf": [
+        {"$ref": "#/$defs/DecorComposeRelief"},
+        {"$ref": "#/$defs/DecorComposeSweep"},
+        {"$ref": "#/$defs/DecorComposePattern"},
+        {"$ref": "#/$defs/DecorComposeSculpt"}
+      ]
+    },
+    "DecorComposeRelief": {
+      "allOf": [
+        {"$ref": "#/$defs/DecorComposeStepCommon"},
+        {
+          "properties": {
+            "op": {"const": "relief_recess"},
+            "width": {"type": "integer", "minimum": 1},
+            "height": {"type": "integer", "minimum": 1},
+            "mode": {"enum": ["relief", "shadow_groove"]},
+            "role": {"type": "string", "minLength": 1},
+            "block": {"type": "string", "minLength": 1},
+            "backing_role": {"type": "string", "minLength": 1},
+            "backing_block": {"type": "string", "minLength": 1},
+            "auto_backing": {"type": "boolean"},
+            "layers": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["depth"],
+                "properties": {
+                  "depth": {"type": "integer", "not": {"const": 0}},
+                  "inset": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {"type": "integer", "minimum": 0},
+                    "maxItems": 2
+                  },
+                  "border": {"type": "integer", "minimum": 1},
+                  "role": {"type": "string", "minLength": 1},
+                  "block": {"type": "string", "minLength": 1}
+                }
+              }
+            }
+          },
+          "description": "各段の depth は壁面からの累積深さ。inset は左右・上下の縮み、border は外周だけを残す幅。",
+          "if": {"required": ["mode"], "properties": {"mode": {"const": "shadow_groove"}}},
+          "then": {"not": {"required": ["layers"]}},
+          "else": {"required": ["layers"]}
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DecorComposeSweep": {
+      "allOf": [
+        {"$ref": "#/$defs/DecorComposeStepCommon"},
+        {
+          "required": ["profile"],
+          "properties": {
+            "op": {"const": "profile_sweep"},
+            "width": {"type": "integer", "minimum": 1},
+            "height": {"type": "integer", "minimum": 1},
+            "path_kind": {"enum": ["line", "rect_frame", "closed_loop", "polyline"]},
+            "path": {
+              "type": "array",
+              "minItems": 2,
+              "items": {"type": "array", "minItems": 2, "items": {"type": "integer"}, "maxItems": 2}
+            },
+            "profile": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["dw"],
+                "properties": {
+                  "dv": {"type": "integer"},
+                  "dw": {"type": "integer"},
+                  "role": {"type": "string", "minLength": 1},
+                  "block": {"type": "string", "minLength": 1},
+                  "kind": {"enum": ["full", "stairs", "slab", "wall"]},
+                  "facing": {"enum": ["north", "south", "east", "west"]},
+                  "half": {"enum": ["bottom", "top"]}
+                }
+              }
+            },
+            "rhythm_mask": {"type": "string", "pattern": "^[#.]*#[#.]*$"},
+            "period": {"type": "integer", "minimum": 1},
+            "active_offsets": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "integer", "minimum": 0},
+              "uniqueItems": true
+            }
+          },
+          "description": "path は局所 UV の折れ点。断面 dv は進行方向から左へのオフセット、dw は壁面から外へのオフセット。",
+          "not": {
+            "required": ["rhythm_mask"],
+            "anyOf": [{"required": ["period"]}, {"required": ["active_offsets"]}]
+          },
+          "dependentRequired": {"active_offsets": ["period"]},
+          "if": {"required": ["path_kind"], "properties": {"path_kind": {"enum": ["closed_loop", "polyline"]}}},
+          "then": {
+            "required": ["path"],
+            "if": {"properties": {"path_kind": {"const": "closed_loop"}}},
+            "then": {"properties": {"path": {"minItems": 4}}}
+          },
+          "else": {"not": {"required": ["path"]}}
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DecorComposePattern": {
+      "allOf": [
+        {"$ref": "#/$defs/DecorComposeStepCommon"},
+        {
+          "required": ["mask"],
+          "properties": {
+            "op": {"const": "surface_pattern"},
+            "mask": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "symbols": {
+              "type": "object",
+              "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1, "not": {"const": "."}},
+              "additionalProperties": {"type": "string", "minLength": 1}
+            },
+            "symmetry": {"enum": ["none", "mirror_u", "mirror_v", "dihedral_d2", "dihedral_d4", "glide"]},
+            "mode": {"enum": ["flat_inlay", "bas_relief", "carved"]},
+            "depth": {"type": "integer", "minimum": 1},
+            "auto_backing": {"type": "boolean"},
+            "backing_role": {"type": "string", "minLength": 1},
+            "backing_block": {"type": "string", "minLength": 1}
+          },
+          "description": "mask の先頭行は V=0。ドットは無変更。# と + は既定のアクセント・副素材。 carved の深さは切削するセル数。auto_backing は不透過の裏打ちを補う。"
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DecorComposeSculpt": {
+      "allOf": [
+        {"$ref": "#/$defs/DecorComposeStepCommon"},
+        {
+          "required": ["cells"],
+          "properties": {
+            "op": {"const": "stair_sculpt"},
+            "cells": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["du", "dv", "dw", "kind"],
+                "properties": {
+                  "du": {"type": "integer"},
+                  "dv": {"type": "integer"},
+                  "dw": {"type": "integer"},
+                  "kind": {"enum": ["full", "stairs", "slab", "trapdoor", "wall"]},
+                  "role": {"type": "string", "minLength": 1},
+                  "block": {"type": "string", "minLength": 1},
+                  "facing": {"enum": ["north", "south", "east", "west"]},
+                  "half": {"enum": ["bottom", "top"]},
+                  "shape": {"enum": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]},
+                  "slab_type": {"enum": ["bottom", "top"]},
+                  "open": {"type": "boolean"}
+                },
+                "allOf": [
+                  {"if": {"required": ["shape"]}, "then": {"properties": {"kind": {"const": "stairs"}}}},
+                  {
+                    "if": {"required": ["slab_type"]},
+                    "then": {"properties": {"kind": {"const": "slab"}}}
+                  },
+                  {"if": {"required": ["open"]}, "then": {"properties": {"kind": {"const": "trapdoor"}}}}
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "DecorComposeRegular": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape"],
+      "properties": {
+        "shape": {"enum": ["rect_frame", "horizontal_band", "vertical_band", "panel_grid"]},
+        "tiers": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+        "max_protrusion": {"type": "integer", "minimum": 0},
+        "max_recess": {"type": "integer", "minimum": 0},
+        "symmetry": {"enum": ["none", "mirror_u", "mirror_v", "dihedral_d2", "dihedral_d4", "glide"]},
+        "role": {"type": "string", "minLength": 1},
+        "accent_role": {"type": "string", "minLength": 1},
+        "rhythm_mask": {"type": "string", "pattern": "^[#.]*#[#.]*$"},
+        "period": {"type": "integer", "minimum": 1},
+        "active_offsets": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}, "uniqueItems": true}
+      },
+      "not": {
+        "required": ["rhythm_mask"],
+        "anyOf": [{"required": ["period"]}, {"required": ["active_offsets"]}]
+      },
+      "dependentRequired": {"active_offsets": ["period"]}
     },
     "BasicDecorSpiralWrap": {
       "description": "確定済みの外殻を高さごとに装飾する。角度は東を0度、南を90度とし、pitchは1周あたりの高さ。",

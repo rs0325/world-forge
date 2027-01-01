@@ -2291,6 +2291,18 @@ def _expand_basic_decor(
     )
     generator = spec["generator"]
     args = dict(part.props)
+    if generator == "compose":
+        from worldforge.ir.decor_compose import DecorComposeError, place_decor_compose
+
+        result = place_decor_compose(
+            volume, local, args, size=part.size or tuple(spec["defaultSize"]), roles=part.roles,
+            locked_positions=locked_stairs_out or (), **placement,
+        )
+        if result.failure is not None:
+            raise DecorComposeError(part.source_id, result.failure)
+        if locked_stairs_out is not None:
+            locked_stairs_out.update(result.locked_stair_positions)
+        return
     if generator != "ornament":
         args.update(placement)
     if generator not in ("stair_sculpt", "ornament"):

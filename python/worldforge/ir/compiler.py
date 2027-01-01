@@ -71,6 +71,7 @@ from worldforge.ir.schema import (
     basic_shape_args,
     basic_shape_spec,
     load_parts_catalog,
+    update_part_props,
     validate_basic_decor_props,
     validate_basic_shape_coordinates,
 )
@@ -1187,7 +1188,10 @@ def _apply_part_patch(
     if "props" in patch_fields and patch_fields["props"] is not None:
         if (shape or decor) and not isinstance(patch_fields["props"], Mapping):
             raise WorldForgeError(f"{part.source_id} の props はオブジェクトが必要です")
-        new_props.update(patch_fields["props"])
+        if new_type == "decor.compose":
+            update_part_props(new_props, patch_fields["props"])
+        else:
+            new_props.update(patch_fields["props"])
 
     if shape or decor:
         validate_basic_shape_coordinates(patch_fields, part.source_id)
