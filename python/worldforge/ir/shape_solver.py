@@ -21,7 +21,6 @@ from worldforge.blockdata.geometry import (
 )
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.blockdata.store import load_full_visual_shapes
-from worldforge.bridge.diff import AIR, is_block_entity
 from worldforge.contracts.types import FACE_INDEX, OPPOSITE_FACE, BlockPhysicalShape
 from worldforge.ir.auto_state import AutoStateLinker, _auto_kind, _is_air
 from worldforge.ir.constraints import PlacementConstraints, _has_support
@@ -44,6 +43,7 @@ from worldforge.verify.pinhole import (
     detect_envelope_pinholes,
 )
 
+AIR = BlockState.of("air")
 _EMPTY = np.zeros(64, dtype=np.uint64)
 _FULL = np.full(64, np.iinfo(np.uint64).max, dtype=np.uint64)
 _AIR_KEY = _EMPTY.tobytes()
@@ -187,6 +187,8 @@ class _AirConnectivity:
 
 
 def _is_protected_block(state: BlockState | None) -> bool:
+    from worldforge.bridge.diff import is_block_entity
+
     # Java 版 26.2 以降のベッドも、既存の家具として配置を保護する。
     return state is not None and (state.id.endswith("_bed") or is_block_entity(state))
 
@@ -808,11 +810,15 @@ class VoxelShapeSolver:
         self.quality_profile = quality_profile
         self.rules = rules
 
-    def _palette(self, block: BlockState | str, palette: Sequence[BlockState | str]) -> tuple[BlockState, ...]:
+    def _palette(
+        self, block: BlockState | str, palette: Sequence[BlockState | str], *,
+        excluded_shapes: Collection[str] = (), family_connectors: Collection[str] = (),
+    ) -> tuple[BlockState, ...]:
         base = BlockState.parse(block) if isinstance(block, str) else block
         record = self.index.get(base.id)
         family = () if record is None else tuple(
-            variant for shape, variant in record.family_variants.items() if shape in _FAMILY_SHAPES
+            variant for shape, variant in record.family_variants.items()
+            if shape in _FAMILY_SHAPES or shape in family_connectors
         )
         supplied = (base, *(BlockState.parse(entry) if isinstance(entry, str) else entry for entry in palette))
         slab_types: dict[str, set[str | None]] = {}
@@ -836,6 +842,8 @@ class VoxelShapeSolver:
                 continue
             rec = self.index.get(variant.id)
             assert rec is not None
+            if rec.shape in excluded_shapes:
+                continue
             varying = _STATE_AXES.get(rec.shape, ())
             axes = tuple(key for key in varying if key in rec.properties)
             values = [
@@ -887,7 +895,7 @@ class VoxelShapeSolver:
         *,
         source_id: str,
         palette: Sequence[BlockState | str] = (),
-        editable_source_ids: Collection[str] = (),
+        editable_source_ids: Collection[str | None] = (),
         clearances: Sequence[ClearanceReservation] = (),
         block_entity_positions: Collection[Vec3] = (),
         locked_positions: Collection[Vec3] = (),
@@ -900,6 +908,9 @@ class VoxelShapeSolver:
         require_placement: bool = False,
         quality_profile: QualityProfile | None = None,
         rules: SolverRules | None = None,
+        excluded_shapes: Collection[str] = (),
+        family_connectors: Collection[str] = (),
+        write_cell: Callable[[Vec3, BlockState, CellAttributes], None] | None = None,
     ) -> ShapeSolveResult:
         """範囲内の候補を選定し、空気と指定の出典に属するセルだけを更新する。
 
@@ -915,6 +926,8 @@ class VoxelShapeSolver:
         require_placement は制約で全候補が脱落した場合に、書き込み前にエラーを返す。
         quality_profile を指定すると、この呼び出しの IoU 許容幅と品質項の重みを上書きする。
         rules を指定すると、この呼び出しの自動建築ルールを上書きする。
+        excluded_shapes は新規候補から除く形状、family_connectors はファミリーから追加する接続形状。
+        write_cell は合成時に確定セルの書き込みを引き受ける。省略時は volume へ直接書き込む。
         """
         weights = _WEIGHTS[self.quality_profile if quality_profile is None else quality_profile]
         active_rules = self.rules if rules is None else rules
@@ -972,7 +985,13 @@ class VoxelShapeSolver:
             raise WorldForgeError(f"{source_id} の閉鎖殻には保護する内部空洞の代表点が必要です")
         for pos in seeds & targets.keys():
             targets[pos] = _Target(_EMPTY)
-        pool = self._palette(block, palette)
+
+        def palette_for(base: BlockState | str, extra: Sequence[BlockState | str] = ()) -> tuple[BlockState, ...]:
+            if family_connectors or excluded_shapes:
+                return self._palette(base, extra, excluded_shapes=excluded_shapes, family_connectors=family_connectors)
+            return self._palette(base, extra)
+
+        pool = palette_for(block, palette)
 
         @cache
         def cell_role(pos: Vec3) -> str | None:
@@ -988,11 +1007,11 @@ class VoxelShapeSolver:
 
         @cache
         def material_pool(selected: str) -> tuple[BlockState, ...]:
-            return self._palette(role_blocks[selected], ()) if role_blocks and selected in role_blocks else pool
+            return palette_for(role_blocks[selected]) if role_blocks and selected in role_blocks else pool
 
         @cache
         def original_pool(state: BlockState) -> tuple[BlockState, ...]:
-            return self._palette(state, ())
+            return palette_for(state)
 
         def pool_at(pos: Vec3) -> tuple[BlockState, ...]:
             if carve_only:
@@ -2801,6 +2820,9 @@ class VoxelShapeSolver:
                     if role is not None else _ATTRIBUTES
                 )
                 owner = source_id
+            if write_cell is not None:
+                write_cell(pos, state, attrs)
+                continue
             if state == old and attrs == volume.attributes(pos) and owner == volume.source_id_at(pos):
                 continue
             volume.set(pos, state, attrs, source_id=owner)

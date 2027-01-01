@@ -2003,6 +2003,22 @@ class DeformField(GeometryField):
         return self.child.eval_interior_cavity(self._inverse(points))
 
 
+def geometry_material_roles(node: Mapping[str, Any], default: str) -> tuple[str, ...]:
+    """幾何木から材質を供給するロールを列挙する。差集合の切削側は対象外。"""
+    pending = [(node, default)]
+    roles: dict[str, None] = {}
+    while pending:
+        child, inherited = pending.pop()
+        role = child.get("role", inherited)
+        children = (child["child"],) if "child" in child else child.get("children", ())
+        if children:
+            material_children = children[:1] if child["type"] == "difference" else children
+            pending.extend((item, role) for item in reversed(material_children))
+        else:
+            roles[role] = None
+    return tuple(roles)
+
+
 def build_geometry_field(node: Mapping[str, Any]) -> GeometryField:
     """スキーマ検証済みの幾何木を部品の相対座標で連続場へ変換する。"""
     args = dict(node)

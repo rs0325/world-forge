@@ -13,6 +13,7 @@ from worldforge.blockdata.index import BlockIndex, default_block_index, is_funct
 from worldforge.contracts.types import OPPOSITE_FACE, BlockVisualShape
 from worldforge.ir.auto_state import DEFAULT_HALO_MARGIN, AutoStateLinker, expand_region_with_halo
 from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.geometry_field import GeometryField
 from worldforge.ir.micro_ops import _extract_clearance_boxes, _in_clearances
 from worldforge.ir.orientation import OrientationContext, evaluate_axis_orientation, find_six_sided_sibling
 from worldforge.ir.palette_resolver import (
@@ -28,9 +29,10 @@ from worldforge.ir.primitives import _vec_to_direction
 from worldforge.ir.schema import ClearanceReservation, LocalFrame
 from worldforge.ir.shaders import derive_shape_variant_id
 from worldforge.model.block import BlockState
+from worldforge.model.errors import WorldForgeError
 from worldforge.model.transform import DIRECTIONS
 from worldforge.model.vec import AABB, Vec3
-from worldforge.storage.volume import BlockVolume, RegionVolume, Volume
+from worldforge.storage.volume import BlockVolume, CellAttributes, RegionVolume, Volume
 
 
 _STRICT = PlacementConstraints(
@@ -374,6 +376,20 @@ type LocalUVW = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
+class StagingGeometry:
+    """ワールド座標へ写した連続場と、この工程で使うソルバーの設定。"""
+
+    field: GeometryField
+    block: BlockState
+    role: str
+    role_blocks: Mapping[str, BlockState]
+    carve_only: bool
+    preserve_host: bool
+    excluded_shapes: frozenset[str]
+    family_connectors: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
 class StagingStep:
     """局所座標ごとの配置。BlockState はワールド方向で指定する。
 
@@ -386,6 +402,7 @@ class StagingStep:
     backing_surfaces は、既存材の有無にかかわらず裏打ちが必要な表面セルを指定する。
     backing_block は、採用された backing_surfaces の背後に不足する裏打ちを補う。
     required_host_thickness が 2 以上なら、切削・部分置換を始める位置から既存の壁厚も検査する。
+    geometry は共通の仮配置を読み、採用されたセルを同じ合成規則で書き込む。
     """
 
     step_id: str
@@ -398,6 +415,7 @@ class StagingStep:
     required_host_thickness: int = 1
     backing_surfaces: Collection[LocalUVW] = ()
     backing_block: BlockState | None = None
+    geometry: StagingGeometry | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +435,11 @@ class StagingResult:
     changed: tuple[Vec3, ...] = ()
     failure: StagingFailure | None = None
     locked_stair_positions: frozenset[Vec3] = frozenset()
+
+
+class _RejectedCell(Exception):
+    def __init__(self, result: StagingResult) -> None:
+        self.result = result
 
 
 def _local_uvw(frame: LocalFrame, pos: Vec3) -> LocalUVW:
@@ -456,7 +479,14 @@ def stage_decor(
     if not isinstance(source_id, str) or not source_id or ring_margin < 1:
         return fail(steps[0].step_id, None, "invalid_staging", "source_id と ring_margin の指定が無効です")
 
-    core = AABB.from_points(frame.to_world(*uvw) for step in steps for uvw in step.cells)
+    def core_points() -> Iterable[Vec3]:
+        for step in steps:
+            yield from (frame.to_world(*uvw) for uvw in step.cells)
+            if step.geometry is not None and (extent := step.geometry.field.bounds) is not None:
+                yield extent.min
+                yield extent.max
+
+    core = AABB.from_points(core_points())
     if core is None:
         required = next((step for step in steps if step.required), None)
         if required is not None:
@@ -487,6 +517,8 @@ def stage_decor(
     writers: dict[Vec3, str] = {}
     existing_locks = set(locked_positions)
     locks: set[Vec3] = set()
+    adjustable_stairs: set[Vec3] = set()
+    geometry_attrs: dict[Vec3, CellAttributes] = {}
     required_cells: list[tuple[str, Vec3, BlockState]] = []
     backings: list[tuple[str, Vec3, BlockState, bool]] = []
     backing_fills: list[tuple[str, Vec3, BlockState, BlockState]] = []
@@ -496,44 +528,82 @@ def stage_decor(
             return fail(step.step_id, None, "invalid_merge_mode", "未定義の合成方法です")
         first_skipped = None
         accepted = False
-        for uvw, state in step.cells.items():
-            pos = frame.to_world(*uvw)
+        geometry = step.geometry
+
+        def place_cell(pos: Vec3, state: BlockState, attrs: CellAttributes | None = None) -> None:
+            nonlocal first_skipped, accepted
+            uvw = _local_uvw(frame, pos)
             before = stage.get(pos)
             if step.merge_mode == "carve" and not _is_air(state):
-                return fail(step.step_id, pos, "invalid_carve", "切削ステップには空気を指定してください")
+                raise _RejectedCell(fail(step.step_id, pos, "invalid_carve", "切削ステップには空気を指定してください"))
             same = before == state
             if (step.merge_mode == "preserve_existing" and not same
                     and (pos in writers or not _is_air(before) or _protected(volume, pos, boxes))):
                 if first_skipped is None:
                     first_skipped = pos
-                continue
+                return
             if not same and (pos in existing_locks or pos in locks or (pos in writers and step.merge_mode == "error")):
-                return fail(step.step_id, pos, "step_conflict", "先行ステップの状態と競合しています")
+                raise _RejectedCell(fail(step.step_id, pos, "step_conflict", "先行ステップの状態と競合しています"))
             if bounds is not None and not bounds.contains(pos):
-                return fail(step.step_id, pos, "bounds", "装飾が施工範囲を超えています")
+                raise _RejectedCell(fail(step.step_id, pos, "bounds", "装飾が施工範囲を超えています"))
             if not same and _protected(volume, pos, boxes):
-                return fail(step.step_id, pos, "clearance", "装飾が保護領域に重なっています")
+                raise _RejectedCell(fail(step.step_id, pos, "clearance", "装飾が保護領域に重なっています"))
 
             accepted = True
             if step.required:
                 required_cells.append((step.step_id, pos, state))
             if step.lock_stairs and state.id.endswith("_stairs"):
                 locks.add(pos)
+            if (geometry is not None and state.id.endswith("_stairs")
+                    and pos not in locks and (not same or pos not in writers)):
+                adjustable_stairs.add(pos)
+            elif not same or geometry is None or pos in locks:
+                adjustable_stairs.discard(pos)
             if step.require_backing:
                 if step.backing_block is not None and uvw in step.backing_surfaces:
                     backing_fills.append((step.step_id, pos, state, step.backing_block))
                 if uvw in step.backing_cells:
                     backings.append((step.step_id, pos, state, True))
                 elif (uvw in step.backing_surfaces or _is_air(state)
+                      or (geometry is not None and geometry.carve_only and not same)
                       or (_opaque(before, idx) and not _opaque(state, idx))):
                     if step.required_host_thickness > 1:
                         missing = _first_nonopaque(volume.get, pos, inward, step.required_host_thickness, idx)
                         if missing is not None:
-                            return fail(step.step_id, missing, "host_thickness", "彫り込みに必要な壁厚がありません")
+                            raise _RejectedCell(fail(step.step_id, missing, "host_thickness", "彫り込みに必要な壁厚がありません"))
                     backings.append((step.step_id, pos, state, False))
+            keep_existing = step.merge_mode == "preserve_existing" and not _is_air(before)
+            if (attrs is not None and geometry is not None and not geometry.carve_only
+                    and not keep_existing and pos not in existing_locks
+                    and not _protected(volume, pos, boxes)):
+                original_attrs = volume.attributes(pos)
+                geometry_attrs[pos] = replace(original_attrs, role=attrs.role, element=attrs.element,
+                                              face=attrs.face, axis_auto=attrs.axis_auto)
+            elif geometry is None and not same:
+                geometry_attrs.pop(pos, None)
             if not same or pos not in writers:
                 stage.set(pos, state)
                 writers[pos] = step.step_id
+
+        try:
+            if geometry is None:
+                for uvw, state in step.cells.items():
+                    place_cell(frame.to_world(*uvw), state)
+            else:
+                from worldforge.ir.shape_solver import VoxelShapeSolver
+
+                VoxelShapeSolver(idx, constraints=rules).solve(
+                    geometry.field, stage, geometry.block, source_id=source_id,
+                    editable_source_ids=(None,), role=geometry.role, role_blocks=geometry.role_blocks,
+                    face=_vec_to_direction(frame.w_axis), carve_only=geometry.carve_only,
+                    preserve_host=geometry.preserve_host, require_placement=step.required,
+                    excluded_shapes=geometry.excluded_shapes, family_connectors=geometry.family_connectors,
+                    write_cell=place_cell,
+                )
+        except _RejectedCell as error:
+            return error.result
+        except WorldForgeError as error:
+            return fail(step.step_id, None, "geometry", str(error))
         if step.required and not accepted:
             return fail(step.step_id, first_skipped, "required_step_lost", "必須ステップの有効セルがありません")
 
@@ -581,8 +651,8 @@ def stage_decor(
             continue
         resolved = stage.get(pos)
         assert resolved is not None
-        if any(state.get(key) is not None and state.get(key) != resolved.get(key)
-               for key in ("shape", "facing", "half")):
+        keys = ("facing", "half") if pos in adjustable_stairs else ("shape", "facing", "half")
+        if any(state.get(key) is not None and state.get(key) != resolved.get(key) for key in keys):
             return fail(writers[pos], pos, "stair_connection_mismatch", "要求した階段形状が実際の近傍で成立しません")
 
     direct_neighbors = {pos + delta: step_id for pos, step_id in writers.items() for delta in DIRECTIONS.values()}
@@ -598,7 +668,8 @@ def stage_decor(
         try:
             if pos in writers and not _is_air(state := stage.get(pos)):
                 assert state is not None
-                final = _orient_wood(state, volume.attributes(pos).role or "trim", _neighbors(stage, pos), frame, idx)
+                attrs = geometry_attrs.get(pos) or volume.attributes(pos)
+                final = _orient_wood(state, attrs.role or "trim", _neighbors(stage, pos), frame, idx)
                 if final != state:
                     stage.set(pos, final)
             elif (bark := _newly_exposed_bark(volume, stage.get, pos, idx)) is not None:
@@ -608,7 +679,9 @@ def stage_decor(
         except ValueError as error:
             return fail(step_id, pos, "wood_end", str(error))
 
-    updates = {pos: state for pos, state in stage if ring.contains(pos) and volume.get(pos) != state}
+    updates = {pos: state for pos, state in stage if ring.contains(pos) and (
+        volume.get(pos) != state or (pos in geometry_attrs and geometry_attrs[pos] != volume.attributes(pos))
+    )}
     for pos, state in updates.items():
         step_id = affected[pos]
         if pos in existing_locks:
@@ -642,5 +715,5 @@ def stage_decor(
 
     for pos, state in updates.items():
         source = source_id if pos in writers else volume.source_id_at(pos)
-        volume.set(pos, state, volume.attributes(pos), source_id=source)
+        volume.set(pos, state, geometry_attrs.get(pos) or volume.attributes(pos), source_id=source)
     return StagingResult(tuple(updates), locked_stair_positions=frozenset(locks))
