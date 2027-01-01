@@ -68,7 +68,8 @@ class DecorExpectation:
 
     深度段数は変更された画素が持つ正面深度差の種類数。重心偏りは局所 u 方向の幅に対する比率。
     continuous_lines は変化を要求する局所 (u, v) セルの連続列。
-    blank_cells と edit_region は局所座標で指定する。
+    blank_cells と required_occupied_cells は局所座標で指定する。
+    required_stair_cells は階段を要求する局所座標。min_subvoxel_cells は配置した階段とハーフの最小数。
     """
 
     coverage_range: tuple[float, float] | None = None
@@ -84,6 +85,9 @@ class DecorExpectation:
     continuous_lines: tuple[tuple[tuple[int, int], ...], ...] = ()
     blank_cells: tuple[Vec3, ...] = ()
     edit_region: AABB | None = None
+    required_occupied_cells: tuple[Vec3, ...] = ()
+    required_stair_cells: tuple[Vec3, ...] = ()
+    min_subvoxel_cells: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -605,10 +609,19 @@ def evaluate_standalone_ornament(
             or any(abs(u - x) + abs(v - y) != 1 for (u, v), (x, y) in zip(line, line[1:]))
             for line in expectation.continuous_lines
         )
-        occupied_blank = any(
-            not is_air_state(decorated_volume.get(frame.to_world(*pos) if frame is not None else pos))
-            for pos in expectation.blank_cells
+        def state_at(pos: Vec3):
+            return decorated_volume.get(frame.to_world(*pos) if frame is not None else pos)
+
+        occupied_blank = any(not is_air_state(state_at(pos)) for pos in expectation.blank_cells)
+        missing_occupied = any(is_air_state(state_at(pos)) for pos in expectation.required_occupied_cells)
+        missing_stairs = any(
+            (state := state_at(pos)) is None or not state.id.endswith("_stairs")
+            for pos in expectation.required_stair_cells
         )
+        subvoxel_cells = sum(
+            state.id.endswith("_stairs") or (state.id.endswith("_slab") and state.get("type") != "double")
+            for state in placed.values()
+        ) if expectation.min_subvoxel_cells is not None else 0
         mode = expectation.symmetry
         task = tuple(code for code, invalid in (
             ("coverage_out_of_range", outside(coverage, expectation.coverage_range)),
@@ -626,6 +639,9 @@ def evaluate_standalone_ornament(
             ("insufficient_inlay_contrast", below(contrast or 0.0, expectation.min_inlay_contrast)),
             ("discontinuous_line", missing_line),
             ("blank_occupied", occupied_blank),
+            ("required_cell_empty", missing_occupied),
+            ("required_stair_missing", missing_stairs),
+            ("insufficient_subvoxel_cells", below(subvoxel_cells, expectation.min_subvoxel_cells)),
             ("outside_edit_changed", outside_edit),
         ) if invalid)
         quality = task

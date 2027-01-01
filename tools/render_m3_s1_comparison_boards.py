@@ -30,6 +30,10 @@ _TOP = 158
 _INK = "#1d2530"
 _PAPER = "#f3f1ec"
 _SHOT_LABELS = {"front": "正面", "oblique": "斜め45度", "section": "断面"}
+_NATURAL_LIGHT_CASES = {
+    "multi_stair_sculpture", "holdout_recessed_lattice_medallion", "curved_column_capital",
+    "dentil_cornice_band", "curved_arch_frame",
+}
 
 
 def _japanese_font(size: int, preferred: Path | None = None) -> ImageFont.FreeTypeFont:
@@ -47,7 +51,7 @@ def _japanese_font(size: int, preferred: Path | None = None) -> ImageFont.FreeTy
 
 def draw_diagram(rows: tuple[str, ...], size: tuple[int, int] = (_WIDTH, _HEIGHT)) -> Image.Image:
     """上から並んだ正面図のセルを、段・模様・くぼみの色に変換する。"""
-    colors = {".": "#ece8dd", "#": "#c89d5e", "+": "#384b63", "o": "#a5afba",
+    colors = {".": "#ece8dd", "#": "#e8c591", "+": "#384b63", "o": "#a5afba",
               "1": "#edd3a7", "2": "#cc9c59", "3": "#9b693f"}
     canvas = Image.new("RGB", size, "#e0dbce")
     draw = ImageDraw.Draw(canvas)
@@ -75,30 +79,35 @@ def _paragraph(draw, content, xy, width, font):
     draw.text((x, y), line, font=font, fill=_INK)
 
 
-def _capture(case, volume, views, assets, output):
+def _capture(case, volume, views, assets, output, *, fill_light=True):
     width, height = case.size
     frame = case.frame
     bounds = frame.to_world_aabb((-1, width), (-1, height), (-1, 3))
+    # 格子の縦桟の隣で切り、彫り込んだ壁面と横桟の奥行きを見せる。
+    section_end = width - (3 if case.id == "holdout_recessed_lattice_medallion" else 1)
     plans = plan_decor_shots(
         bounds, u_axis=frame.u_axis, w_axis=frame.w_axis, section="section" in views,
-        section_bounds=frame.to_world_aabb((0, width - 1), (0, height - 1), (-1, 3)),
+        section_bounds=frame.to_world_aabb((0, section_end), (0, height - 1), (-1, 3)),
     )
     shots = [
         replace(shot_from_contract(plan, bounds=plan.clip_box or bounds), camera=(plan.camera.position, plan.camera.target))
         for plan in plans if plan.shot_id.removeprefix("decor_") in views
     ]
     # 比較画像だけにバニラの不可視光源を置き、測定対象の施工結果はそのまま使う。
-    lit = BlockVolume()
-    for pos, state in volume:
-        lit.set(pos, state, source_id=volume.source_id_at(pos))
-    fill = BlockState.of("light", level="15", waterlogged="false")
-    for u in range(1, width, 3):
-        for v in range(1, height, 3):
-            for w in (1, 2, 3):
-                pos = frame.to_world(u, v, w)
-                state = lit.get(pos)
-                if state is None or state.id == "minecraft:air":
-                    lit.set(pos, fill)
+    lit = volume
+    fill = None
+    if fill_light:
+        lit = BlockVolume()
+        for pos, state in volume:
+            lit.set(pos, state, source_id=volume.source_id_at(pos))
+        fill = BlockState.of("light", level="15", waterlogged="false")
+        for u in range(1, width, 3):
+            for v in range(1, height, 3):
+                for w in (1, 2, 3):
+                    pos = frame.to_world(u, v, w)
+                    state = lit.get(pos)
+                    if state is None or state.id == "minecraft:air":
+                        lit.set(pos, fill)
     front_shots = [shot for shot in shots if shot.clip_box is None]
     if front_shots:
         render_shots(export_scene(lit), front_shots, output, assets=assets, synthetic=False,
@@ -129,22 +138,51 @@ def _paste_views(board, views, x, y, font):
         y += _HEIGHT + 18
 
 
+def _natural_light_comparison(cases, assets, output, fonts, board_width):
+    title_font, label_font, body_font = fonts
+    filename = "natural_light_shadow_check.png"
+    views = ("front", "oblique")
+    row_height = _HEIGHT + 70
+    with Image.new("RGB", (board_width, _TOP + row_height * len(cases) + _GAP), _PAPER) as board:
+        draw = ImageDraw.Draw(board)
+        draw.text((_GAP, _GAP), f"Minecraft {MINECRAFT_VERSION} バニラ素材 · 自然光", font=body_font, fill=_INK)
+        draw.text((_GAP, 59), "自然光で見る装飾の陰影", font=title_font, fill=_INK)
+        labels = ("完成 · 正面", "完成 · 斜め45度", "一部を編集 · 正面", "一部を編集 · 斜め45度")
+        for col, label in enumerate(labels):
+            draw.text((_GAP + col * (_WIDTH + _GAP), 113), label, font=label_font, fill=_INK)
+        for row, case in enumerate(cases):
+            y = _TOP + row * row_height
+            draw.text((_GAP, y), case.title_ja, font=label_font, fill=_INK)
+            with TemporaryDirectory(prefix="wf-decor-natural-") as temporary:
+                for variant, ir in enumerate((case.composed_ir, case.edited_ir)):
+                    volume = compile_authoring_ir(ir).volume
+                    photos = _capture(case, volume, views, assets, Path(temporary) / str(variant),
+                                      fill_light=False)
+                    for col, path in enumerate(photos.values(), start=variant * len(views)):
+                        with Image.open(path) as image:
+                            board.paste(image, (_GAP + col * (_WIDTH + _GAP), y + 42))
+        board.save(output / filename)
+    return {"board": filename, "lighting": "vanilla_natural", "views": list(views),
+            "cases": [case.id for case in cases]}
+
+
 def render_boards(assets: Path, output: Path, *, font_path: Path | None = None, case_ids=()) -> dict:
-    """指定課題の4点セット、規則的自動構成の比較、測定結果を出力する。"""
+    """指定課題の比較、自然光での陰影、測定結果を出力する。"""
     if not (assets / "assets" / "minecraft").is_dir():
         raise ValueError("assets/minecraft を含む展開先を --assets に指定してください。")
-    title_font, label_font, body_font = (_japanese_font(size, font_path) for size in (44, 28, 24))
+    fonts = tuple(_japanese_font(size, font_path) for size in (44, 28, 24))
+    title_font, label_font, body_font = fonts
     cases = decor_benchmarks()
     if unknown := set(case_ids) - {case.id for case in cases}:
         raise ValueError(f"未知の課題です {', '.join(sorted(unknown))}")
+    if case_ids:
+        cases = tuple(case for case in cases if case.id in case_ids)
     output.mkdir(parents=True, exist_ok=True)
     summary = {**_RENDER_CONTEXT, "cases": {}, "regular_comparisons": {}}
     board_width = 4 * _WIDTH + 5 * _GAP
     for case in cases:
-        if case_ids and case.id not in case_ids:
-            continue
         support = compile_authoring_ir(case.support_ir).volume
-        baseline = support if case.baseline_ir == case.support_ir else compile_authoring_ir(case.baseline_ir).volume
+        baseline = compile_authoring_ir(case.baseline_ir).volume
         complete = compile_authoring_ir(case.composed_ir).volume
         edited = compile_authoring_ir(case.edited_ir).volume
         metrics = summarize_decor_metrics(evaluate_decor_benchmark(case, support, complete))
@@ -166,9 +204,12 @@ def render_boards(assets: Path, output: Path, *, font_path: Path | None = None, 
                 _paragraph(draw, case.intent_summary_ja, (xs[0], _TOP), _WIDTH, body_font)
                 with draw_diagram(case.diagram_spec) as diagram:
                     board.paste(diagram, (xs[0], _TOP + 84))
+                draw.multiline_text((xs[0], _TOP + 84 + _HEIGHT + 12),
+                                    "薄茶は1段・濃茶は2〜3段\n紺は濃色・灰はくぼみ",
+                                    font=body_font, fill=_INK)
                 for x, views in zip(xs[1:], (baseline_views, final_views, edit_views), strict=True):
                     _paste_views(board, views, x, _TOP, body_font)
-                _paragraph(draw, case.edit_summary_ja, (xs[3], board_height - 62), _WIDTH, body_font)
+                _paragraph(draw, case.edit_summary_ja, (xs[3], board_height - 76), _WIDTH, body_font)
                 board.save(output / f"{case.id}.png")
             summary["cases"][case.id] = {"board": f"{case.id}.png", "title_ja": case.title_ja,
                                          "intent_summary_ja": case.intent_summary_ja,
@@ -178,7 +219,7 @@ def render_boards(assets: Path, output: Path, *, font_path: Path | None = None, 
             if case.auto_regular_ir is not None:
                 regular_name = f"{case.id}_auto_regular.png"
                 regular = {}
-                labels = {"detailed": "詳細な明示工程", "composed": "短い明示工程",
+                labels = {"detailed": "自動構成を展開した工程", "composed": "独立した明示工程",
                           "edited": "一部を編集", "auto_regular": "規則による自動構成"}
                 with Image.new("RGB", (board_width, board_height), _PAPER) as board:
                     draw = ImageDraw.Draw(board)
@@ -199,9 +240,12 @@ def render_boards(assets: Path, output: Path, *, font_path: Path | None = None, 
                         draw.text((x, 113), labels[key], font=label_font, fill=_INK)
                         _paste_views(board, views, x, _TOP, body_font)
                         if key == "edited":
-                            _paragraph(draw, case.edit_summary_ja, (x, board_height - 62), _WIDTH, body_font)
+                            _paragraph(draw, case.edit_summary_ja, (x, board_height - 76), _WIDTH, body_font)
                     board.save(output / regular_name)
                 summary["regular_comparisons"][case.id] = {"board": regular_name, "variants": regular}
+    natural_cases = tuple(case for case in cases if case.id in _NATURAL_LIGHT_CASES)
+    if natural_cases:
+        summary["natural_light_comparison"] = _natural_light_comparison(natural_cases, assets, output, fonts, board_width)
     (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return summary
 

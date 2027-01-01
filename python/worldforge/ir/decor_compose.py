@@ -258,7 +258,8 @@ def build_regular_decor_steps(
     """形状・寸法・深さ上限から、編集可能な安定 ID を持つ工程を生成する。
 
     段の幅が足りない場合は収まる段だけを使う。周期は突出する部分に適用し、
-    休符の位置にも平面の下地を残す。size は外周を含む (幅, 高さ)。
+    休符の位置にも平面の下地を残す。周期付き横帯では外側の最前面だけに周期を適用する。
+    size は外周を含む (幅, 高さ)。
     """
     validate_basic_decor_props("decor.compose", {"auto_regular": dict(spec)}, "auto_regular")
     width, height = size
@@ -283,6 +284,7 @@ def build_regular_decor_steps(
     protrusion = spec.get("max_protrusion", 1)
     role = spec.get("role", "trim")
     accent = spec.get("accent_role", "accent")
+    rhythmic_band = shape == "horizontal_band" and period > 1 and protrusion > 0
     groups: dict[tuple[int, bool], set[tuple[int, int]]] = defaultdict(set)
     for v in range(height):
         for u in range(width):
@@ -293,7 +295,12 @@ def build_regular_decor_steps(
                     groups[tiers, False].add((u, v))
                 continue
             rhythmic = any((y if shape == "vertical_band" else x) % period in active for x, y in orbit)
-            groups[tier, rhythmic and bool(protrusion)].add((u, v))
+            if rhythmic_band:
+                groups[tier, False].add((u, v))
+                if tier == 0 and rhythmic:
+                    groups[tier, True].add((u, v))
+            else:
+                groups[tier, rhythmic and bool(protrusion)].add((u, v))
 
     usable_tiers = 1 + max((tier for tier, _ in groups if tier < tiers), default=0)
     steps = []
@@ -305,8 +312,15 @@ def build_regular_decor_steps(
             continue
         step = dict(id=f"tier-{tier + 1}-{'raised' if raised else 'inlay'}", op="surface_pattern", mask=mask,
                     symbols={"#": accent if not raised or tier % 2 == 0 else role})
-        if raised:
-            depth = (protrusion * (usable_tiers - tier) + usable_tiers - 1) // usable_tiers
+        depth = (protrusion * (usable_tiers - tier) + usable_tiers - 1) // usable_tiers
+        if rhythmic_band:
+            if raised:
+                step.update(mode="bas_relief", w0=depth - 1)
+            elif tier > 0 or depth > 1:
+                step.update(id=f"tier-{tier + 1}-base", mode="bas_relief",
+                            depth=depth if tier > 0 else depth - 1,
+                            symbols={"#": role if tier % 2 else accent})
+        elif raised:
             step.update(mode="bas_relief", depth=depth)
         steps.append(step)
     return steps
