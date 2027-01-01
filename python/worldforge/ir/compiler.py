@@ -804,6 +804,7 @@ def compile_authoring_ir(
     constraints_path: Path | str | None = None,
     project_root: Path | str | None = None,
     discover_constraints: bool = True,
+    decor_diagnostics: list[dict[str, Any]] | None = None,
 ) -> CompileResult:
     """IR をコンパイルし、配置制約と対象バージョンを結果に記録する。
 
@@ -838,6 +839,7 @@ def compile_authoring_ir(
     )
 
     volume = _AuthoringVolume(constraints)
+    volume.decor_diagnostics = decor_diagnostics
     clearances: list[ClearanceReservation] = []
     notices: list[CompileNotice] = []
     extra_structural_ids: set[str] = set()

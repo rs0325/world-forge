@@ -36,6 +36,16 @@ def test_scene_preserves_source_codes_and_edge_chunks():
     assert scene["palette"][index]["state"] == "minecraft:oak_slab[type=bottom]"
 
 
+def test_scene_exports_invisible_vanilla_light():
+    volume = BlockVolume()
+    volume.set(Vec3(0, 0, 0), BlockState.of("light", level="13", waterlogged="false"))
+    entry = json.loads(gzip.decompress(export_scene(volume)))["palette"][1]
+    assert entry == {
+        "state": "minecraft:light[level=13,waterlogged=false]",
+        "render": "invisible", "emission": 13, "opacity": 0, "tint": "none",
+    }
+
+
 def test_empty_scene():
     with pytest.raises(WorldForgeError):
         export_scene(BlockVolume())

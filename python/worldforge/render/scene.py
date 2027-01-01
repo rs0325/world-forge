@@ -47,6 +47,9 @@ _PARTIAL_SUFFIXES = ("_stairs", "_slab", "_fence", "_fence_gate", "_door", "_tra
 def _palette_entry(state: BlockState) -> dict:
     name = state.id.removeprefix("minecraft:")
     minecraft = state.id.startswith("minecraft:")
+    if minecraft and name == "light":
+        return dict(state=state.to_string(), render="invisible", emission=int(state.get("level") or "15"),
+                    opacity=0, tint="none")
     fluid = minecraft and name in ("water", "lava")
     tint = "none"
     if minecraft:

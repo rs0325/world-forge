@@ -100,6 +100,45 @@ def test_required_preserve_fails_if_every_cell_is_skipped(wall):
     assert _get(wall, (1, 0, 0)) == STONE
 
 
+@pytest.mark.parametrize("opaque", [False, True])
+def test_wall_cut_requires_backing_after_replacement(wall, opaque):
+    pos = (1, 0, 0)
+    before = _snapshot(wall)
+    cut = StagingStep("cut", {pos: AIR}, "carve", required=False)
+    final = BRICKS if opaque else BlockState.of("stone_slab", type="bottom")
+    cover = StagingStep("cover", {pos: final}, "replace", require_backing=False)
+
+    result = stage_decor(wall, FRAME, [cut, cover])
+
+    if opaque:
+        assert result.failure is None and _get(wall, pos) == BRICKS
+    else:
+        assert (result.failure.step_id, result.failure.code, result.failure.local_uvw) == (
+            "cut", "backing_breached", (1, 0, -1),
+        )
+        assert result.changed == () and _snapshot(wall) == before
+
+
+def test_staging_callback_runs_only_after_support_check(wall):
+    calls = []
+    before = _snapshot(wall)
+    rejected = stage_decor(
+        wall, FRAME, [StagingStep("floating", {(1, 0, 4): BRICKS})],
+        on_staged=lambda *args: calls.append(args),
+    )
+    assert rejected.failure.code == "support"
+    assert calls == [] and _snapshot(wall) == before
+
+    def inspect(before, staged, bounds, positions):
+        pos = FRAME.to_world(1, 0, 1)
+        assert before.get(pos) is None and wall.get(pos) is None
+        assert bounds.contains(pos) and pos in positions
+        calls.append(staged.get(pos))
+
+    result = stage_decor(wall, FRAME, [StagingStep("supported", {(1, 0, 1): BRICKS})], on_staged=inspect)
+    assert result.failure is None and calls == [BRICKS] and _get(wall, (1, 0, 1)) == BRICKS
+
+
 @pytest.mark.parametrize("has_replacement", [False, True])
 def test_carve_rechecks_previous_layers_backing(wall, has_replacement):
     _put(wall, (1, 0, -1), STONE)
@@ -250,11 +289,13 @@ def test_coverage_is_task_specific_and_legacy_diagnostics_remain(wall, count):
     index = default_block_index()
 
     legacy = evaluate_standalone_ornament(baseline, wall, index, frame=FRAME)
+    summary = evaluate_standalone_ornament(baseline, wall, index, frame=FRAME, include_signatures=False)
     targeted = evaluate_standalone_ornament(
         baseline, wall, index, frame=FRAME, expectation=DecorExpectation(coverage_range=(0.12, 0.88)),
     )
 
-    assert legacy.safety_passed and legacy.task_passed
+    assert legacy.safety_passed and legacy.task_passed is None
+    assert summary == replace(legacy, shape_signature=None, material_signature=None)
     assert "coverage_out_of_range" in legacy.violations
     assert targeted.safety_passed and not targeted.task_passed
     assert targeted.task_violations == ("coverage_out_of_range",)
@@ -315,5 +356,5 @@ def test_evaluation_detects_failure_side_effects_forbidden_states_and_pinhole(wa
         constraints=PlacementConstraints(denied_blocks=frozenset({BRICKS.id})), placement_failed=True,
     )
 
-    assert not report.safety_passed and report.task_passed
+    assert not report.safety_passed and report.task_passed is None
     assert set(report.safety_violations) == {"pinhole", "placement_constraints", "protected_region", "partial_apply"}

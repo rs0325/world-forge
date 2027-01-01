@@ -54,6 +54,7 @@ class InspectionState:
     rendered_shots: dict[str, str] = field(default_factory=dict)
     delivered_shots: list[str] = field(default_factory=list)
     l1_emitted: bool = False
+    vanilla_delivered_shots: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if type(self.revision) is not int or self.revision < 0:
@@ -68,6 +69,10 @@ class InspectionState:
             raise WorldForgeError("inspection.deliveredShots は文字列リストである必要があります")
         if not isinstance(self.l1_emitted, bool):
             raise WorldForgeError("inspection.l1Emitted は真偽値である必要があります")
+        if not isinstance(self.vanilla_delivered_shots, list) or not all(
+            isinstance(item, str) for item in self.vanilla_delivered_shots
+        ):
+            raise WorldForgeError("inspection.vanillaDeliveredShots は文字列のリストである必要があります")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,11 +80,12 @@ class InspectionState:
             "renderedShots": dict(self.rendered_shots),
             "deliveredShots": list(self.delivered_shots),
             "l1Emitted": self.l1_emitted,
+            "vanillaDeliveredShots": list(self.vanilla_delivered_shots),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InspectionState:
-        allowed = {"revision", "renderedShots", "deliveredShots", "l1Emitted"}
+        allowed = {"revision", "renderedShots", "deliveredShots", "l1Emitted", "vanillaDeliveredShots"}
         extra = set(data) - allowed
         if extra:
             raise WorldForgeError(f"inspection に未知のキーがあります: {sorted(extra)}")
@@ -88,6 +94,7 @@ class InspectionState:
             rendered_shots=dict(data.get("renderedShots", {})),
             delivered_shots=list(data.get("deliveredShots", [])),
             l1_emitted=bool(data.get("l1Emitted", False)),
+            vanilla_delivered_shots=list(data.get("vanillaDeliveredShots", [])),
         )
 
 
@@ -300,6 +307,7 @@ class StateStore:
         rendered_shots: Mapping[str, str],
         delivered_shots: Sequence[str],
         l1_emitted: bool = True,
+        synthetic: bool = False,
     ) -> InspectionState:
         """ロック内で最新の永続化状態を読み込み、同一 revision の配信履歴を差分マージ・保存する。"""
         path = self._path(build_id)
@@ -312,21 +320,26 @@ class StateStore:
                     merged_rendered = dict(current.inspection.rendered_shots)
                     merged_delivered = list(current.inspection.delivered_shots)
                     merged_l1 = current.inspection.l1_emitted or l1_emitted
+                    vanilla_delivered = list(current.inspection.vanilla_delivered_shots)
                 else:
                     merged_rendered = {}
                     merged_delivered = []
                     merged_l1 = l1_emitted
+                    vanilla_delivered = []
 
                 merged_rendered.update(rendered_shots)
                 for shot_id in delivered_shots:
                     if shot_id not in merged_delivered:
                         merged_delivered.append(shot_id)
+                    if not synthetic and l1_emitted and shot_id not in vanilla_delivered:
+                        vanilla_delivered.append(shot_id)
 
                 updated = InspectionState(
                     revision=expected_revision,
                     rendered_shots=merged_rendered,
                     delivered_shots=merged_delivered,
                     l1_emitted=merged_l1,
+                    vanilla_delivered_shots=vanilla_delivered,
                 )
                 current.inspection = updated
                 raw = json.dumps(current.to_dict(), allow_nan=False, ensure_ascii=False)

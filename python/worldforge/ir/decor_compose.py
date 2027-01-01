@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -349,11 +349,13 @@ def place_decor_compose(
     host_coords: Iterable[Vec3] | None = None,
     source_id: str = "decor.compose",
     locked_positions: Iterable[Vec3] = (),
+    on_staged: Callable[[Volume, Volume, AABB, Collection[Vec3]], None] | None = None,
 ) -> StagingResult:
     """指定工程と ID 単位の編集を展開し、単一のステージングで反映する。
 
     局所 +W が突出方向。失敗は工程 ID と局所座標を持ち、施工先は変更されない。
     構文が無効な場合は WorldForgeError を送出する。
+    on_staged は配置検査に合格した局所差分を反映前に確認するために使う。
     """
     validate_basic_decor_props("decor.compose", props, source_id)
     try:
@@ -447,4 +449,5 @@ def place_decor_compose(
             return StagingResult(failure=StagingFailure(step_id, uvw, "invalid_step", str(error)))
 
     return stage_decor(volume, frame, staged, clearances=clearances, constraints=constraints, index=idx,
-                       host_coords=host_coords, source_id=source_id, locked_positions=locked_positions)
+                       host_coords=host_coords, source_id=source_id, locked_positions=locked_positions,
+                       on_staged=on_staged)
