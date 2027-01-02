@@ -12,6 +12,16 @@ import numpy as np
 
 from worldforge.blockdata.index import BlockIndex, default_block_index
 from worldforge.ir.constraints import PlacementConstraints
+from worldforge.ir.decor_adaptation import (
+    BoxFitError,
+    centered_rhythm,
+    evaluate_params,
+    matches_size,
+    pattern_axis,
+    resolve_box,
+    rim_cells,
+    substitute_geometry,
+)
 from worldforge.ir.decor_staging import (
     LocalUVW,
     StagingFailure,
@@ -24,7 +34,13 @@ from worldforge.ir.decor_staging import (
     stage_decor,
 )
 from worldforge.ir.geometry_field import TransformedField, build_geometry_field, geometry_material_roles
-from worldforge.ir.schema import ClearanceReservation, LocalFrame, validate_basic_decor_props
+from worldforge.ir.schema import (
+    ClearanceReservation,
+    DecorParamsError,
+    LocalFrame,
+    validate_basic_decor_props,
+    validate_resolved_decor_geometry,
+)
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
 from worldforge.model.vec import AABB, Vec3
@@ -160,8 +176,17 @@ def _sweep(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
         elif kind == "slab":
             props = (("type", elem.get("half", "bottom")),)
         cell = _Cell(elem.get("role", "trim"), kind, elem.get("block"), props)
-        for i, (u, v) in enumerate(_sweep_path(step, size, elem.get("dv", 0))):
-            if i % period not in active:
+        path = _sweep_path(step, size, elem.get("dv", 0))
+        centered = step.get("rhythm_align") == "center"
+        if centered:
+            path = tuple(path)
+            points = centered_rhythm(len(path), period, active)
+            if not points:
+                raise BoxFitError("profile の周期が掃引経路に収まりません")
+        else:
+            points = active
+        for i, (u, v) in enumerate(path):
+            if (i if centered else i % period) not in points:
                 continue
             uvw = u0 + u, v0 + v, w0 + elem["dw"]
             if uvw in plan.cells and plan.cells[uvw] != cell:
@@ -211,6 +236,14 @@ def _pattern(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
                 role = roles[symbol]
                 if symbols.setdefault(point, role) != role:
                     raise WorldForgeError(f"mask の対称展開が {point} で異なる素材を指定しています")
+    fit = step.get("fit", "fixed")
+    target_w, target_h = step.get("width", size[0]), step.get("height", size[1])
+    if fit != "fixed":
+        us = tuple(pattern_axis(width, target_w, fit, step.get("align_u", "start"), step.get("slice_u", (0, 0))))
+        vs = pattern_axis(height, target_h, fit, step.get("align_v", "start"), step.get("slice_v", (0, 0)))
+        symbols = {(u, v): symbols[x, y] for v, y in vs for u, x in us if (x, y) in symbols}
+    elif "box" in step and (width > target_w or height > target_h):
+        raise BoxFitError("fixed のマスクが box に収まりません")
     mode, depth = step.get("mode", "flat_inlay"), step.get("depth", 1)
     depths = {"flat_inlay": range(1), "bas_relief": range(1, depth + 1), "carved": range(0, -depth, -1)}
     cells = {(u0 + u, v0 + v, w0 + w): _CUT if mode == "carved" else _Cell(role)
@@ -222,7 +255,9 @@ def _pattern(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
 def _sculpt(step: Mapping[str, Any], size: tuple[int, int]) -> _Plan:
     u0, v0, w0 = _offset(step)
     plan = _Plan()
-    for cell in step["cells"]:
+    cells = (rim_cells(step["rim"], step.get("width", size[0]), step.get("height", size[1]))
+             if "rim" in step else step["cells"])
+    for cell in cells:
         uvw = u0 + cell["du"], v0 + cell["dv"], w0 + cell["dw"]
         if uvw in plan.cells:
             raise WorldForgeError(f"cells の座標 {uvw} が重複しています")
@@ -246,10 +281,15 @@ _GEOMETRY_VARIANTS = {"stairs": "allow_stairs", "slab": "allow_slabs", "trapdoor
 
 
 def _local_geometry(step: Mapping[str, Any], frame: LocalFrame) -> TransformedField:
+    field = build_geometry_field(step["geometry"])
+    if "box" in step and field.bounds is not None:
+        low, high = field.bounds.min, field.bounds.max
+        if low.x < 0 or low.y < 0 or high.x >= step["width"] or high.y >= step["height"]:
+            raise BoxFitError("局所幾何が box に収まりません")
     matrix = np.asarray([tuple(axis) for axis in (frame.u_axis, frame.v_axis, frame.w_axis)]).T
     # 負方向の軸でも、局所セルの中心を対応するワールドセルの中心に合わせる。
     origin = np.asarray(tuple(frame.to_world(*_offset(step)))) + (1 - matrix.sum(axis=1)) / 2
-    return TransformedField(build_geometry_field(step["geometry"]), matrix, tuple(origin))
+    return TransformedField(field, matrix, tuple(origin))
 
 
 def build_regular_decor_steps(
@@ -279,12 +319,21 @@ def build_regular_decor_steps(
                        abs(u - width // 2), abs(v - height // 2))
         return min(du, dv)
 
-    tiers = spec.get("tiers", 1)
+    declared_tiers = spec.get("tiers", 1)
+    tiers = declared_tiers
+    adapted_core = "min_core" in spec and shape != "panel_grid"
+    if adapted_core:
+        span = height if shape == "horizontal_band" else width if shape == "vertical_band" else min(size)
+        tiers = min(tiers, (span - spec["min_core"]) // 2)
+        if tiers < 1:
+            return []
     recess = spec.get("max_recess", 0)
     protrusion = spec.get("max_protrusion", 1)
     role = spec.get("role", "trim")
     accent = spec.get("accent_role", "accent")
     rhythmic_band = shape == "horizontal_band" and period > 1 and protrusion > 0
+    centered = spec.get("rhythm_align") == "center"
+    rhythm = centered_rhythm(height if shape == "vertical_band" else width, period, active) if centered else active
     groups: dict[tuple[int, bool], set[tuple[int, int]]] = defaultdict(set)
     for v in range(height):
         for u in range(width):
@@ -294,7 +343,8 @@ def build_regular_decor_steps(
                 if recess:
                     groups[tiers, False].add((u, v))
                 continue
-            rhythmic = any((y if shape == "vertical_band" else x) % period in active for x, y in orbit)
+            positions = (y if shape == "vertical_band" else x for x, y in orbit)
+            rhythmic = any((pos if centered else pos % period) in rhythm for pos in positions)
             if rhythmic_band:
                 groups[tier, False].add((u, v))
                 if tier == 0 and rhythmic:
@@ -312,7 +362,8 @@ def build_regular_decor_steps(
             continue
         step = dict(id=f"tier-{tier + 1}-{'raised' if raised else 'inlay'}", op="surface_pattern", mask=mask,
                     symbols={"#": accent if not raised or tier % 2 == 0 else role})
-        depth = (protrusion * (usable_tiers - tier) + usable_tiers - 1) // usable_tiers
+        divisor = declared_tiers if adapted_core else usable_tiers
+        depth = (protrusion * (usable_tiers - tier) + divisor - 1) // divisor
         if rhythmic_band:
             if raised:
                 step.update(mode="bas_relief", w0=depth - 1)
@@ -320,33 +371,67 @@ def build_regular_decor_steps(
                 step.update(id=f"tier-{tier + 1}-base", mode="bas_relief",
                             depth=depth if tier > 0 else depth - 1,
                             symbols={"#": role if tier % 2 else accent})
+            elif adapted_core and protrusion > 1:
+                step["id"] = "tier-1-base"
         elif raised:
             step.update(mode="bas_relief", depth=depth)
         steps.append(step)
     return steps
 
 
-def _expand_steps(props: Mapping[str, Any], size: tuple[int, int], source_id: str) -> Sequence[Mapping[str, Any]]:
-    steps = props["steps"] if "steps" in props else build_regular_decor_steps(props["auto_regular"], size)
+def _regular_step_ids(spec: Mapping[str, Any]) -> set[str]:
+    period, active = _rhythm(spec)
+    tiers = spec.get("tiers", 1)
+    protrusion = spec.get("max_protrusion", 1)
+    ids = {"recess"} if spec.get("max_recess", 0) else set()
+    if spec["shape"] == "horizontal_band" and period > 1 and protrusion:
+        ids.update(f"tier-{tier}-base" for tier in range(2, tiers + 1))
+        ids.update(("tier-1-raised", "tier-1-base" if protrusion > 1 else "tier-1-inlay"))
+    else:
+        if protrusion:
+            ids.update(f"tier-{tier}-raised" for tier in range(1, tiers + 1))
+        if not protrusion or len(active) < period or (period > 1 and spec.get("rhythm_align") == "center"):
+            ids.update(f"tier-{tier}-inlay" for tier in range(1, tiers + 1))
+    return ids
+
+
+def _size_too_small(source_id: str, size: tuple[int, int]) -> DecorComposeError:
+    return DecorComposeError(source_id, StagingFailure("decor.compose", None, "size_too_small",
+                                                        f"寸法 {size[0]}×{size[1]} では装飾が成立しません"))
+
+
+def _expand_steps(props: Mapping[str, Any], size: tuple[int, int], source_id: str) -> list[Mapping[str, Any]]:
+    regular = props.get("auto_regular")
+    steps = build_regular_decor_steps(regular, size) if regular is not None else props["steps"]
     edits = props.get("step_edits", {})
-    if not edits:
-        return steps
+    if edits:
+        declared = _regular_step_ids(regular) if regular is not None else {step["id"] for step in steps}
+        missing = edits.keys() - declared
+        if missing:
+            raise DecorComposeError(source_id, StagingFailure(min(missing), None, "unknown_step",
+                                                               "編集対象の工程がありません"))
     expanded = []
     for step in steps:
         step_id = step["id"]
-        if (edit := edits.get(step_id)) is not None:
-            replacement = edit.get("replace_with")
-            step = ({"id": step_id, **replacement} if replacement is not None else {**step, **edit["patch"]})
-            try:
+        try:
+            if (edit := edits.get(step_id)) is not None:
+                replacement = edit.get("replace_with")
+                step = ({"id": step_id, **replacement} if replacement is not None else {**step, **edit["patch"]})
                 if step["id"] != step_id:
                     raise WorldForgeError("差し替える工程の id は変更できません")
                 validate_basic_decor_props("decor.compose", {"steps": [step]}, source_id)
-            except WorldForgeError as error:
-                raise DecorComposeError(source_id, StagingFailure(step_id, None, "invalid_step", str(error))) from error
+            if not matches_size(step.get("when", {}), size):
+                continue
+            for variant in step.get("size_variants", ()):
+                if matches_size(variant["when"], size):
+                    step = {**step, **variant["patch"]}
+                    validate_basic_decor_props("decor.compose", {"steps": [step]}, source_id)
+                    break
+        except WorldForgeError as error:
+            raise DecorComposeError(source_id, StagingFailure(step_id, None, "invalid_step", str(error))) from error
         expanded.append(step)
-    missing = edits.keys() - {step["id"] for step in steps}
-    if missing:
-        raise DecorComposeError(source_id, StagingFailure(min(missing), None, "unknown_step", "編集対象の工程がありません"))
+    if not expanded:
+        raise _size_too_small(source_id, size)
     return expanded
 
 
@@ -371,7 +456,12 @@ def place_decor_compose(
     構文が無効な場合は WorldForgeError を送出する。
     on_staged は配置検査に合格した局所差分を反映前に確認するために使う。
     """
-    validate_basic_decor_props("decor.compose", props, source_id)
+    try:
+        validate_basic_decor_props("decor.compose", props, source_id)
+    except DecorParamsError as error:
+        return StagingResult(failure=StagingFailure("decor.compose", None, "invalid_step", str(error)))
+    if not matches_size({"min_size": props.get("min_size", ())}, size):
+        return StagingResult(failure=_size_too_small(source_id, size).failure)
     try:
         steps = _expand_steps(props, size, source_id)
     except DecorComposeError as error:
@@ -379,6 +469,11 @@ def place_decor_compose(
     except WorldForgeError as error:
         return StagingResult(failure=StagingFailure("auto_regular" if "auto_regular" in props else "step_edits",
                                                     None, "invalid_step", str(error)))
+    definitions = props.get("params", {})
+    try:
+        params = evaluate_params(definitions, size) if definitions else {}
+    except WorldForgeError as error:
+        return StagingResult(failure=StagingFailure("decor.compose", None, "invalid_step", str(error)))
     idx = index if index is not None else default_block_index()
     rules = _effective_rules(constraints)
     inherited = roles or {}
@@ -389,7 +484,14 @@ def place_decor_compose(
     role_origins = {}
     for step in steps:
         try:
+            if "box" in step:
+                step = resolve_box(step, size)
             if step["op"] == "local_geometry":
+                values = evaluate_params({**definitions, **step["params"]}, size) if "params" in step else params
+                geometry = substitute_geometry(step["geometry"], values)
+                if geometry != step["geometry"]:
+                    validate_resolved_decor_geometry(geometry, source_id)
+                    step = {**step, "geometry": geometry}
                 used_roles = geometry_material_roles(step["geometry"], step.get("role", "trim"))
                 geometry_plans[step["id"]] = _local_geometry(step, frame), used_roles
                 if step.get("merge_mode") != "carve" and not step.get("carve_only", False):
@@ -399,6 +501,15 @@ def place_decor_compose(
                 plans.append((step, _Plan(), None))
                 continue
             plan = _OPERATIONS[step["op"]](step, size)
+            if "box" in step:
+                u0, v0, _ = _offset(step)
+                if any(not (u0 <= u < u0 + step["width"] and v0 <= v < v0 + step["height"])
+                       for u, v, _ in plan.cells):
+                    raise BoxFitError("工程のセルが box に収まりません")
+        except BoxFitError as error:
+            if not step.get("required", True):
+                continue
+            return StagingResult(failure=StagingFailure(step["id"], None, "invalid_step", str(error)))
         except WorldForgeError as error:
             return StagingResult(failure=StagingFailure(step["id"], None, "invalid_step", str(error)))
         backing = None
@@ -411,6 +522,8 @@ def place_decor_compose(
                 role_origins.setdefault(cell.role, (step["id"], uvw))
         plans.append((step, plan, backing))
 
+    if not plans:
+        return StagingResult(failure=_size_too_small(source_id, size).failure)
     palette = {}
     for role, kinds in shapes_by_role.items():
         try:

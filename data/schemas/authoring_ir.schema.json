@@ -345,6 +345,10 @@
       "properties": {
         "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DecorComposeStep"}},
         "auto_regular": {"$ref": "#/$defs/DecorComposeRegular"},
+        "min_size": {
+          "type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1}
+        },
+        "params": {"$ref": "#/$defs/DecorComposeParams"},
         "roles": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
         "step_edits": {
           "type": "object",
@@ -375,18 +379,109 @@
       "description": "局所 +W は外側。steps または auto_regular を指定し、step_edits は工程 ID をキーに patch または replace_with を適用する。",
       "oneOf": [{"required": ["steps"]}, {"required": ["auto_regular"]}]
     },
+    "DecorComposeParamRef": {"type": "string", "pattern": "^\\$.+$"},
+    "DecorComposeParams": {
+      "type": "object",
+      "propertyNames": {"minLength": 1},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "w": {"type": "number"},
+          "h": {"type": "number"},
+          "add": {"type": "number"},
+          "min": {"anyOf": [{"type": "number"}, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+          "max": {"anyOf": [{"type": "number"}, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+          "parity": {"enum": ["keep", "odd", "even", "match_w", "match_h"]}
+        }
+      }
+    },
+    "DecorComposeWhen": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "min_size": {"$ref": "#/$defs/DecorComposeSizeLimit"},
+        "max_size": {"$ref": "#/$defs/DecorComposeSizeLimit"}
+      }
+    },
+    "DecorComposeSizeLimit": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"type": ["integer", "null"], "minimum": 1}
+    },
+    "DecorComposeSlice": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"type": "integer", "minimum": 0}
+    },
+    "DecorComposeBox": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "inset": {
+          "oneOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "integer", "minimum": 0}}
+          ]
+        },
+        "align_u": {"enum": ["start", "center", "end"]},
+        "align_v": {"enum": ["start", "center", "end"]},
+        "parity_u": {"enum": ["keep", "expand", "shrink"]},
+        "parity_v": {"enum": ["keep", "expand", "shrink"]},
+        "max_width": {"type": "integer", "minimum": 1},
+        "max_height": {"type": "integer", "minimum": 1}
+      }
+    },
+    "DecorComposeRim": {
+      "type": "object", "additionalProperties": false, "required": ["dw"],
+      "properties": {
+        "dw": {"type": "integer"},
+        "bottom": {"$ref": "#/$defs/DecorComposeRimEdge"},
+        "top": {"$ref": "#/$defs/DecorComposeRimEdge"},
+        "left": {"$ref": "#/$defs/DecorComposeRimEdge"},
+        "right": {"$ref": "#/$defs/DecorComposeRimEdge"},
+        "corners": {"enum": ["horizontal", "vertical", "omit"]}
+      }
+    },
+    "DecorComposeRimEdge": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "role": {"type": "string", "minLength": 1},
+        "block": {"type": "string", "minLength": 1},
+        "facing": {"enum": ["north", "south", "east", "west"]},
+        "half": {"enum": ["bottom", "top"]},
+        "shape": {"enum": ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]}
+      }
+    },
     "DecorComposeStep": {
       "allOf": [{"$ref": "#/$defs/DecorComposeOperation"}, {"required": ["id"]}]
     },
     "DecorComposeStepCommon": {
       "type": "object",
       "required": ["op"],
+      "if": {"required": ["box"]},
+      "then": {
+        "properties": {
+          "width": {"type": "integer", "minimum": 1},
+          "height": {"type": "integer", "minimum": 1}
+        }
+      },
       "properties": {
         "id": {"type": "string", "minLength": 1},
         "op": {"type": "string", "minLength": 1},
         "u0": {"type": "integer"},
         "v0": {"type": "integer"},
         "w0": {"type": "integer"},
+        "when": {"$ref": "#/$defs/DecorComposeWhen"},
+        "size_variants": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["when", "patch"],
+            "properties": {
+              "when": {"$ref": "#/$defs/DecorComposeWhen"},
+              "patch": {
+                "type": "object", "minProperties": 1,
+                "propertyNames": {"not": {"enum": ["id", "op", "when", "size_variants"]}}
+              }
+            }
+          }
+        },
+        "box": {"$ref": "#/$defs/DecorComposeBox"},
         "merge_mode": {"enum": ["error", "replace", "carve", "preserve_existing"], "default": "error"},
         "required": {"type": "boolean", "default": true},
         "lock_stairs": {"type": "boolean", "default": false},
@@ -410,9 +505,10 @@
           "properties": {
             "op": {"const": "local_geometry"},
             "geometry": {
-              "$ref": "#/$defs/GeometryNode",
+              "$ref": "#/$defs/GeometryNodeTemplate",
               "description": "X/Y/Z を局所 U/V/W として解釈する。各セル (u,v,w) は [u,u+1]×[v,v+1]×[w,w+1] を占める。"
             },
+            "params": {"$ref": "#/$defs/DecorComposeParams"},
             "role": {"type": "string", "minLength": 1, "default": "trim"},
             "carve_only": {"type": "boolean", "description": "既存材から幾何形状を差し引く。セル全体の切削には merge_mode=carve、部分形状を残す場合は replace を使う。"},
             "preserve_host": {"type": "boolean", "description": "既存セルを空気に置き換えない。既定では加算時に保持し、切削時に保持しない。"},
@@ -504,6 +600,7 @@
               }
             },
             "rhythm_mask": {"type": "string", "pattern": "^[#.]*#[#.]*$"},
+            "rhythm_align": {"enum": ["start", "center"]},
             "period": {"type": "integer", "minimum": 1},
             "active_offsets": {
               "type": "array",
@@ -537,6 +634,11 @@
           "properties": {
             "op": {"const": "surface_pattern"},
             "mask": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "fit": {"enum": ["fixed", "tile", "nine_slice"]},
+            "slice_u": {"$ref": "#/$defs/DecorComposeSlice"},
+            "slice_v": {"$ref": "#/$defs/DecorComposeSlice"},
+            "align_u": {"enum": ["start", "center"]},
+            "align_v": {"enum": ["start", "center"]},
             "symbols": {
               "type": "object",
               "propertyNames": {"type": "string", "minLength": 1, "maxLength": 1, "not": {"const": "."}},
@@ -549,6 +651,17 @@
             "backing_role": {"type": "string", "minLength": 1},
             "backing_block": {"type": "string", "minLength": 1}
           },
+          "allOf": [
+            {
+              "if": {"required": ["fit"], "properties": {"fit": {"const": "nine_slice"}}},
+              "then": {"required": ["slice_u", "slice_v"]},
+              "else": {"not": {"anyOf": [{"required": ["slice_u"]}, {"required": ["slice_v"]}]}}
+            },
+            {
+              "if": {"anyOf": [{"required": ["align_u"]}, {"required": ["align_v"]}]},
+              "then": {"required": ["fit"], "properties": {"fit": {"const": "tile"}}}
+            }
+          ],
           "description": "mask の先頭行は V=0。ドットは無変更。# と + は既定のアクセント・副素材。 carved の深さは切削するセル数。auto_backing は不透過の裏打ちを補う。"
         }
       ],
@@ -558,9 +671,10 @@
       "allOf": [
         {"$ref": "#/$defs/DecorComposeStepCommon"},
         {
-          "required": ["cells"],
+          "oneOf": [{"required": ["cells"]}, {"required": ["rim"]}],
           "properties": {
             "op": {"const": "stair_sculpt"},
+            "rim": {"$ref": "#/$defs/DecorComposeRim"},
             "cells": {
               "type": "array",
               "minItems": 1,
@@ -603,12 +717,14 @@
       "properties": {
         "shape": {"enum": ["rect_frame", "horizontal_band", "vertical_band", "panel_grid"]},
         "tiers": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+        "min_core": {"type": "integer", "minimum": 1},
         "max_protrusion": {"type": "integer", "minimum": 0},
         "max_recess": {"type": "integer", "minimum": 0},
         "symmetry": {"enum": ["none", "mirror_u", "mirror_v", "dihedral_d2", "dihedral_d4", "glide"]},
         "role": {"type": "string", "minLength": 1},
         "accent_role": {"type": "string", "minLength": 1},
         "rhythm_mask": {"type": "string", "pattern": "^[#.]*#[#.]*$"},
+        "rhythm_align": {"enum": ["start", "center"]},
         "period": {"type": "integer", "minimum": 1},
         "active_offsets": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}, "uniqueItems": true}
       },
@@ -974,12 +1090,12 @@
       }
     },
     "GeometryPoint2": {
-      "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" }
+      "type": "array", "minItems": 2, "maxItems": 2, "items": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
     },
     "GeometryPoint3": {
-      "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" }
+      "type": "array", "minItems": 3, "maxItems": 3, "items": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
     },
-    "GeometryLength": { "type": "number", "exclusiveMinimum": 0 },
+    "GeometryLength": {"anyOf": [{ "type": "number", "exclusiveMinimum": 0 }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
     "GeometryPositivePair": {
       "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/GeometryLength" }
     },
@@ -1003,10 +1119,10 @@
       "additionalProperties": false,
       "required": ["t", "profile"],
       "properties": {
-        "t": { "type": "number", "minimum": 0, "maximum": 1 },
+        "t": {"anyOf": [{ "type": "number", "minimum": 0, "maximum": 1 }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
         "profile": { "$ref": "#/$defs/LoftProfile" },
         "scale": { "$ref": "#/$defs/GeometryPositivePair" },
-        "twist_deg": { "type": "number" },
+        "twist_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
         "offset": { "$ref": "#/$defs/GeometryPoint2" }
       }
     },
@@ -1038,7 +1154,7 @@
           "properties": {
             "type": { "const": "regular_polygon" },
             "radius": { "$ref": "#/$defs/GeometryLength" },
-            "sides": { "type": "integer", "minimum": 3 }
+            "sides": {"anyOf": [{ "type": "integer", "minimum": 3 }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
           }
         },
         {
@@ -1059,9 +1175,9 @@
       "additionalProperties": false,
       "required": ["t"],
       "properties": {
-        "t": { "type": "number", "minimum": 0, "maximum": 1 },
+        "t": {"anyOf": [{ "type": "number", "minimum": 0, "maximum": 1 }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
         "scale": { "$ref": "#/$defs/GeometryPositivePair" },
-        "twist_deg": { "type": "number" }
+        "twist_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
       }
     },
     "SweepPath": {
@@ -1074,7 +1190,7 @@
           "properties": {
             "type": { "const": "polyline" },
             "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryPoint3" } },
-            "fillet_radius": { "type": "number", "minimum": 0 }
+            "fillet_radius": {"anyOf": [{ "type": "number", "minimum": 0 }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
           }
         },
         {
@@ -1092,8 +1208,8 @@
             "center": { "$ref": "#/$defs/GeometryPoint3" },
             "axis": { "$ref": "#/$defs/GeometryPoint3" },
             "radius": { "$ref": "#/$defs/GeometryLength" },
-            "start_angle_deg": { "type": "number" },
-            "sweep_angle_deg": { "type": "number" },
+            "start_angle_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "sweep_angle_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "pitch": { "type": "number", "description": "一周あたりの軸方向変位。helix で指定できる。" }
           },
           "if": { "properties": { "type": { "const": "arc" } } },
@@ -1102,6 +1218,16 @@
       ]
     },
     "GeometryNode": {
+      "$ref": "#/$defs/GeometryNodeTemplate",
+      "allOf": [{"$ref": "#/$defs/GeometryLiteralValues"}]
+    },
+    "GeometryLiteralValues": {
+      "not": {"$ref": "#/$defs/DecorComposeParamRef"},
+      "items": {"$ref": "#/$defs/GeometryLiteralValues"},
+      "properties": {"role": true},
+      "additionalProperties": {"$ref": "#/$defs/GeometryLiteralValues"}
+    },
+    "GeometryNodeTemplate": {
       "type": "object",
       "required": ["type"],
       "properties": { "role": { "type": "string", "minLength": 1 } },
@@ -1131,7 +1257,7 @@
             "outer_radius": { "$ref": "#/$defs/GeometryLength" },
             "inner_radius": { "$ref": "#/$defs/GeometryLength" },
             "thickness": { "$ref": "#/$defs/GeometryLength" },
-            "y_min": { "type": "number" }
+            "y_min": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
           }
         },
         {
@@ -1142,7 +1268,7 @@
             "radius": { "$ref": "#/$defs/GeometryLength" },
             "height": { "$ref": "#/$defs/GeometryLength" },
             "axis": { "enum": ["x", "y", "z"] },
-            "inner_radius": { "type": "number", "minimum": 0 }
+            "inner_radius": {"anyOf": [{ "type": "number", "minimum": 0 }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
           }
         },
         {
@@ -1150,12 +1276,12 @@
           "properties": {
             "type": { "const": "revolved" },
             "center": { "$ref": "#/$defs/GeometryPoint3" },
-            "y_min": { "type": "number" },
-            "y_max": { "type": "number" },
-            "radii": { "type": "array", "minItems": 2, "items": { "type": "number", "minimum": 0 } },
+            "y_min": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "y_max": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "radii": { "type": "array", "minItems": 2, "items": {"anyOf": [{ "type": "number", "minimum": 0 }, {"$ref": "#/$defs/DecorComposeParamRef"}]} },
             "thickness": { "$ref": "#/$defs/GeometryLength" },
             "closed_shell": { "type": "boolean" },
-            "cavity_y": { "type": "number" }
+            "cavity_y": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]}
           }
         },
         {
@@ -1186,7 +1312,7 @@
           "required": ["children"],
           "properties": {
             "type": { "enum": ["union", "difference", "intersection"] },
-            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNode" } }
+            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNodeTemplate" } }
           },
           "if": { "properties": { "type": { "const": "difference" } } },
           "then": { "properties": { "children": { "maxItems": 2 } } }
@@ -1199,7 +1325,7 @@
             "vertices": { "$ref": "#/$defs/GeometryRing" },
             "holes": { "type": "array", "items": { "$ref": "#/$defs/GeometryRing" } },
             "height": { "$ref": "#/$defs/GeometryLength" },
-            "offset": { "type": "number" },
+            "offset": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "axis": { "enum": ["x", "y", "z"], "default": "y" },
             "center": { "$ref": "#/$defs/GeometryPoint3" }
           }
@@ -1208,7 +1334,7 @@
           "required": ["child", "thickness"],
           "properties": {
             "type": { "const": "offset_shell" },
-            "child": { "$ref": "#/$defs/GeometryNode" },
+            "child": { "$ref": "#/$defs/GeometryNodeTemplate" },
             "thickness": { "$ref": "#/$defs/GeometryLength" }
           }
         },
@@ -1227,7 +1353,7 @@
             "closed": { "type": "boolean" },
             "up": { "$ref": "#/$defs/GeometryPoint3" },
             "scale": { "$ref": "#/$defs/GeometryPositivePair" },
-            "twist_deg": { "type": "number" },
+            "twist_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "keyframes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/SweepKeyframe" } }
           }
         },
@@ -1237,14 +1363,14 @@
           "dependentRequired": { "axis": ["angle_deg"], "angle_deg": ["axis"] },
           "properties": {
             "type": { "const": "transform" },
-            "child": { "$ref": "#/$defs/GeometryNode" },
+            "child": { "$ref": "#/$defs/GeometryNodeTemplate" },
             "pivot": { "$ref": "#/$defs/GeometryPoint3" },
             "translation": { "$ref": "#/$defs/GeometryPoint3" },
-            "yaw": { "type": "number" },
-            "pitch": { "type": "number" },
-            "roll": { "type": "number" },
+            "yaw": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "pitch": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "roll": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "axis": { "$ref": "#/$defs/GeometryPoint3" },
-            "angle_deg": { "type": "number" },
+            "angle_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "matrix": {
               "type": "array", "minItems": 3, "maxItems": 3,
               "items": { "$ref": "#/$defs/GeometryPoint3" }
@@ -1265,15 +1391,15 @@
           "required": ["child", "operation"],
           "properties": {
             "type": { "const": "deform" },
-            "child": { "$ref": "#/$defs/GeometryNode" },
+            "child": { "$ref": "#/$defs/GeometryNodeTemplate" },
             "operation": { "enum": ["taper", "twist", "bend", "bulge"] },
             "axis": { "enum": ["x", "y", "z"] },
             "pivot": { "$ref": "#/$defs/GeometryPoint3" },
-            "t_start": { "type": "number" },
-            "t_end": { "type": "number" },
+            "t_start": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "t_end": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "transition": { "$ref": "#/$defs/GeometryLength" },
-            "amount": { "type": "number" },
-            "angle_deg": { "type": "number" },
+            "amount": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
+            "angle_deg": {"anyOf": [{ "type": "number" }, {"$ref": "#/$defs/DecorComposeParamRef"}]},
             "direction": { "$ref": "#/$defs/GeometryPoint3" },
             "mask": {
               "oneOf": [
@@ -1316,7 +1442,7 @@
           "required": ["children", "k"],
           "properties": {
             "type": { "enum": ["smooth_union", "chamfer_union"] },
-            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNode" } },
+            "children": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/GeometryNodeTemplate" } },
             "k": { "$ref": "#/$defs/GeometryLength" }
           }
         }

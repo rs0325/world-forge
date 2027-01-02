@@ -264,6 +264,19 @@ def basic_shape_args(
     return args
 
 
+class DecorParamsError(WorldForgeError):
+    """寸法に連動するパラメータ定義が無効。"""
+
+
+def validate_resolved_decor_geometry(geometry: Any, source_id: str) -> None:
+    """参照を展開した局所幾何を既存の数値制約で検証する。"""
+    error = next(_part_props_validator("GeometryNode").iter_errors(geometry), None)
+    if error is not None:
+        error = _geometry_validation_error(error)
+        field = ".".join(("geometry", *map(str, error.absolute_path)))
+        raise WorldForgeError(f"{source_id} の {field}: {error.message}")
+
+
 def validate_basic_decor_props(part_type: str, props: Any, source_id: str) -> None:
     """上書き適用後の基本装飾の入力を検証する。"""
     spec = basic_decor_spec(part_type)
@@ -281,6 +294,8 @@ def validate_basic_decor_props(part_type: str, props: Any, source_id: str) -> No
     error = next(_part_props_validator(spec["propsSchema"]).iter_errors(props), None)
     if error is not None:
         field = ".".join(("props", *map(str, error.absolute_path)))
+        if part_type == "decor.compose" and tuple(error.absolute_path)[:1] == ("params",):
+            raise DecorParamsError(f"{source_id} ({part_type}) の {field}: {error.message}")
         raise WorldForgeError(f"{source_id} ({part_type}) の {field}: {error.message}")
     mask = props.get("inlay_mask")
     if mask is not None and any(len(row) != len(mask[0]) for row in mask):
