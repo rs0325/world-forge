@@ -40,7 +40,7 @@ from worldforge.ir.composition import (
     resolve_composition_spec,
 )
 from worldforge.ir.decor_compose import DecorComposeError, build_regular_decor_steps, place_decor_compose
-from worldforge.ir.decor_staging import StagingFailure, StagingResult, StagingStep, stage_decor
+from worldforge.ir.decor_staging import StagingFailure, StagingResult, StagingStep, resolve_ornament_palette, stage_decor
 from worldforge.ir.decoration import (
     DECORATION_ANCHORS,
     BuildingDecorationProfile,
@@ -125,17 +125,6 @@ from worldforge.ir.orientation import (
     evaluate_axis_orientation,
     find_six_sided_sibling,
     is_six_face_uniform,
-)
-from worldforge.ir.ornament import (
-    DecorIntent,
-    OrnamentCell,
-    OrnamentFailure,
-    OrnamentPlacementResult,
-    OrnamentSpec,
-    normalize_intent,
-    place_ornament,
-    resolve_ornament_palette,
-    synthesize_ornament,
 )
 from worldforge.ir.parts import compile_part, resolve_part_template
 from worldforge.ir.primitives import (
@@ -331,7 +320,6 @@ __all__ = [
     "CopperOxidationRule",
     "CylinderOpening",
     "DecorComposeError",
-    "DecorIntent",
     "DirectionalAccentAdjustment",
     "DistrictBuildingSpec",
     "DistrictCompileResult",
@@ -360,10 +348,6 @@ __all__ = [
     "NormalizedRoof",
     "NormalizedStory",
     "OrientationContext",
-    "OrnamentCell",
-    "OrnamentFailure",
-    "OrnamentPlacementResult",
-    "OrnamentSpec",
     "PlazaSpec",
     "PlinthSpec",
     "PlotSpec",
@@ -496,11 +480,9 @@ __all__ = [
     "make_wall_frame",
     "normalize_authoring_ir",
     "normalize_block_id",
-    "normalize_intent",
     "parse_terrain_decoration_profile",
     "patch_part",
     "place_decor_compose",
-    "place_ornament",
     "poisson_disk_sample_2d",
     "populate_vegetation",
     "recommended_roof_overhang",
@@ -521,7 +503,6 @@ __all__ = [
     "sample_blue_noise_spatial_gaussian",
     "select_grading_strategy",
     "shader_required_halo",
-    "synthesize_ornament",
     "validate_decoration_density",
     "verify_terrain_district_fusion",
     "verify_tile_boundary_continuity",

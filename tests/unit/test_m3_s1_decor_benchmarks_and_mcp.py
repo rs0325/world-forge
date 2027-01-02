@@ -26,13 +26,7 @@ def _snapshot(volume):
 
 
 @pytest.mark.parametrize("case", decor_benchmarks(), ids=lambda case: case.id)
-def test_public_decor_benchmark_and_local_edit(case, monkeypatch):
-    from worldforge.ir import ornament
-
-    def unexpected_motif(*args, **kwargs):
-        pytest.fail("旧方式の専用モチーフを呼び出しました")
-
-    monkeypatch.setattr(ornament, "place_ornament", unexpected_motif)
+def test_public_decor_benchmark_and_local_edit(case):
     authored = json.loads(json.dumps(case.composed_ir))
     part = _part(authored)
     assert part["type"] == "decor.compose"
