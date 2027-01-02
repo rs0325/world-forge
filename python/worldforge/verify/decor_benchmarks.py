@@ -111,8 +111,10 @@ def decor_benchmarks() -> tuple[DecorBenchmark, ...]:
     """
     dentil_bands = tuple(Vec3(u, v, 1) for v in (0, 1, 7, 8) for u in range(13))
     capital = """
-        .#########. ..#######.. ...#####... ...#####... ....###.... ....###.... ....###.... ....###.... ....###....
+        ..2222222.. ..1122211.. ...11111... ....111.... ....111.... ....111.... ....111.... ....111.... ....111....
     """
+    crown = [{"dw": depth, "role": "accent"} for depth in (1, 2)]
+    crown_cells = tuple(Vec3(u, 8, w) for w in (1, 2) for u in range(2, 9))
     arch = """
         ...#######... ..#########.. .###########. ###.......### ##.........##
         ##.........## ##.........## ##.........## ##.........##
@@ -182,16 +184,29 @@ def decor_benchmarks() -> tuple[DecorBenchmark, ...]:
                   "blank_cells": tuple(Vec3(u, 0, 2) for u in range(13) if u % 3)
                   + tuple(Vec3(u, 8, 2) for u in range(1, 13, 2)),
               }, baseline=_blocks("############# " * 2 + "............. " * 5 + "############# " * 2)),
-        _case("curved_column_capital", "曲線で広がる柱頭", "細い柱から上へ向かって、受け皿のように広げる。",
-              capital, [_geometry("flare", {"type": "intersection", "children": [
-                  {"type": "loft", "start": [5.5, 0, 0.8], "end": [5.5, 8, 0.8],
-                   "keyframes": [{"t": t, "profile": {"type": "circle", "radius": radius}}
-                                 for t, radius in ((0, 1.5), (0.5, 1.5), (0.65, 1.8), (0.8, 2.6), (1, 4.0))]},
-                  {"type": "box", "minimum": [0, 0, 1], "maximum": [11, 8, 3]},
-              ]}), _line("top", 8, 1, u0=1, width=9)],
-              ("top", {"u0": 2, "width": 7, "profile": [{"dw": 1, "role": "accent"}, {"dw": 2, "role": "accent"}]},
-               "最上段の横帯を狭め、手前へ一マス伸ばした。"),
-              ((1, 8, 1), (9, 8, 2)), {"depth_levels": (2, 10), "min_depth_change_ratio": 0.2}, size=(11, 9),
+        _case("curved_column_capital", "曲線で広がる柱頭", "白い首飾りの上で、受け皿を幅3・5・7に広げ、冠板で覆う。",
+              capital, [
+                  _pattern("shaft", "....###.... " * 4, mode="bas_relief", symbols={"#": "trim"}),
+                  _line("neck", 4, 1, u0=4, width=3),
+                  _geometry("flare", {"type": "union", "children": [
+                      {"type": "box", "minimum": [4, 5, 1], "maximum": [7, 6, 2]},
+                      {"type": "intersection", "children": [
+                          {"type": "loft", "start": [5.5, 6, 1], "end": [5.5, 8, 1],
+                           "keyframes": [{"t": t, "profile": {"type": "ellipse", "radii": [width, depth]}}
+                                         for t, width, depth in ((0, 2, 1.1), (1, 3.5, 2))]},
+                          {"type": "box", "minimum": [2, 6, 1], "maximum": [9, 8, 3]},
+                      ]},
+                  ]}),
+                  {"id": "top", "op": "profile_sweep", "v0": 8, "u0": 2, "width": 7, "profile": crown},
+              ],
+              ("top", {"profile": [*crown, {"dw": 3, "role": "accent"}]}, "冠板を手前へ一マス張り出した。"),
+              ((2, 8, 3), (8, 8, 3)),
+              {"depth_levels": (2, 10), "min_depth_change_ratio": 0.2, "symmetry": "mirror",
+               "blank_cells": (Vec3(1, 8, 1), Vec3(9, 8, 1)),
+               "required_occupied_cells": crown_cells, "min_subvoxel_cells": 7,
+               "front_depth_order": (7, 8)},
+              edited_conditions={"required_occupied_cells": crown_cells + tuple(Vec3(u, 8, 3) for u in range(2, 9))},
+              size=(11, 9),
               baseline=_blocks("...#####... " * 2 + "....###.... " * 7)),
         _case("curved_arch_frame", "曲線のアーチ枠", "入口の中央を空け、丸い頭と両側の足で囲む。",
               arch, [_geometry("curve", {"type": "difference", "children": [

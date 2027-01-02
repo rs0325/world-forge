@@ -67,16 +67,33 @@ def test_public_decor_benchmark_and_local_edit(case, monkeypatch):
     assert added and {state.id for state in added} == {"minecraft:smooth_sandstone"}
 
     if case.id == "curved_column_capital":
-        columns = [sum(result.get(case.frame.to_world(u, v, 1)) is not None for u in range(11))
-                   for v in range(9)]
-        assert columns[:4] == [3] * 4
-        assert columns == sorted(columns)
-        assert columns[-1] == case.diagram_spec[0].count("#") == 9
-        assert sum(edited_volume.get(case.frame.to_world(u, 8, 2)) is not None for u in range(11)) == 7
+        diagram = tuple(
+            "".join(".123"[max((w for w in (1, 2, 3) if result.get(case.frame.to_world(u, v, w)) is not None),
+                              default=0)] for u in range(11))
+            for v in reversed(range(9))
+        )
+        assert diagram == case.diagram_spec
+        assert [11 - row.count(".") for row in reversed(diagram)] == [3] * 6 + [5, 7, 7]
+        assert checked == {"passed": True, "changed_cells": 7, "outside_region": []}
     if case.id == "multi_stair_sculpture":
         facings = {state.get("facing") for pos, state in result if state.id.endswith("_stairs")
                    and result.source_id_at(pos) == "wall_sample.main.panel"}
         assert facings == {"north", "south", "east", "west"}
+
+
+def test_column_capital_rejects_recessed_crown():
+    case = next(case for case in decor_benchmarks() if case.id == "curved_column_capital")
+    ir = deepcopy(case.composed_ir)
+    top = next(step for step in _part(ir)["props"]["steps"] if step["id"] == "top")
+    top["profile"] = [{"dw": 1, "role": "accent"}]
+    support = compile_authoring_ir(case.support_ir).volume
+    volume = compile_authoring_ir(ir).volume
+
+    report = evaluate_decor_benchmark(case, support, volume)
+
+    assert report.safety_passed is True
+    assert report.task_passed is False
+    assert set(report.task_violations) == {"required_cell_empty", "front_depth_reversed"}
 
 
 @pytest.mark.parametrize("case", [case for case in decor_benchmarks() if case.auto_regular_ir], ids=lambda case: case.id)
