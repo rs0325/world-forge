@@ -42,6 +42,7 @@ _NEIGHBORS_8 = tuple(
 type _Pixel = tuple[int, int]
 type _ShapeColumn = tuple[int, int, int, int]
 type _Projection = dict[_Pixel, tuple[int, float, Vec3]]
+type _RunConstraint = tuple[int, int | None, int | None, int | None, int | None, int | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,10 @@ class DecorExpectation:
     blank_cells と required_occupied_cells は局所座標で指定する。
     required_stair_cells は階段を要求する局所座標。min_subvoxel_cells は配置した階段とハーフの最小数。
     front_depth_order は局所 v 座標の組で、後の行の最大前面深度が先の行以上であることを要求する。
+    columnwise_front_depth_order の各組は (上の v, 下の v)。下の行で変更後の形状がある
+    水平画素列ごとに、上の行の被覆と下の行以上の前面深度を要求する。
+    ラン条件は (行または列の局所座標, 局所 w, 最小長, 最大長, 最小本数, 最大本数)。
+    局所 w が None の場合は、全層の配置・置換セルを正面に重ねて数える。
     """
 
     coverage_range: tuple[float, float] | None = None
@@ -90,6 +95,11 @@ class DecorExpectation:
     required_stair_cells: tuple[Vec3, ...] = ()
     min_subvoxel_cells: int | None = None
     front_depth_order: tuple[int, int] | None = None
+    columnwise_front_depth_order: tuple[tuple[int, int], ...] = ()
+    vertical_symmetry: Literal["mirror"] | None = None
+    max_vertical_mirror_error: float = 0.0
+    row_run_constraints: tuple[_RunConstraint, ...] = ()
+    col_run_constraints: tuple[_RunConstraint, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +132,7 @@ class OrnamentMetricsReport:
     depth_level_count: int = 0
     centroid_offset: float = 0.0
     task_evaluated: bool = False
+    vertical_mirror_symmetry_error: float = 0.0
 
     @property
     def safety_violations(self) -> tuple[str, ...]:
@@ -156,6 +167,7 @@ def summarize_decor_metrics(report: OrnamentMetricsReport) -> dict:
         "depth_stddev_px": report.depth_stddev_px,
         "stepped_shadow_edge_ratio": report.stepped_shadow_edge_ratio,
         "mirror_symmetry_error": report.mirror_symmetry_error,
+        "vertical_mirror_symmetry_error": report.vertical_mirror_symmetry_error,
         "centroid_offset": report.centroid_offset,
         "isolated_cell_ratio": report.isolated_cell_ratio,
         "flat_inlay_contrast_oklab": report.flat_inlay_contrast_oklab,
@@ -163,6 +175,23 @@ def summarize_decor_metrics(report: OrnamentMetricsReport) -> dict:
         "flat_inlay_directionality_diff": report.flat_inlay_directionality_diff,
         "pinhole_count": report.pinhole_count,
     }
+
+
+def evaluate_decor_edit_scope(
+    changed_cells: int,
+    outside_region: Sequence[Sequence[int]],
+    *,
+    min_edit_cells: int = 1,
+    expected_paused: bool = False,
+) -> bool:
+    """変更セル数と範囲外の局所座標から、単一工程の編集が合格かを返す。
+
+    休止工程は変更ゼロ、有効工程は min_edit_cells 以上を要求する。
+    どちらの工程でも範囲外の変更があれば不合格とする。
+    """
+    if outside_region:
+        return False
+    return changed_cells == 0 if expected_paused else changed_cells >= min_edit_cells
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +261,56 @@ def _jaccard(
             different += (left ^ right).bit_count()
             total += (left | right).bit_count()
     return different / total if total else 0.0
+
+
+def _mirror_error(shape: dict[_Pixel, tuple[int, int]], size: int, axis: int) -> float:
+    occupied = overlap = 0
+    for (u, v), (new, removed) in shape.items():
+        reflected = (size - 1 - u, v) if axis == 0 else (u, size - 1 - v)
+        other_new, other_removed = shape.get(reflected, (0, 0))
+        occupied += new.bit_count() + removed.bit_count()
+        overlap += (new & other_new).bit_count() + (removed & other_removed).bit_count()
+    union = 2 * occupied - overlap
+    return (union - overlap) / union if union else 0.0
+
+
+def _columnwise_front_depth_reversed(
+    pairs: tuple[tuple[int, int], ...], after: _Projection, changed_after: _Projection, origin_v: int,
+) -> bool:
+    rows = {row: {} for pair in pairs for row in pair}
+    for (u, v), (_, depth, _) in after.items():
+        row = rows.get(v // 16 + origin_v)
+        if row is not None:
+            row[u] = max(depth, row.get(u, 0.0))
+
+    lower_columns = {below: set() for _, below in pairs}
+    for u, v in changed_after:
+        columns = lower_columns.get(v // 16 + origin_v)
+        if columns is not None:
+            columns.add(u)
+    return any(
+        u not in rows[above] or rows[above][u] + 1e-6 < rows[below][u]
+        for above, below in pairs for u in lower_columns[below]
+    )
+
+
+def _runs_outside_limits(cells: Sequence[Vec3], constraints: tuple[_RunConstraint, ...], axis: int) -> bool:
+    for index, layer, min_run, max_run, min_count, max_count in constraints:
+        positions = sorted({pos[axis] for pos in cells
+                            if pos[1 - axis] == index and (layer is None or pos.z == layer)})
+        runs: list[int] = []
+        for i, pos in enumerate(positions):
+            if i and pos == positions[i - 1] + 1:
+                runs[-1] += 1
+            else:
+                runs.append(1)
+        count = len(runs)
+        if ((min_count is not None and count < min_count)
+                or (max_count is not None and count > max_count)
+                or any((min_run is not None and run < min_run) or (max_run is not None and run > max_run)
+                       for run in runs)):
+            return True
+    return False
 
 
 def compute_ornament_diversity(
@@ -463,6 +542,7 @@ def evaluate_standalone_ornament(
     bounds = region or AABB.from_points(local.values())
     origin = bounds.min if bounds is not None else Vec3(0, 0, 0)
     width_px = 16 * (bounds.max.x - origin.x + 1) if bounds is not None else 0
+    height_px = 16 * (bounds.max.y - origin.y + 1) if bounds is not None else 0
     changed = {pos for pos in local if baseline.get(pos) != decorated.get(pos)}
     placed = {pos: decorated[pos] for pos in changed & decorated.keys()}
     cut = {pos: baseline[pos] for pos in changed & baseline.keys()}
@@ -514,10 +594,8 @@ def evaluate_standalone_ornament(
         for pos in protrusions
     )
     shape_pixels = {(u, v): (new, removed) for u, v, new, removed in _shape_columns(changed_before, changed_after)}
-    mirror_error = _jaccard(
-        shape_pixels,
-        {(width_px - 1 - u, v): value for (u, v), value in shape_pixels.items()},
-    )
+    mirror_error = _mirror_error(shape_pixels, width_px, axis=0)
+    vertical_mirror_error = _mirror_error(shape_pixels, height_px, axis=1)
     signature = material = None
     change_bounds = AABB.from_points(local[pos] for pos in changed) if include_signatures else None
     if change_bounds is not None:
@@ -631,6 +709,12 @@ def evaluate_standalone_ornament(
                 for row in expectation.front_depth_order
             )
             front_depth_reversed = upper < lower
+        columnwise_depth_reversed = bool(expectation.columnwise_front_depth_order) and (
+            _columnwise_front_depth_reversed(expectation.columnwise_front_depth_order, after, changed_after, origin.y)
+        )
+        placed_local = [local[pos] for pos in placed] if (
+            expectation.row_run_constraints or expectation.col_run_constraints
+        ) else []
         mode = expectation.symmetry
         task = tuple(code for code, invalid in (
             ("coverage_out_of_range", outside(coverage, expectation.coverage_range)),
@@ -641,6 +725,8 @@ def evaluate_standalone_ornament(
             ("isolated_cells", expectation.max_isolated_ratio is not None
              and isolated_ratio > expectation.max_isolated_ratio),
             ("mirror_symmetry", mode == "mirror" and mirror_error > expectation.max_mirror_error),
+            ("vertical_mirror_symmetry", expectation.vertical_symmetry == "mirror"
+             and vertical_mirror_error > expectation.max_vertical_mirror_error),
             ("insufficient_asymmetry", mode in ("asymmetric", "asymmetric_left", "asymmetric_right")
              and mirror_error < expectation.min_asymmetry),
             ("centroid_offset", (mode == "asymmetric_left" and -centroid < expectation.min_centroid_offset)
@@ -652,6 +738,9 @@ def evaluate_standalone_ornament(
             ("required_stair_missing", missing_stairs),
             ("insufficient_subvoxel_cells", below(subvoxel_cells, expectation.min_subvoxel_cells)),
             ("front_depth_reversed", front_depth_reversed),
+            ("columnwise_front_depth_order", columnwise_depth_reversed),
+            ("row_run_constraints", _runs_outside_limits(placed_local, expectation.row_run_constraints, axis=0)),
+            ("col_run_constraints", _runs_outside_limits(placed_local, expectation.col_run_constraints, axis=1)),
             ("outside_edit_changed", outside_edit),
         ) if invalid)
         quality = task
@@ -682,4 +771,5 @@ def evaluate_standalone_ornament(
         depth_level_count=depth_levels,
         centroid_offset=centroid,
         task_evaluated=expectation is not None,
+        vertical_mirror_symmetry_error=vertical_mirror_error,
     )
