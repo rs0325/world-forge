@@ -70,6 +70,7 @@ class DecorExpectation:
     continuous_lines は変化を要求する局所 (u, v) セルの連続列。
     blank_cells と required_occupied_cells は局所座標で指定する。
     required_stair_cells は階段を要求する局所座標。min_subvoxel_cells は配置した階段とハーフの最小数。
+    front_depth_order は局所 v 座標の組で、後の行の最大前面深度が先の行以上であることを要求する。
     """
 
     coverage_range: tuple[float, float] | None = None
@@ -88,6 +89,7 @@ class DecorExpectation:
     required_occupied_cells: tuple[Vec3, ...] = ()
     required_stair_cells: tuple[Vec3, ...] = ()
     min_subvoxel_cells: int | None = None
+    front_depth_order: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,6 +624,13 @@ def evaluate_standalone_ornament(
             state.id.endswith("_stairs") or (state.id.endswith("_slab") and state.get("type") != "double")
             for state in placed.values()
         ) if expectation.min_subvoxel_cells is not None else 0
+        front_depth_reversed = False
+        if expectation.front_depth_order is not None:
+            lower, upper = (
+                max((depth for (_, v), (_, depth, _) in after.items() if v // 16 + origin.y == row), default=0)
+                for row in expectation.front_depth_order
+            )
+            front_depth_reversed = upper < lower
         mode = expectation.symmetry
         task = tuple(code for code, invalid in (
             ("coverage_out_of_range", outside(coverage, expectation.coverage_range)),
@@ -642,6 +651,7 @@ def evaluate_standalone_ornament(
             ("required_cell_empty", missing_occupied),
             ("required_stair_missing", missing_stairs),
             ("insufficient_subvoxel_cells", below(subvoxel_cells, expectation.min_subvoxel_cells)),
+            ("front_depth_reversed", front_depth_reversed),
             ("outside_edit_changed", outside_edit),
         ) if invalid)
         quality = task
