@@ -49,6 +49,7 @@ from worldforge.verify.decor_metrics import (
     OrnamentMetricsReport,
     OrnamentShapeSignature,
     compute_ornament_diversity,
+    evaluate_decor_edit_scope,
     evaluate_standalone_ornament,
     strict_face_contact_support,
 )
@@ -132,6 +133,7 @@ __all__ = [
     "detect_vanilla_survival_violations",
     "evaluate_shape_fidelity",
     "evaluate_decor_benchmark",
+    "evaluate_decor_edit_scope",
     "evaluate_standalone_ornament",
     "evaluate_texturing_quality",
     "extract_non_air_cells",
