@@ -1,13 +1,22 @@
 """M3 サブ段階1の共通配置と評価契約を検証する。"""
 
 from dataclasses import replace
+from math import dist
 
 import pytest
 
-from worldforge.blockdata.index import default_block_index
-from worldforge.ir import AutoStateLinker, StagingStep, stage_decor
+from worldforge.blockdata.index import BlockIndex, default_block_index, is_functional_block
+from worldforge.bridge.diff import is_block_entity
+from worldforge.contracts.types import FACE_INDEX
+from worldforge.ir import AutoStateLinker, StagingStep, load_parts_catalog, resolve_ornament_palette, stage_decor
 from worldforge.ir.constraints import PlacementConstraints
 from worldforge.ir.normalizer import make_wall_frame
+from worldforge.ir.palette_resolver import (
+    compute_mixing_compatibility,
+    oriented_directionality_diff,
+    resolve_visual_profile,
+)
+from worldforge.ir.schema import _load_authoring_schema, _part_props_validator
 from worldforge.model.block import BlockState
 from worldforge.model.vec import AABB, Vec3
 from worldforge.storage.volume import BlockVolume, CellAttributes, RegionVolume
@@ -38,6 +47,77 @@ def wall():
     for u in range(10):
         _put(volume, (u, 0, 0), STONE, source_id="host")
     return volume
+
+
+def test_basic_decorators_share_schema_definitions():
+    definitions = _load_authoring_schema()["$defs"]
+    catalog = load_parts_catalog()["parts"]
+    for name in ("compose", "relief_recess", "profile_sweep", "stair_sculpt", "spiral_wrap", "surface_pattern"):
+        validator = _part_props_validator(catalog[f"decor.{name}"]["propsSchema"])
+        assert validator.schema["$defs"] is definitions
+    assert _part_props_validator.cache_info().maxsize == 8
+
+
+@pytest.mark.parametrize("material", [
+    "stone_bricks", "deepslate_bricks", "waxed_cut_copper", "waxed_weathered_cut_copper",
+    "sandstone", "terracotta", "oak_planks", "stripped_oak_log[axis=y]",
+])
+def test_automatic_palette_selects_visible_contrast(material):
+    index = default_block_index()
+    base = BlockState.parse(material)
+    wall = resolve_visual_profile(base, index, face="south")
+    palette = resolve_ornament_palette({"accent": {"full"}, "secondary": {"full"}}, base=base, index=index)
+
+    for role in ("accent", "secondary"):
+        state = palette[role, "full"]
+        profile = resolve_visual_profile(state, index, face="south")
+        assert (
+            (wall.target_oklab is not None and profile.target_oklab is not None
+             and dist(wall.target_oklab, profile.target_oklab) >= 0.06)
+            or abs(wall.pattern_regularity - profile.pattern_regularity) >= 0.15
+            or oriented_directionality_diff(wall, profile) >= 0.15
+        )
+        name = state.id.partition(":")[2]
+        if material in ("stone_bricks", "deepslate_bricks"):
+            assert not name.startswith(("cracked_", "mossy_"))
+            assert name.startswith(("chiseled_", "polished_", "cut_", "smooth_")) or name.endswith(("_tiles", "_bricks"))
+        if material in ("waxed_cut_copper", "waxed_weathered_cut_copper"):
+            assert name.startswith("waxed_") and name.endswith("_cut_copper")
+
+
+def test_oak_palette_prefers_wood_and_preserves_explicit_accent():
+    index = default_block_index()
+    shapes = {"accent": {"full"}}
+    accent = resolve_ornament_palette(shapes, base="oak_planks", index=index)["accent", "full"]
+    assert index.get(accent.id).material == "wood"
+    assert not is_block_entity(accent)
+    assert not is_functional_block(accent.id)
+    assert compute_mixing_compatibility("oak_planks", accent, index, face="south").compatible
+
+    explicit = resolve_ornament_palette(shapes, base="oak_planks", roles={"accent": "chiseled_bookshelf"}, index=index)
+    assert explicit["accent", "full"] == BlockState.of("chiseled_bookshelf")
+
+
+def test_terracotta_palette_prefers_masonry_and_preserves_explicit_roles():
+    index = default_block_index()
+    shapes = {"wall": {"full"}, "trim": {"stairs"}, "accent": {"slab_bottom"}}
+    implicit = resolve_ornament_palette(shapes, base="terracotta", index=index)
+    for key in (("trim", "stairs"), ("accent", "slab_bottom")):
+        assert index.get(implicit[key].id).material in {"stone", "brick"}
+
+    explicit = resolve_ornament_palette(shapes, roles={"wall": "terracotta", "accent": "sandstone"}, index=index)
+    assert explicit["wall", "full"] == BlockState.of("terracotta")
+    assert "sandstone" in explicit["trim", "stairs"].id
+    assert explicit["accent", "slab_bottom"] == BlockState.of("sandstone_slab")
+
+
+def test_palette_preserves_copper_oxidation_under_strict_constraints():
+    palette = resolve_ornament_palette(
+        {"trim": {"full"}}, roles={"trim": "weathered_cut_copper"},
+        constraints=PlacementConstraints(use_degrading_blocks=True),
+    )
+
+    assert palette["trim", "full"] == BlockState.of("waxed_weathered_cut_copper")
 
 
 @pytest.mark.parametrize("kind", [BlockVolume, RegionVolume])
@@ -216,16 +296,34 @@ def test_stair_lock_guards_writes_and_checks_real_corner(wall):
 
 
 @pytest.mark.parametrize("cover", ["air", "glass"])
-def test_newly_exposed_wood_is_covered_even_behind_glass(wall, cover):
-    log = (1, -1, 0)
-    _put(wall, log, BlockState.parse("oak_log[axis=y]"), source_id="original")
+@pytest.mark.parametrize(("axis", "log"), [
+    ("x", (0, 0, 0)), ("x", (2, 0, 0)),
+    ("y", (1, -1, 0)), ("y", (1, 1, 0)),
+    ("z", (1, 0, -1)), ("z", (1, 0, 1)),
+])
+def test_newly_exposed_wood_is_covered_even_behind_glass(wall, cover, axis, log):
+    _put(wall, log, BlockState.of("oak_log", axis=axis), source_id="original")
     step = StagingStep("opening", {(1, 0, 0): BlockState.of(cover)}, require_backing=False)
 
     result = stage_decor(wall, FRAME, [step])
 
     assert result.failure is None
-    assert _get(wall, log) == BlockState.parse("oak_wood[axis=y]")
+    assert _get(wall, log) == BlockState.of("oak_wood", axis=axis)
     assert wall.source_id_at(FRAME.to_world(*log)) == "original"
+
+
+@pytest.mark.parametrize(("cover", "expected"), [
+    ("stone", "oak_log"), ("glass", "oak_wood"), ("oak_leaves[persistent=true]", "oak_wood"),
+])
+def test_placed_log_keeps_its_axis_and_covers_only_exposed_end_grain(wall, cover, expected):
+    _put(wall, (0, 0, 1), STONE)
+    _put(wall, (2, 0, 1), BlockState.parse(cover))
+    step = StagingStep("trim", {(1, 0, 1): BlockState.of("oak_log", axis="x")})
+
+    result = stage_decor(wall, FRAME, [step])
+
+    assert result.failure is None
+    assert _get(wall, (1, 0, 1)) == BlockState.of(expected, axis="x")
 
 
 @pytest.mark.parametrize(("state", "code"), [
@@ -233,6 +331,8 @@ def test_newly_exposed_wood_is_covered_even_behind_glass(wall, cover):
     ("oak_trapdoor[half=top]", "trapdoor_backing"),
     ("copper_block", "constraints"),
     ("bedrock", "constraints"),
+    ("iron_trapdoor[facing=south,open=true]", "constraints"),
+    ("iron_trapdoor[facing=south,open=true,powered=true]", "constraints"),
     ("stone_brick_stairs[shape=invalid]", "constraints"),
     ("glass_pane", "support"),
 ])
@@ -241,11 +341,47 @@ def test_safety_failure_cannot_apply_any_part(wall, state, code):
     before = _snapshot(wall)
     step = StagingStep("details", {(0, 0, 1): BRICKS, (3, 2, 0): BlockState.parse(state)})
 
-    result = stage_decor(wall, FRAME, [step])
+    result = stage_decor(wall, FRAME, [step], constraints=PlacementConstraints())
 
     assert result.failure.code == code
     assert (result.failure.step_id, result.failure.local_uvw) == ("details", (3, 2, 0))
     assert _snapshot(wall) == before
+
+
+def test_lateral_support_cannot_hold_falling_blocks(wall):
+    before = _snapshot(wall)
+    step = StagingStep("detail", {(0, 0, 1): BlockState.of("sand")})
+
+    result = stage_decor(wall, FRAME, [step], constraints=PlacementConstraints())
+
+    assert result.failure.code == "constraints"
+    assert _snapshot(wall) == before
+
+
+@pytest.mark.parametrize("pixels", [15, 16])
+def test_staging_checks_raw_contact_threshold_before_writing(monkeypatch, wall, pixels):
+    original = BlockIndex.visual_shape
+
+    def visual_shape(self, state):
+        shape = original(self, state)
+        if state == STONE:
+            masks = shape.vis_face16.copy()
+            masks[FACE_INDEX["south"]] = [(1 << pixels) - 1, 0, 0, 0]
+            return replace(shape, vis_face16=masks)
+        return shape
+
+    monkeypatch.setattr(BlockIndex, "visual_shape", visual_shape)
+    before = _snapshot(wall)
+    pos = (0, 0, 1)
+
+    result = stage_decor(wall, FRAME, [StagingStep("detail", {pos: BRICKS})])
+
+    if pixels == 16:
+        assert result.failure is None
+        assert _get(wall, pos) == BRICKS
+    else:
+        assert result.failure.code == "support"
+        assert _snapshot(wall) == before
 
 
 def test_support_bfs_accepts_exactly_sixteen_pixels_and_follows_two_layers(wall):

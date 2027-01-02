@@ -17,7 +17,6 @@ from worldforge.ir.schema import (
     basic_shape_args,
     basic_shape_spec,
     load_parts_catalog,
-    validate_basic_decor_props,
 )
 from worldforge.model.block import BlockState
 from worldforge.model.errors import WorldForgeError
@@ -2320,26 +2319,13 @@ def _expand_basic_decor(
         if locked_stairs_out is not None:
             locked_stairs_out.update(result.locked_stair_positions)
         return
-    if generator != "ornament":
-        args.update(placement)
-    if generator not in ("stair_sculpt", "ornament"):
+    args.update(placement)
+    if generator != "stair_sculpt":
         width, height = part.size if part.size is not None else spec["defaultSize"]
         args.setdefault("width", width)
         args.setdefault("height", height)
 
-    if generator == "ornament":
-        from worldforge.ir.ornament import DecorIntent, place_ornament
-
-        validate_basic_decor_props(part.part_type, part.props, part.source_id)
-        overrides = args.pop("roles", {})
-        roles = {**part.roles, **{key: part.roles.get(value, value) for key, value in overrides.items()}}
-        try:
-            result = place_ornament(volume, local, DecorIntent(size=part.size, **args), roles=roles, **placement)
-        except ValueError as exc:
-            raise WorldForgeError(f"{part.source_id} の装飾を生成できません: {exc}") from exc
-        if result.failure is not None:
-            raise WorldForgeError(f"{part.source_id} の装飾を配置できません: {result.failure.message}")
-    elif generator == "relief_recess":
+    if generator == "relief_recess":
         args.setdefault("block", resolve_role_block(part.roles, spec["role"], "minecraft:stone_bricks"))
         for key in ("block", "backing_block"):
             if key in args:

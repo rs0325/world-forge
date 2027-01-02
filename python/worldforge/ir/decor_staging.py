@@ -45,7 +45,6 @@ _STRICT = PlacementConstraints(
 )
 _AIR = BlockState.of("air")
 _AIR_IDS = {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
-_CONNECTORS = ("_wall", "_fence", "_bars", "_pane", "_chain")
 _AXIS_FACES = {"x": ("east", "west"), "y": ("up", "down"), "z": ("north", "south")}
 _MASONRY = {"stone", "terracotta", "brick"}
 
@@ -280,7 +279,7 @@ def _trapdoor_backed(state: BlockState, neighbors: Mapping[str, BlockState], ind
 
 def _strict_rejection(
     state: BlockState, neighbors: Mapping[str, BlockState], index: BlockIndex,
-    rules: PlacementConstraints, *, explicit: bool = True, check_double: bool = True,
+    rules: PlacementConstraints, *, check_double: bool = True,
 ) -> tuple[str, str] | None:
     record = index.get(state.id)
     if record is None:
@@ -290,8 +289,6 @@ def _strict_rejection(
     resolved = state.with_defaults(record.default_properties)
     if check_double and record.shape == "slab" and resolved.get("type") == "double":
         return "double_slab", "二重ハーフブロックは配置できません"
-    if not explicit and (state.id.endswith(_CONNECTORS) or state.id == "minecraft:chain"):
-        return "implicit_connector", "接続部品には明示の材質指定が必要です"
     if record.shape == "trapdoor" and record.has_cutout and not _trapdoor_backed(resolved, neighbors, index):
         return "trapdoor_backing", "切り抜きトラップドアに不透過の裏面が必要です"
     return None
